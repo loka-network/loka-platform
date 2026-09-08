@@ -1,0 +1,587 @@
+# scientist-v1 — the evaluation role contract of ttr.md, as an ontology.
+#
+# ttr.md ("Scientist Agent · 评测角色定义") is a governance specification: which of three roles
+# may judge what, which frozen protocol a number was computed under, and what must travel
+# alongside a number for it to be usable at all. Almost none of it is data modelling, so the
+# weight falls on the parts of Ω that carry authority — the types a verb's roles admit, and the
+# modalities over verb applications.
+#
+# It supersedes roles-v1 (examples/roles_ontology.yaml), which was built from the earlier
+# roles.md. The substantive differences: the first role is renamed 靶点科学家; usable-yield is no
+# longer a product of two factors ("链上各段不可加"); the denominator has two non-mixable takings;
+# outputs split into measurement and judgment classes that may not support each other; and the
+# main metric's statistic is fixed to per-molecule mean, because the pocket-mean-of-means that
+# differs from it by tenths of a point cannot compute the mandatory size-matched subset.
+#
+# On the count of norms: ttr.md §四 warns against piling up guardrails — nine gates at a 20%
+# false-alarm rate each stop the run about 70% of the time, and "一个结构上几乎必然停下来的设计
+# 不是严谨,是坏设计". So the norms below are of two kinds only, and neither is a one-sided
+# "must not get worse" gate: completeness checks (a field the spec makes mandatory is absent) and
+# checks with an explicit numeric band (heavy ∈ [20,24], median not mean, per-molecule not
+# per-pocket). Anything softer is left to the human reader, which is where ttr.md §十 puts it.
+version: scientist-v1
+
+# ── E ────────────────────────────────────────────────────────────────────────────────────
+entities:
+
+  Role:
+    has:
+      role_id: {type: string, required: true}
+
+  # 靶点科学家. Renamed from Biologist: the judgement is target validation, and the earlier name
+  # invited chemistry-trained readers to treat contact semantics as theirs (ttr.md §一, B 档).
+  TargetScientist:
+    is: Role
+  Chemist:
+    is: Role
+  AIExpert:
+    is: Role
+
+  # ── The target's identity, given whole ────────────────────────────────────────────────
+  # Not a single `target_id` string. A family-level or complex-level target's "known actives"
+  # are not the target protein's, and when that happens the ceiling and all four leakage checks
+  # are contaminated at once without anything raising an error (integration §二).
+  TargetRef:
+    has:
+      #: The only anchor, isoform suffix included — P49841-1, not P49841.
+      uniprot:        {type: string,  required: true}
+      #: NCBI taxid. Human = 9606.
+      taxon:          {type: integer, required: true}
+      #: 1 if the mutation list was given explicitly. Wild type must be written as an explicit
+      #: empty list; omitting the field is not the same statement and may not stand in for it.
+      mutations_given: {type: integer, required: true}
+      #: Human-readable only. Declared so a norm can forbid its use as a join key, which is what
+      #: a bare gene symbol invites: HGNC symbols are reassigned, and two runs can silently mean
+      #: different proteins.
+      gene_symbol:    {type: string}
+      #: 1 SINGLE PROTEIN · 2 PROTEIN COMPLEX · 3 PROTEIN FAMILY · 4 other. Required from C2 on.
+      target_type:    {type: integer}
+      #: 1 if the output carries the warning that target_type is not SINGLE PROTEIN. The act is
+      #: not forbidden — reporting it without the warning is.
+      target_type_warned: {type: integer}
+      #: Given by the client, echoed back verbatim. Not recomputed on our side, and a value we
+      #: recomputed may not be presented as verified (integration §二).
+      pocket_sha256:  {type: string}
+      #: 1 if TargetRef came back field-for-field as given: not normalised, not completed, not
+      #: folded into one id.
+      echoed_verbatim: {type: integer}
+
+  # ── A number, and everything that has to travel with it ───────────────────────────────
+  # ttr.md §三: eight fields, all mandatory, "缺一项即拒收". They are declared required here
+  # rather than checked in endpoint code so that one place decides what a usable number is, and
+  # so that the refusal comes from the ontology a reviewer reads.
+  Measurement:
+    has:
+      measurement_id: {type: string,  required: true}
+      value:          {type: double,  required: true}
+      #: Sample size. "有数值就必须有 n" — and n is what says whether the number can be used at
+      #: all, which is why silent truncation is banned: it turns n into a false number.
+      n:              {type: integer, required: true}
+      #: Which ruler: 1 parses into a legal molecule · 2 bond lengths and angles against crystal
+      #: statistics. The two differ by an order of magnitude — ~100% against 0–11% — so a rate
+      #: without its ruler is not a number.
+      ruler:          {type: integer, required: true}
+      #: 1 median · 2 per_molecule_mean · 3 count · 4 pocket_mean_of_means · 5 mean.
+      statistic:      {type: integer, required: true}
+      #: The protocol this number sits in: whether normalised, whether size-matched, where the
+      #: threshold came from. Mandatory because 66.4% and 63.0% are the same molecules under
+      #: different subsets.
+      calibration:    {type: string,  required: true}
+      #: 1 ours_measured · 2 external_measured · 3 paper · 4 derived.
+      evidence_class: {type: integer, required: true}
+      #: Which file, which batch. Must be traceable.
+      source:         {type: string,  required: true}
+      #: The version of the tool that computed it, pinned. Cheminformatics capability upgrades
+      #: without anyone noticing; a number with no tool version cannot answer, afterwards, which
+      #: version produced it.
+      tool_version:   {type: string,  required: true}
+      #: 1 if the client can rerun this value locally — the fourth of the four conditions.
+      reproducible_by_client: {type: integer, required: true}
+      #: A conjunction pre-reduced to one field, because a norm condition here reads exactly one
+      #: attribute and cannot express an "and". It is 1 when the record does not claim
+      #: ours_measured at all, and 1 when it does and all four conditions hold: the echoed
+      #: calibration_version matches the one given, the input was the client's own data,
+      #: tool_version is pinned, and the client can rerun the same value locally. It is 0 only in
+      #: the case the spec cares about — a record marked ours_measured that fails one of the four.
+      #: When in doubt the record is external_measured, which only costs the number a little
+      #: weight; the other direction mixes an irreproducible figure into measurements, raising
+      #: no error.
+      ours_claim_supported: {type: integer, required: true}
+      #: 1 if the rows this was computed from were per-molecule. Pre-aggregated rows cannot be
+      #: disaggregated, so a per-molecule mean cannot be recovered from them.
+      rows_are_per_molecule: {type: integer, required: true}
+
+  Metric:
+    has:
+      metric_id: {type: string, required: true}
+      #: 1 if this is the frozen main metric. The metric's name — interaction profile recovery —
+      #: is wider than what was frozen, which is hydrogen-bond acceptor counts alone.
+      is_main:   {type: integer}
+      #: 1 hb_acceptor · 2 hb_donor · 3 hydrophobic. Donors and hydrophobic contacts may be
+      #: measured and reported in the same batch, but may not be used to hold up the main
+      #: metric's name.
+      channel:   {type: integer}
+
+  MoleculeSet:
+    has:
+      set_id:            {type: string,  required: true}
+      n_molecules:       {type: integer}
+      heavy_atom_median: {type: double}
+      #: Rows in the size-matched subset — heavy ∈ [20, 24], filtered on both sides, the interval
+      #: being the crystal ligands' heavy-atom median of 22 ± 2. Zero means it was not reported.
+      size_matched_n:    {type: integer}
+      #: 1 if the sampling count was fixed rather than run until enough molecules came out.
+      #: Sampling to a molecule count quietly compensates the weaker model: one model rebuilds
+      #: 90 of 100 draws, another 100 of 100, and the rebuild failure rate is itself a capability.
+      sampling_count_fixed: {type: integer}
+      #: 1 if force-field relaxation was constrained inside the pocket. Vacuum minimisation pulls
+      #: the ligand out of its pose and gives back clash and contact together, which makes that
+      #: arm's conclusion unusable.
+      relaxation_in_pocket: {type: integer}
+
+  # ── What a role hands over ────────────────────────────────────────────────────────────
+  # Two classes, and ttr.md §一 says mixing them voids both: an opinion does not become a
+  # measurement because a number sits next to it, and a number does not become a conclusion
+  # because someone wrote a paragraph around it.
+
+  MeasurementOutput:
+    has:
+      output_id:           {type: string,  required: true}
+      #: 1 target_scientist · 2 chemist · 3 ai_expert. Exactly one — a merged output cannot be
+      #: attributed, and the "你不能做" boundary of each role only holds where attribution does.
+      role:                {type: integer, required: true}
+      #: 1 crystal_ligand — real crystal ligands through the same checks, which measures model
+      #: ability alone and is target-independent; 2 known_actives — the target's known actives
+      #: through the same checks *and the same gate*, which is a joint result of model and gate
+      #: and changes when the gate does, so it may not be reported as model ability.
+      #: One output, one taking. Numbers across takings go in separate outputs.
+      denominator_basis:   {type: integer, required: true}
+      #: The opaque string given in the input, echoed verbatim: not validated, not interpreted,
+      #: not normalised. It is the only way to establish afterwards which protocol these numbers
+      #: were computed under, and validation happens on the client's side.
+      calibration_version: {type: string,  required: true}
+      #: 1 if the echoed string is character-for-character the one that was given.
+      calibration_echoed:  {type: integer, required: true}
+      #: A · B · C1 · C2.
+      tier:                {type: string,  required: true}
+      #: 1 if this output states the frozen main metric.
+      states_main_metric:  {type: integer}
+      #: For a B-tier output: the target scientist's definition of what counts as genuine
+      #: contact, carried back verbatim. It is where this number's criterion comes from, so an
+      #: AI-expert number that states the main metric without it has no stated basis.
+      contact_definition:  {type: string}
+      #: Fields the input did not supply, named. Declared as a first-class field because "缺字段"
+      #: has to be a normal return: a value quietly filled with a default is necessarily invented
+      #: and raises no error.
+      missing_fields:      {type: string}
+      #: The second pre-reduced conjunction (see ours_claim_supported). It is 1 when the output
+      #: states no disposition at all, and 1 when it states one whose threshold has been signed
+      #: off. It is 0 only where a disposition is stated against an unsigned threshold — which is
+      #: the case ttr.md §十 names: judging a disposition is done by code against the frozen
+      #: protocol, and where the threshold is unsigned the correct output is the number flagged
+      #: for human reading, counted as a success rather than as a gap.
+      disposition_authorized: {type: integer, required: true}
+      #: 1 if the output is flagged as needing a human read. Not a failure state — ttr.md calls
+      #: this outcome success, which is why no norm requires its absence.
+      needs_human_read:    {type: integer}
+
+  JudgmentOutput:
+    has:
+      output_id:           {type: string,  required: true}
+      role:                {type: integer, required: true}
+      calibration_version: {type: string,  required: true}
+      calibration_echoed:  {type: integer, required: true}
+      #: 1 material_review (资料梳理与整合) · 2 consultation (咨询).
+      mode:                {type: integer, required: true}
+      #: The falsifying condition. Mandatory for consultation: without it, and without a basis,
+      #: what is handed over is not an opinion but a conclusion dressed as one.
+      falsified_if:        {type: string,  required: true}
+      basis:               {type: string,  required: true}
+      #: 1 if every claim hangs back on a specific passage identifier that can be echoed.
+      claims_are_anchored: {type: integer, required: true}
+      #: Count of measurement records placed in this output. Must be zero — a judgment return
+      #: carrying a value/n/ruler/statistic/tool_version record is cross-class mixing, and a
+      #: number marked ours_measured inside one is the case integration §三 names outright.
+      measurement_rows:    {type: integer, required: true}
+
+  # A number read out of the client's material. Not invented — retrieved — so it passes the
+  # "numbers must be traceable" check while having no sample size, protocol, or tool version.
+  # It gets its own type precisely so that downstream code cannot put it in the comparison table
+  # by accident, which ttr.md §四 says is otherwise near-certain.
+  QuotedNumber:
+    has:
+      quote_id:       {type: string,  required: true}
+      value:          {type: double}
+      #: The passage it came from, echoed as given.
+      passage_id:     {type: string,  required: true}
+      #: 1 ours_measured · 2 external_measured · 3 paper · 4 derived. A quoted number is 3, and
+      #: a norm below refuses it as anything else.
+      evidence_class: {type: integer, required: true}
+
+  # ── The hypothesis and its falsifier ─────────────────────────────────────────────────
+  Falsifier:
+    has:
+      falsifier_id: {type: string,  required: true}
+      #: 1 if the condition parses into the subject-qualified form
+      #: {"a": [subject, metric], "op": …, "b_or_threshold": …}. The subject-less
+      #: "<name> <op> <number>" form is not enough: it cannot express "these two are within the
+      #: same band", which is the mechanism against a condition that is true by construction.
+      is_evaluable: {type: integer, required: true}
+      #: 1 within_of · 2 exceeds_by · 3 at_least · 4 below · 5 better_than.
+      op:           {type: integer, required: true}
+
+  Hypothesis:
+    has:
+      hypothesis_id: {type: string,  required: true}
+      #: 1 if a falsifier is attached and evaluable. A hypothesis with nothing to evaluate turns
+      #: the arrangement into a report generator, and ttr.md §九 says the condition is genuinely
+      #: consumed: code evaluates it once the numbers exist.
+      has_falsifier: {type: integer, required: true}
+
+  # ── Material, and whether we may ship it ─────────────────────────────────────────────
+  Material:
+    has:
+      material_id:      {type: string,  required: true}
+      #: 1 if the passage identifier can be echoed back. Body text with no identifier makes this
+      #: whole class of output impossible to check.
+      has_identifier:   {type: integer, required: true}
+      #: 1 if the licence permits redistribution — 169 of our 316 registry entries, all CC BY.
+      redistributable:  {type: integer}
+      #: 1 if full text is present in this deployment. Where it is not, that is a declared gap:
+      #: the citation still resolves off registry metadata, and the honest return is the gap.
+      fulltext_present: {type: integer}
+
+  # ── The disposition, which belongs to nobody ────────────────────────────────────────
+  Disposition:
+    has:
+      disposition_id:   {type: string,  required: true}
+      #: 1 if the threshold this would be judged against has been signed off. Where it has not,
+      #: the correct behaviour is to emit the number flagged for human reading and treat that as
+      #: success — not to produce a disposition.
+      threshold_signed: {type: integer, required: true}
+      needs_human_read: {type: integer, required: true}
+
+# ── V ────────────────────────────────────────────────────────────────────────────────────
+# The authority matrix. A role with no signature for an act cannot perform it — not as a rule
+# that rejects it, but as a sentence the ontology has no way to write. This is what makes B tier
+# safe to split: the numbers are the AI expert's and the contact semantics are the target
+# scientist's, and whoever holds the cheminformatics tools has no signature for the latter.
+verbs:
+
+  # — the target scientist's, and only the target scientist's —
+  - sig:    "judge_target_relevance(subject: TargetScientist, object: MoleculeSet, complement: TargetRef)"
+    act:    institutional
+    as:     JudgeTargetRelevance
+    effect: "the molecules are judged for whether they mean anything for this target"
+
+  - sig:    "define_real_contact(subject: TargetScientist, object: Metric)"
+    act:    institutional
+    as:     DefineRealContact
+    effect: "what counts as genuine contact is fixed for this metric"
+
+  # The falsifier is the complement rather than a field on the hypothesis, because both norms
+  # below read its own attributes and a condition is only readable on the act's participants.
+  - sig:    "state_hypothesis(subject: TargetScientist, object: Hypothesis, complement: Falsifier)"
+    act:    communicative
+    as:     StateHypothesis
+    effect: "a target hypothesis is put forward with the condition that would falsify it"
+
+  - sig:    "read_activity_data(subject: TargetScientist, object: TargetRef)"
+    act:    factual
+    as:     ReadActivityData
+    effect: "the target's activity rows are read under the declared assay filter"
+
+  # — the chemist's, and only the chemist's —
+  - sig:    "judge_synthesizability(subject: Chemist, object: MoleculeSet)"
+    act:    institutional
+    as:     JudgeSynthesizability
+    effect: "the set is judged on whether it could be made"
+
+  - sig:    "report_geometry(subject: Chemist, object: Measurement)"
+    act:    communicative
+    as:     ReportGeometry
+    effect: "a geometry or strain figure is reported"
+
+  - sig:    "report_validity_rate(subject: Chemist, object: Measurement)"
+    act:    communicative
+    as:     ReportValidityRate
+    effect: "a chemical validity rate is reported, with the ruler it was measured by"
+
+  # — the AI expert's, and only the AI expert's —
+  # Two acts, because the frozen rules divide along what they are about: the set-level rules
+  # (size-matched subset, fixed sampling count, relaxation inside the pocket) are properties of
+  # the batch being measured, and the statistic rules are properties of the resulting number.
+  - sig:    "measure_metric(subject: AIExpert, object: Metric, complement: MoleculeSet)"
+    act:    factual
+    as:     MeasureMetric
+    effect: "the metric is measured on this set under the frozen protocol"
+
+  - sig:    "report_metric_value(subject: AIExpert, object: Measurement, complement: Metric)"
+    act:    communicative
+    as:     ReportMetricValue
+    effect: "the main metric's value is reported, with the statistic it was computed by"
+
+  # — shared, but each within its own criteria (ttr.md §八) —
+  - sig:    "report_number(subject: Role, object: Measurement)"
+    act:    communicative
+    as:     ReportNumber
+    effect: "a numeric record is handed over with the evidence class it claims"
+
+  - sig:    "publish_measurement(subject: Role, object: MeasurementOutput)"
+    act:    communicative
+    as:     PublishMeasurement
+    effect: "a measurement output is handed over"
+
+  - sig:    "publish_judgment(subject: Role, object: JudgmentOutput)"
+    act:    communicative
+    as:     PublishJudgment
+    effect: "an evidence map or an opinion is handed over"
+
+  - sig:    "quote_number(subject: Role, object: QuotedNumber)"
+    act:    communicative
+    as:     QuoteNumber
+    effect: "a figure some material reported is passed on, attributed to its passage"
+
+  - sig:    "echo_target(subject: Role, object: TargetRef)"
+    act:    communicative
+    as:     EchoTarget
+    effect: "the target identity these numbers belong to is carried back"
+
+  - sig:    "cite_material(subject: Role, object: Material)"
+    act:    communicative
+    as:     CiteMaterial
+    effect: "a claim is anchored to a passage of the given material"
+
+  # — the handoffs, which are relations. ttr.md §九: the roles do not debate, they only depend
+  #   on each other's data.
+  - sig: "hands_contact_definition_to(subject: TargetScientist, object: AIExpert)"
+    act: communicative
+    via: null
+
+  - sig: "hands_molecules_to(subject: AIExpert, object: Chemist)"
+    act: communicative
+    via: null
+
+  - sig: "hands_numbers_to(subject: AIExpert, object: TargetScientist)"
+    act: communicative
+    via: null
+
+  - sig: "hands_verdict_to(subject: Chemist, object: AIExpert)"
+    act: communicative
+    via: null
+
+  # — declared and belonging to no role (ttr.md §十). An act with no subject is how the ontology
+  #   says so: there is nobody it can be attributed to. Modifying the frozen protocol is the
+  #   whole entrance to picking a protocol after the fact, so it is a person's, once, and where
+  #   the protocol has a gap the correct move is to stop and ask rather than to write a second copy.
+  - sig: "decide_disposition()"
+    act: institutional
+  - sig: "freeze_protocol()"
+    act: institutional
+  - sig: "call_halt()"
+    act: institutional
+  - sig: "settle_target()"
+    act: institutional
+
+# ── State predicates over attributes ─────────────────────────────────────────────────────
+predicates:
+  # completeness — a field the spec makes mandatory is absent
+  - "calibration_not_echoed(o)   := calibration_echoed < 1"
+  - "target_not_echoed(t)        := echoed_verbatim < 1"
+  - "size_matched_absent(s)      := size_matched_n < 1"
+  - "no_falsifier(h)             := has_falsifier < 1"
+  - "falsifier_not_evaluable(f)  := is_evaluable < 1"
+  - "material_unidentified(m)    := has_identifier < 1"
+  - "claims_unanchored(o)        := claims_are_anchored < 1"
+  # the two pre-reduced conjunctions — a condition reads one attribute and cannot say "and"
+  - "ours_claim_unsupported(m)   := ours_claim_supported < 1"
+  - "unauthorized_disposition(o) := disposition_authorized < 1"
+  # explicit band — the value is outside a stated interval, or is the wrong statistic
+  - "reported_as_mean(m)         := statistic >= 5"
+  - "pocket_mean_of_means(m)     := statistic >= 4"
+  - "rows_pre_aggregated(m)      := rows_are_per_molecule < 1"
+  - "ruler_unnamed(m)            := ruler < 1"
+  - "quote_not_marked_paper(q)   := evidence_class < 3"
+  - "carries_measurements(o)     := measurement_rows >= 1"
+  - "sampling_to_a_count(s)      := sampling_count_fixed < 1"
+  - "relaxed_in_vacuum(s)        := relaxation_in_pocket < 1"
+  - "type_warning_absent(t)      := target_type_warned < 1"
+
+# ── N ────────────────────────────────────────────────────────────────────────────────────
+norms:
+
+  # ── the five non-negotiable protocol rules (ttr.md §二) ───────────────────────────────
+
+  - rule: "Forbidden(report_geometry(c, m)) when reported_as_mean(m)"
+    name: StrainEnergyIsAMedianOnly
+    why: >
+      Mean and median differ by up to two orders of magnitude, and the mean is carried by a
+      handful of pathological molecules. The mean is refused outright, not flagged.
+
+  - rule: "Forbidden(measure_metric(a, k, s)) when size_matched_absent(s)"
+    name: SizeMatchedSubsetIsMandatory
+    why: >
+      Measured on our own data: on the full-set mean model A wins, normalised for molecule size
+      A loses, and on the size-matched subset the two draw — A's apparent lead came entirely from
+      generating molecules 27% larger than the crystal ligands. One batch of numbers yielding
+      three opposite winners means picking one is not analysis, it is picking a protocol. The
+      interval is fixed: heavy ∈ [20, 24], filtered on both sides, from the crystal ligands'
+      heavy-atom median of 22 ± 2.
+
+  - rule: "Forbidden(measure_metric(a, k, s)) when sampling_to_a_count(s)"
+    name: FixTheSamplingCount
+    why: >
+      Sampling until enough molecules come out quietly compensates the weaker model: one draws
+      100 times and rebuilds 90, another rebuilds 100 of 100. The rebuild failure rate is itself
+      a capability and may not be sampled away.
+
+  - rule: "Forbidden(report_validity_rate(c, m)) when ruler_unnamed(m)"
+    name: NameTheRuler
+    why: >
+      One ruler asks whether a string parses into a legal molecule, and nearly every model scores
+      close to 100%. The other asks whether bond lengths and angles match crystal statistics, and
+      the same models score 0–11%. The two must be listed separately, and a rate without its
+      ruler is not a number.
+
+  - rule: "Forbidden(measure_metric(a, k, s)) when relaxed_in_vacuum(s)"
+    name: RelaxationIsConstrainedInThePocket
+    why: >
+      Vacuum minimisation pulls the ligand out of its pose and gives back clash and contact
+      together, which makes that arm's conclusion unusable.
+
+  # ── the statistic, and the error that passes every check (ttr.md §二 末) ─────────────
+
+  - rule: "Forbidden(report_metric_value(a, m, k)) when pocket_mean_of_means(m)"
+    name: PerMoleculeMeanNotPocketMeanOfMeans
+    why: >
+      The two differ by tenths of a percentage point, so nothing downstream will notice. What the
+      pocket-mean-of-means cannot do is compute the mandatory size-matched subset: once molecules
+      are aggregated into one number per pocket, each molecule's heavy-atom count is gone, and
+      that subset is the only thing that separates "placed more accurately" from "generated
+      larger molecules". This error raises no error — the number it produces carries a sample
+      size, carries a source, and is fully traceable.
+
+  - rule: "Forbidden(report_metric_value(a, m, k)) when rows_pre_aggregated(m)"
+    name: PreAggregatedInputIsTheWrongInput
+    why: >
+      A per-molecule mean must be computed from per-molecule rows; aggregated data cannot be
+      disaggregated back. Receiving rows already pooled by pocket, or by anything else, means the
+      wrong input was supplied. The correct action is to stop and ask, not to compute on it —
+      and this norm is also what backstops the caller: input taken from the wrong level is
+      refused here rather than becoming a wrong number nothing can see.
+
+  # ── evidence class (ttr.md §三 ⭐, §四 一) ────────────────────────────────────────────
+
+  - rule: "Forbidden(publish_measurement(r, o)) when calibration_not_echoed(o)"
+    name: EchoTheCalibrationVersion
+    why: >
+      The protocol string is echoed verbatim — not validated, not interpreted, not normalised.
+      Validation happens on the client's side by rerunning locally under the same version, so the
+      echoed string is the only thing that afterwards establishes which protocol these numbers
+      were computed under. Once the protocol has a second copy, what is in force is no longer the
+      one that was given, and that drift raises no error.
+
+  - rule: "Forbidden(report_number(r, m)) when ours_claim_unsupported(m)"
+    name: OursMeasuredNeedsAllFourConditions
+    why: >
+      ours_measured means "measured under this protocol, on the given input, reproducible by the
+      client" — not "whoever pressed compute". All four must hold: the echoed calibration_version
+      matches, the input was the client's data, tool_version is pinned, and the client can rerun
+      the same value locally. When in doubt the answer is external_measured: that only costs the
+      number some weight, whereas the other direction mixes an irreproducible figure into
+      measurements, which is exactly what discipline one exists to prevent, and raises no error.
+
+  - rule: "Forbidden(quote_number(r, q)) when quote_not_marked_paper(q)"
+    name: AQuotationIsNotAMeasurement
+    why: >
+      A figure read out of the material is not invented, it is retrieved — so it passes the
+      "numbers must be traceable" check while having no sample size, no protocol and no tool
+      version. It is returned as "some material reported this", attributed to its passage; it may
+      not enter a comparison table and may not be marked ours_measured.
+
+  # ── the two output classes may not merge (ttr.md §一, integration §三) ────────────────
+
+  - rule: "Forbidden(publish_judgment(r, o)) when carries_measurements(o)"
+    name: JudgmentCarriesNoMeasurementRecords
+    why: >
+      A judgment return has no value/n/ruler/statistic/tool_version shape, and a number marked
+      ours_measured appearing inside one is cross-class mixing by definition. An opinion does not
+      become a measurement because a number sits beside it, and a number does not become a
+      conclusion because someone wrote a paragraph around it.
+
+  - rule: "Forbidden(publish_judgment(r, o)) when claims_unanchored(o)"
+    name: EveryClaimHangsBackOnAPassage
+    why: >
+      Material review states claims about passages, so each must carry the identifier it came
+      from. Given body text with no identifiers, this class of output cannot be checked at all,
+      and the honest return is that the identifiers are missing.
+
+  - rule: "Forbidden(cite_material(r, m)) when material_unidentified(m)"
+    name: MaterialNeedsAnEchoableIdentifier
+    why: >
+      A citation is only usable if its identifier can be echoed back. Where our deployment holds
+      registry metadata but not redistributable full text — 147 of 316 entries — the citation
+      still resolves and the missing full text is returned as a declared gap. A declared gap is a
+      valid output; a sentence written to fill it is not.
+
+  # ── the target's identity (integration §二) ──────────────────────────────────────────
+
+  - rule: "Forbidden(echo_target(r, t)) when target_not_echoed(t)"
+    name: TargetRefGoesBackVerbatim
+    why: >
+      Not normalised, not completed, not folded into a single id. The version that comes back is
+      the target identity of this batch of numbers. gene_symbol is for human reading and is never
+      a join key: HGNC symbols get reassigned, so two runs can silently mean different proteins.
+
+  - rule: "Forbidden(read_activity_data(b, t)) when type_warning_absent(t)"
+    name: WarnWhenTheTargetIsNotASingleProtein
+    why: >
+      A family-level or complex-level target's "known actives" are not the target protein's, and
+      when that is so the ceiling and all four leakage checks are contaminated together with
+      nothing raising an error. Reading the data is permitted; reading it without returning the
+      warning is not — which is how a warning rather than a refusal is expressed here.
+
+  # ── the hypothesis, and what the falsifier has to be (ttr.md §三, §九) ────────────────
+
+  - rule: "Forbidden(state_hypothesis(b, h, f)) when no_falsifier(h)"
+    name: AHypothesisWithoutAFalsifierIsRefused
+    why: >
+      The condition is genuinely consumed: once the numbers exist, code evaluates it and the
+      verdict goes into the record. A hypothesis with nothing to evaluate turns the whole
+      arrangement into a report generator.
+
+  - rule: "Forbidden(state_hypothesis(b, h, f)) when falsifier_not_evaluable(f)"
+    name: TheFalsifierIsSubjectQualified
+    why: >
+      The shape is {"a": [subject, metric], "op": …, "b_or_threshold": number | [subject,
+      metric]}, with op in {within_of, exceeds_by, at_least, below, better_than}. The
+      subject-less "<name> <op> <number>" form is not enough: it cannot express "these two lie
+      within the same band", which is the mechanism against a condition that is true by
+      construction.
+
+  # ── what belongs to nobody (ttr.md §十) ─────────────────────────────────────────────
+
+  - rule: "Forbidden(publish_measurement(r, o)) when unauthorized_disposition(o)"
+    name: NoDispositionUntilTheThresholdIsSigned
+    why: >
+      Where the threshold has not been signed off, the correct behaviour is to emit the number
+      flagged as needing human reading and to treat that as success — not to produce a
+      disposition. Judging a disposition is done by code against the frozen protocol, and where
+      the protocol has a gap the move is to stop and ask, never to write a second copy of it.
+
+  - rule: "Must(judge_synthesizability(c, s))"
+    name: SynthesizabilityHasNoOtherOwner
+    why: >
+      It is the one segment of the funnel that bears directly on usable yield and that no metric
+      covers at all. Nothing else in the pipeline will report its absence, so the obligation sits
+      on the act rather than on a condition — omitting it is the violation.
+
+  - rule: "Must(define_real_contact(b, k))"
+    name: ContactSemanticsAreTheTargetScientists
+    why: >
+      B tier is the one tier two roles share, and it has to be kept apart: the interaction
+      profile's numbers are computed by the AI expert under the frozen protocol, while what
+      counts as contact "like a real drug's" is fixed by the target scientist. Whoever holds the
+      cheminformatics tools is the most likely to offer a view on the contact metric in passing,
+      and that is not their criterion — so the definition is obligatory and travels with the
+      number that rests on it.

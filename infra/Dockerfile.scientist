@@ -1,0 +1,71 @@
+# The scientist-v1 contract layer, packaged to be run by the client rather than by us.
+#
+# Integration §五 puts two options on the table and picks one:
+#
+#     远端执行        分子与结构发到你方的服务 —— 分子出仓库,等同对外发布
+#     你方交付、我方本地跑   交一个容器,我方本地执行,口径与分子都不出我方环境
+#     我方倾向第二条。请按第二条准备。
+#
+# So this image is the deliverable. Three properties follow from that, and each is enforced here
+# rather than described:
+#
+#   * **It holds no state.** Every value the contract reads arrives with the request — a
+#     statistic, a sample size, an echoed protocol string. Nothing about a run persists, so
+#     running it inside an environment we never see loses nothing.
+#   * **It makes no outbound call.** No LLM client, no Neo4j, no Postgres. Those extras are
+#     omitted from the install rather than left unconfigured, because an unconfigured client is
+#     one environment variable away from sending a molecule somewhere.
+#   * **It carries only redistributable material.** 169 of our 316 registry entries are CC BY and
+#     travel; the other 147 do not. The full registry does travel, so their citations still
+#     resolve with a named gap.
+#
+#   python scripts/pack_corpus.py ~/Downloads/papers build/corpus
+#   docker build -f infra/Dockerfile.scientist -t loka-scientist:v1 .
+#   docker run --rm -p 8100:8100 loka-scientist:v1
+#   curl localhost:8100/scientist/contract
+#
+# To use material the licence keeps out of the image, mount your own copy over it:
+#   docker run --rm -p 8100:8100 -v /your/corpus:/corpus:ro loka-scientist:v1
+
+FROM python:3.11-slim
+
+WORKDIR /app
+
+COPY pyproject.toml /app/
+COPY libs /app/libs
+COPY services /app/services
+COPY examples /app/examples
+
+# No optional extras. ``[neo4j]``, ``[postgres]`` and ``[llm]`` are the three that reach the
+# network, and the contract path uses none of them: the ontology is loaded from a file and every
+# value is passed in.
+RUN pip install --no-cache-dir \
+    ./libs/loka-schemas \
+    ./services/ontology \
+    ./services/state \
+    ./services/causal \
+    ./services/knowledge \
+    ./services/adapters \
+    ./services/compiler \
+    ./services/grounding \
+    ./services/serving \
+    ./services/api
+
+# The redistributable pack, written by scripts/pack_corpus.py. Built as its own layer so
+# rebuilding the code does not re-copy the corpus.
+COPY build/corpus /corpus
+ENV LOKA_PAPERS=/corpus
+
+# Fail the build rather than the first request if the contract does not load or a norm has come
+# loose from its act. A container that starts and then refuses everything is worse than one that
+# was never produced: at acceptance time it reads as a reproduction failure.
+RUN python -c "\
+from loka_api.world import build_scientist_world; \
+e = build_scientist_world().engine; \
+n = sum(len(e.norms_for(a.name)) for a in e.action_types()); \
+assert e.version == 'scientist-v1', e.version; \
+assert n == 20, f'expected 20 norms attached to acts, found {n}'; \
+print(f'{e.version}: {len(e.entity_types())} entities, {n} norms')"
+
+EXPOSE 8100
+CMD ["uvicorn", "loka_api.app:app", "--host", "0.0.0.0", "--port", "8100"]

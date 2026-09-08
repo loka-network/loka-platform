@@ -18,7 +18,13 @@ from loka_compiler import CompileError, compile_wqt
 from loka_schemas import TypedQuery
 from pydantic import BaseModel
 
-from .world import World, build_roles_world, build_supply_world, build_world_from_env
+from .world import (
+    World,
+    build_roles_world,
+    build_scientist_world,
+    build_supply_world,
+    build_world_from_env,
+)
 
 #: Which refusal a grounding failure is. The names are the binder's exception classes, so a
 #: new failure mode surfaces as an unmapped name rather than being quietly folded into an
@@ -163,6 +169,49 @@ class OutputRequest(BaseModel):
 class FalsifyRequest(BaseModel):
     condition: str
     measurements: dict[str, Any] = {}
+
+
+class ScientistCheckRequest(BaseModel):
+    """One output of the evaluation contract, checked for whether it may enter a report.
+
+    Everything the check reads arrives here. Nothing is looked up, and nothing persists — which
+    is what lets the same code run inside the client's own environment, where neither the frozen
+    protocol nor the molecules ever leave.
+    """
+
+    #: target_scientist | chemist | ai_expert. Exactly one: an output that cannot be attributed
+    #: to a single role makes every "you may not" boundary unenforceable.
+    role: str
+    #: measurement | judgment. The two classes may not be merged or support each other.
+    output_class: str = "measurement"
+    #: The protocol string as it was handed to us, so the echo can be compared against it rather
+    #: than trusted. Validation belongs to the client; comparison is all that happens here.
+    calibration_version_given: str | None = None
+    #: The output-level fields — role, denominator_basis, calibration_version, tier, and for a
+    #: judgment, mode / falsified_if / basis.
+    output: dict[str, Any] = {}
+    #: The numeric records, each of which must carry all eight mandatory fields.
+    measurements: list[dict[str, Any]] = []
+    #: Figures read out of the supplied material. Kept in their own field precisely so nothing
+    #: downstream can place one in a comparison table by accident.
+    quoted_numbers: list[dict[str, Any]] = []
+    #: The target's identity, to be echoed back field for field.
+    target_ref: dict[str, Any] | None = None
+    #: Material identifiers each claim hangs back on.
+    citations: list[str] = []
+
+
+class MaterialRequest(BaseModel):
+    citations: list[str] = []
+
+
+class ScientistFalsifyRequest(BaseModel):
+    """A subject-qualified falsification condition, and the values to evaluate it against."""
+
+    falsifier: dict[str, Any]
+    #: Keyed by subject, each holding that subject's metrics — because the condition compares
+    #: subjects, which is the whole reason the subject-less form was insufficient.
+    observations: dict[str, Any] = {}
 
 
 class TargetRequest(BaseModel):
@@ -327,7 +376,11 @@ def create_app(world: World | None = None) -> FastAPI:
     # the world carries — but this ontology lived only behind its own endpoints, so nothing
     # could reach it that way. Registering it is the whole of the change; `kb_id: "supply"`
     # now goes through the same chain as any built knowledge base.
-    for name, build in (("supply", build_supply_world), ("roles", build_roles_world)):
+    for name, build in (
+        ("supply", build_supply_world),
+        ("roles", build_roles_world),
+        ("scientist", build_scientist_world),
+    ):
         try:
             app.state.kb_worlds[name] = build()
         except Exception as exc:  # noqa: BLE001 - a missing dataset must not stop the service
@@ -970,6 +1023,223 @@ def create_app(world: World | None = None) -> FastAPI:
         from .roles import evaluate_falsifier
 
         return evaluate_falsifier(req.condition, req.measurements)
+
+    # ── the evaluation role contract (ttr.md) ────────────────────────────────────────────
+    def _scientist_world() -> World:
+        w = app.state.kb_worlds.get("scientist")
+        if w is None:
+            raise HTTPException(
+                status_code=503,
+                detail="the scientist ontology is not registered on this deployment",
+            )
+        return w
+
+    @app.get("/scientist/contract")
+    def scientist_contract() -> dict[str, Any]:
+        """What scientist-v1 declares — read off the ontology, not written out here.
+
+        A caller integrating against this needs to know which acts exist, which role may perform
+        each, what fields each output must carry, and which rules speak over it. Serving that
+        from the ontology means the description cannot drift from what is enforced, which is the
+        failure integration §〇 warns about: a declaration that no longer matches the code reads
+        at acceptance time as a reproduction failure.
+        """
+        from . import scientist as S
+
+        engine = _scientist_world().engine
+        acts = []
+        for action in engine.action_types():
+            constraint = next(
+                (c for c in engine.ontology.constraints if c.verb == action.verb), None
+            )
+            acts.append({
+                "act": action.verb.lower(),
+                "role_required": getattr(constraint, "agent_must_be", None),
+                "object": action.target,
+                "complement": action.complement,
+                "norms": [
+                    {
+                        "name": n.name,
+                        "status": str(getattr(n.status, "value", n.status)),
+                        "condition": n.when or None,
+                        "why": " ".join((n.rationale or "").split()),
+                    }
+                    for n in engine.norms_for(action.name)
+                ],
+            })
+        return {
+            "contract": S.CONTRACT,
+            "ontology_version": engine.version,
+            "roles": sorted(S.ROLE),
+            "acts": acts,
+            "required_fields": {
+                entity: sorted(
+                    name for name, p in engine.properties_of(entity).items() if p.required
+                )
+                for entity in ("Measurement", "MeasurementOutput", "JudgmentOutput", "TargetRef")
+            },
+            "encodings": S._ENUMS,
+            "falsifier_ops": S.FALSIFIER_OPS,
+        }
+
+    @app.post("/scientist/check")
+    def scientist_check(req: ScientistCheckRequest) -> dict[str, Any]:
+        """Whether this output may enter a report, and where it fails if not.
+
+        The one thing this must never do is answer "looks fine". Nearly every failure ttr.md
+        names raises no error on its own: a pocket-mean-of-means carries a sample size and a
+        source and is fully traceable; a number quoted out of the material passes every
+        traceability check while having no n, no protocol and no tool version; a field quietly
+        defaulted is indistinguishable from a measured one. So the return is a verdict with the
+        failing rule named, and an unreadable condition is reported as unreadable rather than
+        counted as a pass.
+        """
+        from . import scientist as S
+
+        engine = _scientist_world().engine
+        given = req.calibration_version_given
+
+        output_values, rejected = S.encode({**req.output, "role": req.role})
+        findings: list[dict[str, Any]] = []
+        for r in rejected:
+            findings.append({"kind": "unrecognised_value", **r})
+
+        # The two conjunctions the condition language cannot express, reduced from what the
+        # caller supplied rather than taken on trust.
+        authorized = S.disposition_authorized(req.output)
+        output_values["disposition_authorized"] = authorized["authorized"]
+        output_values.setdefault(
+            "calibration_echoed",
+            1 if given is not None and req.output.get("calibration_version") == given else 0,
+        )
+
+        is_judgment = req.output_class == "judgment"
+        entity = "JudgmentOutput" if is_judgment else "MeasurementOutput"
+        act = "PublishJudgment" if is_judgment else "PublishMeasurement"
+        if is_judgment:
+            output_values["measurement_rows"] = len(req.measurements)
+
+        record = S.check_record(engine, entity, output_values)
+        norms = S.check_norms(engine, act, output_values)
+
+        # Each numeric record on its own — the eight mandatory fields, and the evidence class it
+        # claims. ours_measured is not accepted as stated; the four conditions are evaluated.
+        measurements = []
+        for raw in req.measurements:
+            values, bad = S.encode(raw)
+            claim = S.ours_claim_supported({**values, "calibration_version":
+                                            raw.get("calibration_version",
+                                                    req.output.get("calibration_version"))}, given)
+            values["ours_claim_supported"] = claim["supported"]
+            measurements.append({
+                "measurement_id": raw.get("measurement_id"),
+                "unrecognised_values": bad,
+                "completeness": S.check_record(engine, "Measurement", values),
+                "ours_claim": claim,
+                "norms": S.check_norms(engine, "ReportNumber", values),
+                "metric_value_norms": S.check_norms(engine, "ReportMetricValue", values),
+            })
+
+        quoted = [
+            {
+                "quote_id": q.get("quote_id"),
+                "completeness": S.check_record(engine, "QuotedNumber", S.encode(q)[0]),
+                "norms": S.check_norms(engine, "QuoteNumber", S.encode(q)[0]),
+            }
+            for q in req.quoted_numbers
+        ]
+
+        target = None
+        if req.target_ref is not None:
+            values, _ = S.encode(req.target_ref)
+            values.setdefault(
+                "target_type_warned",
+                1 if values.get("target_type", 1) == 1 else int(bool(req.target_ref.get("warning")))
+            )
+            target = {
+                "completeness": S.check_record(engine, "TargetRef", values),
+                "echo_norms": S.check_norms(engine, "EchoTarget", values),
+                "activity_norms": S.check_norms(engine, "ReadActivityData", values),
+            }
+
+        material = None
+        if req.citations:
+            material = S.resolve_material(req.citations, S.load_registry())
+
+        def failures(block: dict[str, Any]) -> list[str]:
+            return [v["norm"] for v in block.get("violations", [])]
+
+        blocking: list[str] = list(failures(norms))
+        for m in measurements:
+            blocking += failures(m["norms"]) + failures(m["metric_value_norms"])
+            blocking += [f"missing:{f}" for f in m["completeness"]["missing_required"]]
+        for q in quoted:
+            blocking += failures(q["norms"])
+        if target:
+            blocking += failures(target["echo_norms"]) + failures(target["activity_norms"])
+        blocking += [f"missing:{f}" for f in record["missing_required"]]
+
+        unreadable = list(norms["unreadable"])
+        for m in measurements:
+            unreadable += m["norms"]["unreadable"] + m["metric_value_norms"]["unreadable"]
+
+        return {
+            "contract": S.CONTRACT,
+            "ontology_version": engine.version,
+            "admissible": not blocking and not findings,
+            "blocking": sorted(set(blocking)),
+            "findings": findings,
+            "output_class": req.output_class,
+            "role": req.role,
+            "output": {"completeness": record, "norms": norms, "disposition": authorized},
+            "measurements": measurements,
+            "quoted_numbers": quoted,
+            "target_ref": target,
+            "material": material,
+            #: Conditions that could not be read. Reported rather than folded into the verdict:
+            #: an unsupplied attribute is a gap in the input, not a rule that passed.
+            "unreadable_conditions": unreadable,
+        }
+
+    @app.post("/scientist/falsify")
+    def scientist_falsify(req: ScientistFalsifyRequest) -> dict[str, Any]:
+        """Evaluate a subject-qualified falsification condition.
+
+        The subject-less form ``<name> <op> <number>`` — which is what ``/falsify`` accepts — is
+        what ttr.md §三 calls insufficient: it cannot write "these two lie within the same band",
+        and that is the mechanism against a condition true by construction. Here both sides may
+        name a (subject, metric) pair, and a comparative op with no stated tolerance is
+        unevaluable rather than silently given a band of zero.
+        """
+        from . import scientist as S
+
+        return S.evaluate_falsifier(req.falsifier, req.observations)
+
+    @app.post("/scientist/material")
+    def scientist_material(req: MaterialRequest) -> dict[str, Any]:
+        """Resolve cited material, separating "not held" from "held but not shippable".
+
+        Two answers a single boolean would merge. Where the licence keeps a paper out of this
+        deployment the citation still resolves off registry metadata, and the absent full text
+        comes back as a declared gap — which integration §〇 counts as a valid output, where a
+        sentence written to cover it does not.
+        """
+        from . import scientist as S
+
+        return S.resolve_material(req.citations, S.load_registry())
+
+    @app.get("/scientist/capability")
+    def scientist_capability() -> dict[str, Any]:
+        """The capability declaration, cross-checked against what the contract actually enforces.
+
+        Integration §〇 makes this the one thing that must happen before any work, and warns that
+        a declaration which drifts from the code is read at acceptance as a reproduction failure.
+        So it is not served as prose: each item claiming full support names the act or field that
+        backs it, and an item claiming support with nothing behind it is reported as unbacked.
+        """
+        from .capability import declaration
+
+        return declaration(_scientist_world().engine)
 
     @app.post("/supply/reach")
     def supply_reach(req: ReachRequest) -> dict[str, Any]:

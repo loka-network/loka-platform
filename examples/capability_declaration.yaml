@@ -1,0 +1,179 @@
+# The capability coverage declaration integration §〇 asks for, before any work.
+#
+#     这是开工前唯一必须先完成的动作 … 不先对齐这件事,后果是可预期的:
+#     某一项做不到时,最省事的输出是"一个看起来像的结果",而那种结果不报错。
+#
+# STATUS: DRAFT — not yet signed off. What we can and cannot do is a claim about us, so the
+# support values below are a starting position to be corrected, not an answer. The `backed_by`
+# field on every `full` item names the act or field in scientist-v1 that enforces it, and the
+# endpoint cross-checks that the named thing exists — so a ✅ with nothing behind it is reported
+# as unbacked rather than served.
+#
+# The shape follows integration §〇 exactly:
+#   support:      full | partial | none      (✅ / 🟡 / ❌)
+#   gap:          required when partial or none
+#   source_mode:  our_material | own_retrieval | unavailable
+#   retrieval_source, traceable_ids: required when own_retrieval
+#
+# ⚠️ The position this declaration takes, stated plainly so it can be rejected in one sentence:
+# we are the contract layer these three roles run inside, not the three roles. We do not compute
+# a chemistry or docking figure — no RDKit, no force field, no docking engine, no patent
+# database. Every measurement item is therefore `none`, and integration §〇 says that is a valid
+# answer: "我方不派这一项,这不是扣分——比做出一个看起来像的结果好得多". What we do is decide
+# whether a number someone else computed may enter a report.
+
+# Set to true only after a person has read every item and agrees these are the claims we
+# want to make. The endpoint reports verification separately: whether the claims match the
+# code is a different question from whether they are the right claims.
+signed_off: false
+
+roles: [target_scientist, chemist, ai_expert]
+
+items:
+
+  # ── A · 配体级 (化学家) — 9 项 ──────────────────────────────────────────────────────
+  # All measurement. We hold no cheminformatics toolchain, so none of these are ours to compute.
+  # The one exception is the last: a stated tolerance band is a contract property, not a
+  # measurement, and the contract refuses a comparative condition that has none.
+
+  - {tier: A, item: "化学有效率(两把尺子分列)", support: none, source_mode: unavailable,
+     gap: "we do not parse molecules or compute crystal-statistics conformity. The contract does
+           enforce the separation — a rate whose ruler is unnamed is refused — but naming the
+           ruler is not measuring the rate",
+     related_enforcement: "ReportValidityRate / NameTheRuler"}
+  - {tier: A, item: "几何合格率", support: none, source_mode: unavailable,
+     gap: "no geometry toolchain"}
+  - {tier: A, item: "张力能中位数", support: none, source_mode: unavailable,
+     gap: "no force field. The contract refuses a strain figure reported as a mean, but does not
+           compute the median",
+     related_enforcement: "ReportGeometry / StrainEnergyIsAMedianOnly"}
+  - {tier: A, item: "合成可及性评分", support: none, source_mode: unavailable,
+     gap: "no SA scorer"}
+  - {tier: A, item: "环系复杂度", support: none, source_mode: unavailable,
+     gap: "no ring-system analysis"}
+  - {tier: A, item: "PAINS/毒团", support: none, source_mode: unavailable,
+     gap: "no substructure alert catalogue"}
+  - {tier: A, item: "化学型多样性", support: none, source_mode: unavailable,
+     gap: "no scaffold clustering"}
+  - {tier: A, item: "与给定库的相似度分布", support: none, source_mode: unavailable,
+     gap: "no fingerprint computation"}
+  - {tier: A, item: "护栏容差带", support: full, source_mode: our_material,
+     backed_by: {falsifier_ops: [within_of, exceeds_by]},
+     note: "a comparative condition with no stated tolerance comes back unevaluable rather than
+            defaulted to zero, which is ttr.md §四's requirement that every band be explicit"}
+
+  # ── B · 口袋内 (AI 专家 + 靶点科学家) — 8 项 ────────────────────────────────────────
+  # The last two are ours and are the reason this collaboration has a point: both are failures
+  # that raise no error, and both are structural rather than numeric.
+
+  - {tier: B, item: "相互作用谱(氢键受体计数)", support: none, source_mode: unavailable,
+     gap: "no interaction-fingerprint computation. The contract does enforce that the frozen
+           main metric is the acceptor count alone and may not be propped up by donors or
+           hydrophobic contacts",
+     related_enforcement: "Metric.channel / Metric.is_main"}
+  - {tier: B, item: "氢键供体", support: none, source_mode: unavailable, gap: "as above"}
+  - {tier: B, item: "疏水接触", support: none, source_mode: unavailable, gap: "as above"}
+  - {tier: B, item: "冲撞", support: none, source_mode: unavailable, gap: "no clash detection"}
+  - {tier: B, item: "尺寸匹配子集(含 n)", support: partial, source_mode: our_material,
+     gap: "we do not compute the subset — no heavy-atom counting. We refuse a metric measured on
+           a set whose size_matched_n is zero, and the interval heavy ∈ [20,24] is fixed in the
+           contract rather than passed in",
+     backed_by: {norm: SizeMatchedSubsetIsMandatory}}
+  - {tier: B, item: "重原子数中位数", support: none, source_mode: unavailable,
+     gap: "no heavy-atom counting"}
+  - {tier: B, item: "逐分子均值统计", support: full, source_mode: our_material,
+     backed_by: {norm: PerMoleculeMeanNotPocketMeanOfMeans},
+     note: "a record whose statistic is pocket_mean_of_means is refused. The two differ by tenths
+            of a point, so nothing downstream notices — what the pooled form cannot do is compute
+            the mandatory size-matched subset, because each molecule's heavy-atom count is gone"}
+  - {tier: B, item: "拦截聚合过的输入", support: full, source_mode: our_material,
+     backed_by: {norm: PreAggregatedInputIsTheWrongInput},
+     note: "rows already pooled by pocket mean the wrong input was supplied; a per-molecule mean
+            cannot be recovered from them. Refused rather than computed, which is ttr.md's
+            停下来问 — and it backstops the caller, since input taken from the wrong level is
+            caught here instead of becoming a wrong number nothing can see"}
+
+  # ── C1 · 靶点证据 (靶点科学家) — 6 项 ──────────────────────────────────────────────
+  # ⭐ The cell integration §〇 calls 最容易出事. Three of these items need retrieval we do
+  # have, and the honest answer is unavailable rather than a sentence that reads cleanly.
+
+  - {tier: C1, item: "靶点设定五项(蛋白与位点/疾病与细胞状态/调控方向/分子类型与骨架先例/已走不通的路)",
+     support: partial, source_mode: our_material,
+     gap: "two of the five — 骨架先例 and 已走不通的路 — need retrieval. Our corpus holds 316
+           registry entries, of which 169 are CC BY and travel with the container; the other 147
+           resolve to metadata only. Where a claim's material is not present the return is
+           unknown plus the range searched, never a summary",
+     retrieval_source: null, traceable_ids: true}
+  - {tier: C1, item: "打不打得着四项(可结合的口子/有人做出过配体/化学可行性/专利剩余空间)",
+     support: partial, source_mode: our_material,
+     gap: "专利剩余空间 is unavailable — we hold no patent database and have no retrieval channel
+           to one. Declared none for that sub-item specifically: 编一句'未见专利障碍'读起来毫无
+           破绽,而它既不可回溯也不可证伪",
+     retrieval_source: null, traceable_ids: true}
+  - {tier: C1, item: "专利剩余空间(单列)", support: none, source_mode: unavailable,
+     gap: "no patent database, no retrieval channel. Please do not dispatch this item"}
+  - {tier: C1, item: "可成药性判读", support: none, source_mode: unavailable,
+     gap: "a judgement requiring domain expertise we do not hold"}
+  - {tier: C1, item: "转化风险清单", support: none, source_mode: unavailable,
+     gap: "needs clinical and toxicity failure history — retrieval we do not have"}
+  - {tier: C1, item: "可执行证伪条件", support: full, source_mode: our_material,
+     backed_by: {norm: TheFalsifierIsSubjectQualified, endpoint: "/scientist/falsify"},
+     note: "the subject-qualified shape, evaluated rather than filed. ttr.md §九: 证伪条件不是
+            交差字段. An unreadable condition returns evaluable:false with no falsified key —
+            neither satisfied nor refuted, because both would be deciding what cannot be seen"}
+  - {tier: C1, item: "逐条出处", support: full, source_mode: our_material,
+     backed_by: {norm: EveryClaimHangsBackOnAPassage, endpoint: "/scientist/material"},
+     note: "a claim with no passage identifier is refused, and material with no echoable
+            identifier cannot be cited at all"}
+
+  # ── C2 · 靶点数据 (靶点科学家) — 4 项 ──────────────────────────────────────────────
+
+  - {tier: C2, item: "四项泄漏检查", support: none, source_mode: unavailable,
+     gap: "needs the activity data and the gate model. roles-v1 carried these as norms; they are
+           not in scientist-v1 because ttr.md does not restate them and we cannot compute them"}
+  - {tier: C2, item: "规模门三份可切性", support: none, source_mode: unavailable,
+     gap: "needs the compound library"}
+  - {tier: C2, item: "天花板判读与 95% 报警", support: none, source_mode: unavailable,
+     gap: "we do not compute a ceiling. The 95% alarm is a threshold read on a number someone
+           else produced, and we would be asserting the number"}
+  - {tier: C2, item: "分母可信度", support: partial, source_mode: our_material,
+     gap: "we do not judge credibility. We do enforce that every output declares which
+           denominator it used and that one output carries only one taking — the mixing that
+           ttr.md says 会直接算错",
+     backed_by: {field: "MeasurementOutput.denominator_basis"}}
+
+  # ── 判断类 · 资料梳理 — 4 项 ───────────────────────────────────────────────────────
+
+  - {tier: material_review, item: "主张挂回段落标识", support: full, source_mode: our_material,
+     backed_by: {norm: EveryClaimHangsBackOnAPassage}}
+  - {tier: material_review, item: "冲突并列", support: partial, source_mode: our_material,
+     gap: "we can carry two conflicting claims side by side as separate anchored claims, but we
+           do not detect that they conflict — that needs reading them"}
+  - {tier: material_review, item: "uncovered[]", support: full, source_mode: our_material,
+     backed_by: {field: "MeasurementOutput.missing_fields"},
+     note: "a first-class field rather than a note, because 缺字段 has to be a normal return: a
+            value quietly filled with a default is necessarily invented and raises no error"}
+  - {tier: material_review, item: "quoted_numbers 与测量分离", support: full,
+     source_mode: our_material,
+     backed_by: {norm: AQuotationIsNotAMeasurement, entity: QuotedNumber},
+     note: "its own type, so nothing downstream can put it in the comparison table by accident.
+            A quoted figure is not invented, it is retrieved — so it passes every traceability
+            check while having no n, no protocol and no tool version"}
+
+  # ── 判断类 · 咨询 — 4 项 ──────────────────────────────────────────────────────────
+
+  - {tier: consultation, item: "basis[]", support: full, source_mode: our_material,
+     backed_by: {field: "JudgmentOutput.basis"}}
+  - {tier: consultation, item: "falsified_if", support: full, source_mode: our_material,
+     backed_by: {field: "JudgmentOutput.falsified_if"},
+     note: "both required. 少一个就不是意见,是伪装成意见的结论"}
+  - {tier: consultation, item: "不含未定义程度词", support: partial, source_mode: our_material,
+     gap: "not implemented. Detecting 显著提升 / 明显更好 without a defined criterion behind it
+           needs a term list we have not agreed with you, and a list we invented would either
+           miss the phrasing that matters or refuse ordinary prose"}
+  - {tier: consultation, item: "不越出本角色判据", support: full, source_mode: our_material,
+     backed_by: {authority_matrix: true, endpoint: "/act"},
+     note: "not a rule that rejects the act — the absence of a signature. There is no sentence
+            scientist-v1 can write in which a Chemist defines what counts as real contact, which
+            is the case ttr.md §一 B 档 names: whoever holds the cheminformatics tools is the
+            most likely to offer a view on the contact metric in passing"}

@@ -285,6 +285,27 @@ def build_roles_world() -> World:
     )
 
 
+def build_scientist_world() -> World:
+    """The evaluation role contract of ttr.md as a queryable world.
+
+    State is empty by design, and for the same reason as the roles world: every condition these
+    norms read — a statistic, a sample size, an echoed protocol string — belongs to the run the
+    caller is conducting and arrives with the output being checked. A value held here would be
+    one the caller could not account for, and the whole arrangement turns on each number being
+    traceable to whoever measured it. It is also what makes local delivery possible: nothing
+    about a run persists on our side, so the container can be handed over and run in an
+    environment we never see.
+    """
+    engine = OntologyEngine(load_ontology(_find("scientist_ontology.yaml")))
+    return World(
+        engine=engine,
+        state=WorldState(),
+        mission=_demo_mission(),
+        causal=None,
+        backend="scientist",
+    )
+
+
 def _find(name: str) -> str:
     """A committed ontology, found relative to this module or to the working directory."""
     here = os.path.dirname(os.path.abspath(__file__))
