@@ -201,6 +201,23 @@ class ScientistCheckRequest(BaseModel):
     citations: list[str] = []
 
 
+class ScreenRequest(BaseModel):
+    """A batch of molecules, and the gates to narrow it by.
+
+    Both come from the caller, and the gates come with their thresholds. Nothing here is a
+    default: a gate with no cut, or with a cut that does not say the frozen protocol is its
+    source, is refused rather than run.
+    """
+
+    #: Per-molecule rows. Whatever metrics a gate reads must appear on the molecule; one that
+    #: does not carry a gate's metric comes back undecided rather than kept.
+    molecules: list[dict[str, Any]] = []
+    #: {gate_id, metric, op, threshold, threshold_source, from_frozen_protocol}
+    gates: list[dict[str, Any]] = []
+    calibration_version_given: str | None = None
+    calibration_version_echoed: str | None = None
+
+
 class MaterialRequest(BaseModel):
     citations: list[str] = []
 
@@ -1227,6 +1244,32 @@ def create_app(world: World | None = None) -> FastAPI:
         from . import scientist as S
 
         return S.resolve_material(req.citations, S.load_registry())
+
+    @app.post("/scientist/screen")
+    def scientist_screen(req: ScreenRequest) -> dict[str, Any]:
+        """Narrow a candidate set by gate, and account for every molecule.
+
+        ttr.md §十 admits this and refuses its neighbour: 收敛候选集 is a role's work, 收敛到结论
+        is nobody's. What separates them is not how small the answer is but where the cut came
+        from — so every gate states its source, and one that does not name the frozen protocol
+        does not run. Refusing to screen is the correct outcome there, not a gap.
+
+        Nothing is dropped. Every molecule comes back with a verdict, and every exclusion names
+        the gate and both numbers, because a count says how many were removed and only the cut
+        says whether removing them was right.
+        """
+        from . import screening
+
+        result = screening.screen(
+            req.molecules,
+            req.gates,
+            calibration_version_given=req.calibration_version_given,
+            calibration_version_echoed=req.calibration_version_echoed,
+        )
+        result["contract"] = "scientist-v1"
+        result["ontology_version"] = _scientist_world().engine.version
+        result["gate_ops"] = screening.GATE_OPS
+        return result
 
     @app.get("/scientist/capability")
     def scientist_capability() -> dict[str, Any]:

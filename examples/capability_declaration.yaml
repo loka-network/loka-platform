@@ -78,11 +78,13 @@ items:
   - {tier: B, item: "氢键供体", support: none, source_mode: unavailable, gap: "as above"}
   - {tier: B, item: "疏水接触", support: none, source_mode: unavailable, gap: "as above"}
   - {tier: B, item: "冲撞", support: none, source_mode: unavailable, gap: "no clash detection"}
-  - {tier: B, item: "尺寸匹配子集(含 n)", support: partial, source_mode: our_material,
-     gap: "we do not compute the subset — no heavy-atom counting. We refuse a metric measured on
-           a set whose size_matched_n is zero, and the interval heavy ∈ [20,24] is fixed in the
-           contract rather than passed in",
-     backed_by: {norm: SizeMatchedSubsetIsMandatory}}
+  - {tier: B, item: "尺寸匹配子集(含 n)", support: full, source_mode: our_material,
+     backed_by: {norm: SizeMatchedSubsetIsMandatory, endpoint: "/scientist/screen"},
+     note: "upgraded from partial once per-molecule rows entered the contract. We do not count
+            heavy atoms — you supply heavy_atoms per molecule — but given that column we compute
+            the subset and its n rather than only refusing a set whose n is zero. The interval is
+            the one cut ttr.md fixes itself (heavy ∈ [20,24], both sides, from the crystal
+            ligands median of 22 ± 2), so it is not passed in and cannot be moved"}
   - {tier: B, item: "重原子数中位数", support: none, source_mode: unavailable,
      gap: "no heavy-atom counting"}
   - {tier: B, item: "逐分子均值统计", support: full, source_mode: our_material,

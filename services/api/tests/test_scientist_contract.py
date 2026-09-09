@@ -90,8 +90,10 @@ def test_contract_is_served_from_the_ontology(client: TestClient) -> None:
     assert set(body["falsifier_ops"]) == {
         "within_of", "exceeds_by", "at_least", "below", "better_than"
     }
-    # Every norm the contract declares is attached to an act; none is inert.
-    assert sum(len(a["norms"]) for a in body["acts"]) == 20
+    # Every norm the contract declares is attached to an act; none is inert. The load-time check
+    # is what makes that true rather than hoped for — it refuses a rule whose condition its act's
+    # participants do not declare, so a norm cannot sit in the file quietly never firing.
+    assert sum(len(a["norms"]) for a in body["acts"]) == 23
 
 
 def test_a_clean_output_is_admissible(client: TestClient) -> None:

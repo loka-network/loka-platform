@@ -139,6 +139,60 @@ entities:
       #: arm's conclusion unusable.
       relaxation_in_pocket: {type: integer}
 
+  # ── One molecule, and the gate it is put through ──────────────────────────────────────
+  # MoleculeSet above is a batch and carries batch statistics. Screening needs the other level:
+  # ttr.md §十 admits 收敛候选集 — "把一批分子按门收到 top-N" — as a role's work, and a gate is
+  # applied one molecule at a time. Both levels are declared because both are real, and because
+  # the pooled level cannot be disaggregated back into this one, which is the whole reason
+  # pocket-mean-of-means is refused.
+  Molecule:
+    has:
+      molecule_id:  {type: string, required: true}
+      #: The size-matched subset is the one threshold ttr.md fixes itself — heavy ∈ [20, 24],
+      #: filtered on both sides, from the crystal ligands' heavy-atom median of 22 ± 2. Given
+      #: this per molecule, the mandatory companion subset becomes computable here rather than
+      #: only checkable, which is the one capability this extension actually adds.
+      heavy_atoms:      {type: integer}
+      sa_score:         {type: double}
+      ring_complexity:  {type: double}
+      #: 1 if a PAINS or toxicophore alert fired.
+      pains_flag:       {type: integer}
+      hb_acceptors:     {type: integer}
+      hb_donors:        {type: integer}
+
+  # A gate is a threshold, and the only question the contract asks about it is where the
+  # threshold came from.
+  Gate:
+    has:
+      gate_id:          {type: string, required: true}
+      #: Which molecule attribute it reads.
+      metric:           {type: string, required: true}
+      #: The cut. Never defaulted — a gate with no threshold is refused, not run at a guess.
+      threshold:        {type: double, required: true}
+      #: Where the number came from, in the client's own words, so it can be checked against
+      #: their frozen protocol.
+      threshold_source: {type: string, required: true}
+      #: ⭐ 1 only if the threshold comes from the frozen protocol. ttr.md §十 puts modifying the
+      #: frozen protocol outside every role and calls it "事后挑口径的全部入口". A threshold we
+      #: chose would be exactly that entrance, and it would not raise an error — it would just
+      #: quietly decide which molecules survive.
+      from_frozen_protocol: {type: integer, required: true}
+
+  # What screening hands over. ttr.md §六 is explicit that this is a parallel arm: it is reported
+  # beside the full result and changes nothing about it.
+  ScreenedArm:
+    has:
+      arm_id:           {type: string,  required: true}
+      n_in:             {type: integer, required: true}
+      n_out:            {type: integer, required: true}
+      #: 1 if every excluded molecule is named with the gate that excluded it. Their own workflow
+      #: document states the rule: "不达标的分子只标注、不删除。你能看到被筛掉的是什么、为什么,
+      #: 而不是拿到一份已经被悄悄裁剪过的名单."
+      exclusions_named: {type: integer, required: true}
+      #: 1 if this arm altered any setting of the main result. Must be 0 — a gate that moves the
+      #: main result is no longer a parallel arm, it is a protocol change made from the side.
+      changed_main_result: {type: integer, required: true}
+
   # ── What a role hands over ────────────────────────────────────────────────────────────
   # Two classes, and ttr.md §一 says mixing them voids both: an opinion does not become a
   # measurement because a number sits next to it, and a number does not become a conclusion
@@ -292,6 +346,19 @@ verbs:
     effect: "the target's activity rows are read under the declared assay filter"
 
   # — the chemist's, and only the chemist's —
+  # Screening one molecule through one gate. The chemist's, because ttr.md §六 makes the
+  # synthesizability screen theirs and calls its product a parallel arm — "这一臂不改动主结果的
+  # 任何设置".
+  - sig:    "screen_molecule(subject: Chemist, object: Molecule, complement: Gate)"
+    act:    institutional
+    as:     ScreenMolecule
+    effect: "the molecule is passed or excluded by this gate"
+
+  - sig:    "publish_arm(subject: Chemist, object: ScreenedArm)"
+    act:    communicative
+    as:     PublishArm
+    effect: "the screened subset is handed over beside the full result"
+
   - sig:    "judge_synthesizability(subject: Chemist, object: MoleculeSet)"
     act:    institutional
     as:     JudgeSynthesizability
@@ -406,6 +473,9 @@ predicates:
   - "sampling_to_a_count(s)      := sampling_count_fixed < 1"
   - "relaxed_in_vacuum(s)        := relaxation_in_pocket < 1"
   - "type_warning_absent(t)      := target_type_warned < 1"
+  - "threshold_not_frozen(g)     := from_frozen_protocol < 1"
+  - "exclusions_unnamed(a)       := exclusions_named < 1"
+  - "arm_moved_main_result(a)    := changed_main_result >= 1"
 
 # ── N ────────────────────────────────────────────────────────────────────────────────────
 norms:
@@ -568,6 +638,33 @@ norms:
       flagged as needing human reading and to treat that as success — not to produce a
       disposition. Judging a disposition is done by code against the frozen protocol, and where
       the protocol has a gap the move is to stop and ask, never to write a second copy of it.
+
+  # ── screening: a gate may narrow, but never on a threshold we chose ──────────────────
+
+  - rule: "Forbidden(screen_molecule(c, m, g)) when threshold_not_frozen(g)"
+    name: TheThresholdIsNotOursToChoose
+    why: >
+      ttr.md §十 puts modifying the frozen protocol outside every role and names it as the whole
+      entrance to picking a protocol after the fact — 只能由人一次性定死. A threshold we supplied
+      would be exactly that entrance, and it would raise nothing: it would simply decide, quietly
+      and every time, which molecules survive. So a gate states where its number came from, and a
+      gate whose number is not from the frozen protocol does not run. Refusing to screen is the
+      correct outcome here, not a gap.
+
+  - rule: "Forbidden(publish_arm(c, a)) when exclusions_unnamed(a)"
+    name: ExcludedMoleculesAreNamedNotDropped
+    why: >
+      Their own workflow document sets this rule for their pipeline and it holds here for the
+      same reason: 不达标的分子只标注、不删除 —— 你能看到被筛掉的是什么、为什么,而不是拿到一份
+      已经被悄悄裁剪过的名单. A count of exclusions says how many; only the names and the gate
+      that stopped each say whether the screening was right.
+
+  - rule: "Forbidden(publish_arm(c, a)) when arm_moved_main_result(a)"
+    name: TheScreenIsAParallelArm
+    why: >
+      ttr.md §六: 这一臂不改动主结果的任何设置. A gate that moves the main result is not a
+      screen any more, it is a protocol change made from the side — and §十 says narrowing the
+      candidate set is a role's work precisely because it does not touch the main result.
 
   - rule: "Must(judge_synthesizability(c, s))"
     name: SynthesizabilityHasNoOtherOwner
