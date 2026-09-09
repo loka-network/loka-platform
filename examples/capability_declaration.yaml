@@ -173,6 +173,17 @@ items:
      backed_by: {endpoint: "/scientist/verify-citation"},
      note: "the shape a fabricated reference takes once identifiers are required: the paper
             checks out, so nothing else gets looked at"}
+  - {tier: material_review, item: "引文核对的语料覆盖", support: partial,
+     source_mode: our_material,
+     backed_by: {endpoint: "/scientist/verify-citation"},
+     gap: "272 of 316 registry entries have extracted text and can be checked against. The other
+           44 come back `unverifiable` with the reason named, never as a pass. By the registry's
+           own fulltext_kind: 189 jats_xml + 78 latex + 5 abstract_only are covered; 10 are pdf
+           whose source we hold but have not extracted (their extraction_confidence is already
+           `low`), 30 the upstream fetch marked off_topic, 3 never resolved, 1 exceeded the size
+           cap. Extracting the 10 PDFs is work, not storage — we would need a PDF and LaTeX
+           extractor we do not have. A delivered container covers fewer still: only the 169
+           redistributable entries travel"}
   - {tier: material_review, item: "主张与被引段落语义相符", support: partial,
      source_mode: our_material,
      gap: "we report vocabulary overlap with the closest passage and name the absent words; we do
