@@ -12,15 +12,22 @@
 #   * **It holds no state.** Every value the contract reads arrives with the request — a
 #     statistic, a sample size, an echoed protocol string. Nothing about a run persists, so
 #     running it inside an environment we never see loses nothing.
-#   * **It makes no outbound call.** No LLM client, no Neo4j, no Postgres. Those extras are
-#     omitted from the install rather than left unconfigured, because an unconfigured client is
-#     one environment variable away from sending a molecule somewhere.
+#   * **It makes no outbound call, by default.** No LLM client, no Neo4j, no Postgres. Those
+#     extras are omitted from the install rather than left unconfigured, because an unconfigured
+#     client is one environment variable away from sending a molecule somewhere.
+#
+#     ``--build-arg LLM=1`` installs the LLM client, and that trades the property away: the image
+#     can then reach a model endpoint, so the guarantee becomes "not configured" rather than
+#     "cannot". It exists because ``/scientist/draft`` needs a model and the other eight endpoints
+#     do not — so our own deployment builds with it, and an image handed to the client is built
+#     without. The two are one flag apart on purpose, and the default is the safe one.
 #   * **It carries only redistributable material.** 169 of our 316 registry entries are CC BY and
 #     travel; the other 147 do not. The full registry does travel, so their citations still
 #     resolve with a named gap.
 #
 #   python scripts/pack_corpus.py ~/Downloads/papers build/corpus
-#   docker build -f infra/Dockerfile.scientist -t loka-scientist:v1 .
+#   docker build -f infra/Dockerfile.scientist -t loka-scientist:v1 .                  # offline
+#   docker build -f infra/Dockerfile.scientist --build-arg LLM=1 -t loka-scientist:v1 .  # + draft
 #   docker run --rm -p 8100:8100 loka-scientist:v1
 #   curl localhost:8100/scientist/contract
 #
@@ -29,6 +36,11 @@
 
 FROM python:3.11-slim
 
+#: 1 installs the LLM client, which /scientist/draft needs and nothing else does. Off by default,
+#: because the absence of the client is the whole reason this image cannot send a molecule
+#: anywhere, and that is a property worth keeping unless a build asks for the opposite.
+ARG LLM=0
+
 WORKDIR /app
 
 COPY pyproject.toml /app/
@@ -36,9 +48,8 @@ COPY libs /app/libs
 COPY services /app/services
 COPY examples /app/examples
 
-# No optional extras. ``[neo4j]``, ``[postgres]`` and ``[llm]`` are the three that reach the
-# network, and the contract path uses none of them: the ontology is loaded from a file and every
-# value is passed in.
+# ``[neo4j]`` and ``[postgres]`` are never installed: eight of the nine endpoints load the
+# ontology from a file and take every value from the request, so nothing here needs a database.
 RUN pip install --no-cache-dir \
     ./libs/loka-schemas \
     ./services/ontology \
@@ -51,10 +62,20 @@ RUN pip install --no-cache-dir \
     ./services/serving \
     ./services/api
 
-# The corpus is mounted, not baked. Only one file in it is ever read — _index/registry.tsv,
-# 115 KB — because §一 says 你方不做任何文件读取或外部检索: material arrives inline in the
-# prompt, and the registry exists solely to check that a citation resolves. Baking it in also
-# broke the build on a fresh clone, since build/ is a gitignored artefact.
+# The one extra a build can ask for. Installed as a separate layer so the offline image and the
+# drafting image share everything above this line.
+RUN if [ "$LLM" = "1" ]; then \
+        pip install --no-cache-dir "./services/serving[llm]"; \
+    fi
+
+# The corpus is mounted, not baked — build/ is a gitignored artefact, so baking it broke the
+# build on a fresh clone.
+#
+# Four layers are read, and only for checking citations. §一 says 你方不做任何文件读取或外部检索,
+# and that holds: material for drafting arrives inline in the prompt. The corpus is the referee's
+# own copy, used to answer whether a citation resolves, whether its passage exists, and whether a
+# quoted figure is really in the text — _index/registry.tsv, then text/, tables/, figures/ (vector
+# text, extracted losslessly) and figures_ocr/ (a reading of a raster image, its own class).
 #
 # For a sealed image handed to the client, run scripts/pack_corpus.py and add, below this line:
 #     COPY build/corpus /corpus
@@ -70,6 +91,15 @@ n = sum(len(e.norms_for(a.name)) for a in e.action_types()); \
 assert e.version == 'scientist-v1', e.version; \
 assert n == 24, f'expected 24 norms attached to acts, found {n}'; \
 print(f'{e.version}: {len(e.entity_types())} entities, {n} norms')"
+
+# Say which of the two images this is, so the answer is in the build log rather than inferred
+# later from an endpoint's failure. A draft-capable image is not the one to hand over.
+RUN python -c "\
+import importlib.util as u; \
+have = u.find_spec('openai') is not None or u.find_spec('anthropic') is not None; \
+print('LLM client present: /scientist/draft available, and this image can reach a model \
+endpoint' if have else 'LLM client absent: eight endpoints work; /scientist/draft returns \
+no_model_configured, and nothing here can call out')"
 
 EXPOSE 8100
 CMD ["uvicorn", "loka_api.app:app", "--host", "0.0.0.0", "--port", "8100"]
