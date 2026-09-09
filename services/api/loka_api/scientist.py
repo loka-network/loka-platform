@@ -575,6 +575,10 @@ def resolve_material(citations: list[str], registry: dict[str, dict[str, str]]) 
         })
     with_text = [r for r in resolved if r["fulltext_available"]]
     return {
+        #: Said explicitly, because an unmounted registry and a genuinely unknown citation
+        #: produce the same empty result otherwise — and "we do not hold this paper" is a very
+        #: different statement from "nothing was configured to look in".
+        "registry_loaded": bool(registry),
         "resolved": resolved,
         "unresolved": unresolved,
         "n_resolved": len(resolved),

@@ -51,9 +51,13 @@ RUN pip install --no-cache-dir \
     ./services/serving \
     ./services/api
 
-# The redistributable pack, written by scripts/pack_corpus.py. Built as its own layer so
-# rebuilding the code does not re-copy the corpus.
-COPY build/corpus /corpus
+# The corpus is mounted, not baked. Only one file in it is ever read — _index/registry.tsv,
+# 115 KB — because §一 says 你方不做任何文件读取或外部检索: material arrives inline in the
+# prompt, and the registry exists solely to check that a citation resolves. Baking it in also
+# broke the build on a fresh clone, since build/ is a gitignored artefact.
+#
+# For a sealed image handed to the client, run scripts/pack_corpus.py and add, below this line:
+#     COPY build/corpus /corpus
 ENV LOKA_PAPERS=/corpus
 
 # Fail the build rather than the first request if the contract does not load or a norm has come
