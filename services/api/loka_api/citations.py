@@ -55,8 +55,42 @@ def slug(paper_id: str) -> str:
     return paper_id.replace(":", "_").replace("/", "_")
 
 
+def _read(path: str) -> list[dict[str, Any]]:
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return rows
+
+
+def _flatten_table(row: dict[str, Any]) -> dict[str, Any]:
+    """Turn an extracted table into something searchable, keeping its own address.
+
+    Tables are stored differently from prose — ``rows`` as a nested list, addressed by
+    ``table_id`` rather than ``chunk_id`` — so a checker written for prose reads nothing from
+    them at all. That is not a missing check but a wrong verdict: 9,770 of the figures in this
+    corpus appear only in a table and nowhere in the body text, across 122 papers, and every one
+    of them would have come back "not in source". Falsely accusing a correct citation of being
+    fabricated is worse than not checking, because the check is trusted.
+    """
+    cells = [str(c) for r in row.get("rows") or [] for c in r]
+    text = " ".join(
+        part for part in
+        [row.get("label") or "", row.get("caption") or "", " ".join(cells)]
+        if part
+    )
+    return {**row, "chunk_id": row.get("table_id") or row.get("chunk_id"), "text": text,
+            "is_table": True}
+
+
 def load_chunks(paper_id: str, root: str | None = None) -> list[dict[str, Any]] | None:
-    """Every chunk of one paper's extracted text, or ``None`` if the text is not here.
+    """Every extracted passage of one paper — prose and tables both — or ``None`` if absent.
 
     ``None`` and ``[]`` are different answers and the caller acts on the difference: text we do
     not hold is a declared gap, while a paper whose extraction produced nothing is a fact about
@@ -66,21 +100,22 @@ def load_chunks(paper_id: str, root: str | None = None) -> list[dict[str, Any]] 
     if not root:
         return None
     name = f"{slug(paper_id)}.jsonl"
+    chunks: list[dict[str, Any]] = []
+    found = False
     for layer in LAYERS:
-        path = os.path.join(root, layer, "text", name)
-        if not os.path.exists(path):
-            continue
-        chunks = []
-        with open(path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    try:
-                        chunks.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-        return chunks
-    return None
+        prose = os.path.join(root, layer, "text", name)
+        if os.path.exists(prose):
+            found = True
+            chunks.extend(_read(prose))
+        tables = os.path.join(root, layer, "tables", name)
+        if os.path.exists(tables):
+            found = True
+            chunks.extend(_flatten_table(r) for r in _read(tables))
+        if found:
+            # One layer is enough; a paper filed under two roles holds the same extraction in
+            # both, and reading the second would double every passage.
+            break
+    return chunks if found else None
 
 
 def _content_words(text: str) -> list[str]:

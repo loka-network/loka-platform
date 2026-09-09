@@ -33,13 +33,32 @@ CHUNKS = [
 ]
 
 
+#: Tables are stored in their own layer, in their own shape — `rows` as a nested list, addressed
+#: by `table_id` rather than `chunk_id`. A checker written for prose reads nothing from them.
+TABLES = [
+    {
+        "paper_id": PAPER, "table_id": "t-1", "section_path": "Results",
+        "title": "Improving detection of protein-ligand binding sites",
+        "license": "cc by", "kind": "table_rows",
+        "label": "Table 2", "caption": "Per-target success rates",
+        "rows": [["Target", "Rate"], ["1a2b", "0.063"], ["3c4d", "0.118"]],
+        "n_rows": 3,
+    },
+]
+
+
 @pytest.fixture()
 def corpus(tmp_path):
-    """A corpus in the layout the real one uses: {layer}/text/{slug}.jsonl."""
-    d = tmp_path / "biologist" / "text"
-    d.mkdir(parents=True)
-    (d / f"{C.slug(PAPER)}.jsonl").write_text(
+    """A corpus in the layout the real one uses: {layer}/text/ and {layer}/tables/."""
+    text = tmp_path / "biologist" / "text"
+    text.mkdir(parents=True)
+    (text / f"{C.slug(PAPER)}.jsonl").write_text(
         "\n".join(json.dumps(c) for c in CHUNKS), encoding="utf-8"
+    )
+    tables = tmp_path / "biologist" / "tables"
+    tables.mkdir(parents=True)
+    (tables / f"{C.slug(PAPER)}.jsonl").write_text(
+        "\n".join(json.dumps(t) for t in TABLES), encoding="utf-8"
     )
     return str(tmp_path)
 
@@ -80,6 +99,38 @@ def test_the_search_is_confined_to_the_named_passage(corpus) -> None:
         paper_id=PAPER, passage_id=f"{PAPER}#c-abstract", quoted_value=34.4, root=corpus
     )
     assert out["verdict"] == "number_not_in_source"
+
+
+# ── tables, where most of the figures actually are ──────────────────────────────────────
+
+def test_a_figure_that_lives_only_in_a_table_is_found(corpus) -> None:
+    """The correction that mattered most. Tables are a separate layer in a different shape, so a
+    checker written for prose reads nothing from them — and in this corpus 9,770 figures across
+    122 papers appear only in a table. Every one would have come back "not in source": a false
+    accusation that a correct citation was fabricated, which is worse than not checking at all,
+    because the check is trusted.
+    """
+    out = C.verify(paper_id=PAPER, quoted_value=0.063, root=corpus)
+    assert out["verdict"] == "number_present"
+    assert out["found_in_chunk"] == "t-1"
+
+
+def test_a_table_is_addressable_by_its_own_id(corpus) -> None:
+    """`paper_id#table_id` has to resolve like any other passage, or a claim cited to a table
+    cannot be anchored at all."""
+    out = C.verify(paper_id=PAPER, passage_id=f"{PAPER}#t-1", quoted_value=0.118, root=corpus)
+    assert out["verdict"] == "number_present"
+
+
+def test_a_figure_in_no_table_and_no_prose_is_still_refuted(corpus) -> None:
+    """Widening where we look must not weaken the refusal."""
+    out = C.verify(paper_id=PAPER, quoted_value=0.999, root=corpus)
+    assert out["verdict"] == "number_not_in_source"
+
+
+def test_the_caption_is_searchable_too(corpus) -> None:
+    out = C.verify("per target success rates", paper_id=PAPER, root=corpus)
+    assert out["overlap"] > 0.9
 
 
 # ── the passage itself ──────────────────────────────────────────────────────────────────

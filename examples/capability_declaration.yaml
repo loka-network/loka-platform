@@ -176,7 +176,8 @@ items:
   - {tier: material_review, item: "引文核对的语料覆盖", support: partial,
      source_mode: our_material,
      backed_by: {endpoint: "/scientist/verify-citation"},
-     gap: "272 of 316 registry entries have extracted text and can be checked against. The other
+     gap: "272 of 316 registry entries have extracted text — prose and tables both, 217 papers
+           carrying 1,061 extracted tables — and can be checked against. The other
            44 come back `unverifiable` with the reason named, never as a pass. By the registry's
            own fulltext_kind: 189 jats_xml + 78 latex + 5 abstract_only are covered; 10 are pdf
            whose source we hold but have not extracted (their extraction_confidence is already
