@@ -106,6 +106,20 @@ def _flatten_figure(row: dict[str, Any]) -> dict[str, Any]:
             "is_figure": True}
 
 
+def _flatten_ocr(row: dict[str, Any]) -> dict[str, Any]:
+    """A raster figure as an engine read it — kept apart from every other layer.
+
+    Not the same kind of thing as ``figure_vector``. That is typeset text taken out losslessly;
+    this is a reading of a picture, and the same engine that recovered a data table's cells also
+    produced ``00000.0000000000000``. A misread number is indistinguishable in a response from a
+    real one, so the class, the engine and its confidence all travel with the record and the
+    verdict never says "present" without saying "read from an image".
+    """
+    text = " ".join(part for part in [row.get("label") or "", row.get("text") or ""] if part)
+    return {**row, "chunk_id": row.get("figure_id") or row.get("chunk_id"), "text": text,
+            "is_ocr": True}
+
+
 def load_chunks(paper_id: str, root: str | None = None) -> list[dict[str, Any]] | None:
     """Every extracted passage of one paper — prose and tables both — or ``None`` if absent.
 
@@ -132,11 +146,26 @@ def load_chunks(paper_id: str, root: str | None = None) -> list[dict[str, Any]] 
         if os.path.exists(figures):
             found = True
             chunks.extend(_flatten_figure(r) for r in _read(figures))
+        # Last, so every other layer is preferred to a reading of a picture.
+        ocr = os.path.join(root, layer, "figures_ocr", name)
+        if os.path.exists(ocr):
+            found = True
+            chunks.extend(_flatten_ocr(r) for r in _read(ocr))
         if found:
             # One layer is enough; a paper filed under two roles holds the same extraction in
             # both, and reading the second would double every passage.
             break
     return chunks if found else None
+
+
+def _redistributable(chunk: dict[str, Any]) -> bool:
+    """Whether this passage's paper may be passed on, per the flag the extraction recorded.
+
+    Opt-in: ``unknown`` is not permission. 169 of 316 entries are marked yes and every one of
+    them is CC BY; the rest are CC BY-NC-ND or carry no stated licence, and an unstated licence
+    is not a permissive one.
+    """
+    return str(chunk.get("redistributable") or "").strip().lower() == "yes"
 
 
 def _content_words(text: str) -> list[str]:
@@ -256,7 +285,21 @@ def verify(
         if hit is not None:
             result["found_in_chunk"] = hit.get("chunk_id")
             result["found_in_section"] = hit.get("section_path")
-        if hit is not None and hit.get("is_figure"):
+        if hit is not None and hit.get("is_ocr"):
+            result["verdict"] = "number_read_from_image"
+            #: Deliberately not "present". The engine read a picture, and it does invent tokens;
+            #: naming the verdict after the act rather than the outcome is what keeps a reader
+            #: from taking it for a confirmation.
+            result["evidence_layer"] = "figure_ocr"
+            result["figure"] = hit.get("filename")
+            result["engine"] = hit.get("engine")
+            result["ocr_confidence"] = hit.get("confidence")
+            result["note"] = (
+                "recognised by OCR in a raster figure. This is a reading of an image, not an "
+                "extraction: the engine can misread, and a misread number looks exactly like a "
+                "real one. Weigh it accordingly, or ask for the figure"
+            )
+        elif hit is not None and hit.get("is_figure"):
             result["verdict"] = "number_present_in_figure"
             #: Its own class, as agreed. The text is typeset rather than read off a picture, so
             #: it is not a guess — but a value printed inside a plot is not the same statement as
@@ -285,7 +328,10 @@ def verify(
                 "text it is attributed to. Still not a finding that the paper does not contain "
                 "it: raster figures are images and are not read"
             )
-            result["not_searched"] = "raster figure content (images)"
+            result["not_searched"] = (
+                "nothing — prose, tables, vector figures and OCR of raster figures were all "
+                "searched"
+            )
         return result
 
     # 3 — vocabulary overlap. Evidence for a reader, never a verdict.
@@ -307,7 +353,20 @@ def verify(
         if best is not None:
             result["closest_chunk"] = best.get("chunk_id")
             result["closest_section"] = best.get("section_path")
-            result["closest_text"] = (best.get("text") or "")[:600]
+            # The excerpt is returned only where the licence permits redistribution. A verdict is
+            # ours to give — it is a statement about the paper, not the paper — but 600 characters
+            # of a CC BY-NC-ND article sent over an API is the paper, in the part that matters.
+            # 147 of 316 entries are licensed that way, and they are exactly the ones we may read
+            # and may not pass on. Where the excerpt is withheld the location still comes back,
+            # which is what a reader needs to go and look.
+            if _redistributable(best):
+                result["closest_text"] = (best.get("text") or "")[:600]
+            else:
+                result["closest_text"] = None
+                result["excerpt_withheld"] = (
+                    "the licence on this paper does not permit redistribution, so the passage "
+                    "text is not returned. Its location is, and the verdict is unaffected"
+                )
         #: Stated rather than implied, and it is the honest limit of this check. A fair
         #: paraphrase can share few words; a claim can share most of its words with a passage
         #: that says the opposite. Calling a proportion "grounded" would certify what this code

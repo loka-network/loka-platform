@@ -19,14 +19,14 @@ CHUNKS = [
     {
         "paper_id": PAPER, "chunk_id": "c-abstract", "section_path": "abstract",
         "title": "Improving detection of protein-ligand binding sites",
-        "license": "cc by",
+        "license": "cc by", "redistributable": "yes",
         "text": "Machine learning took bio- and cheminformatics by storm, providing new "
                 "solutions for problems related to protein structure and interactions.",
     },
     {
         "paper_id": PAPER, "chunk_id": "c-results", "section_path": "Results",
         "title": "Improving detection of protein-ligand binding sites",
-        "license": "cc by",
+        "license": "cc by", "redistributable": "yes",
         "text": "The model reached a success rate of 34.4 on the held-out set, an improvement "
                 "of 5.6 over the previous approach.",
     },
@@ -39,7 +39,7 @@ TABLES = [
     {
         "paper_id": PAPER, "table_id": "t-1", "section_path": "Results",
         "title": "Improving detection of protein-ligand binding sites",
-        "license": "cc by", "kind": "table_rows",
+        "license": "cc by", "redistributable": "yes", "kind": "table_rows",
         "label": "Table 2", "caption": "Per-target success rates",
         "rows": [["Target", "Rate"], ["1a2b", "0.063"], ["3c4d", "0.118"]],
         "n_rows": 3,
@@ -53,6 +53,18 @@ FIGURES = [
         "paper_id": PAPER, "figure_id": "fig-001", "kind": "figure_vector",
         "filename": "figures/roc.pdf", "label": "roc", "section_path": "figure",
         "text": "ROC curve AUC = 0.8626 baseline 0.5000",
+    },
+]
+
+
+#: A raster figure as an OCR engine read it. Not the same kind of record as FIGURES: that is
+#: typeset text taken out losslessly, this is a reading of a picture.
+OCR = [
+    {
+        "paper_id": PAPER, "figure_id": "ocr-001", "kind": "figure_ocr",
+        "filename": "images/scatter.png", "label": "scatter", "section_path": "figure",
+        "engine": "macos-vision", "confidence": 0.97,
+        "text": "Test Set R2 = 0.7412 MAE = 1.08",
     },
 ]
 
@@ -74,6 +86,11 @@ def corpus(tmp_path):
     figures.mkdir(parents=True)
     (figures / f"{C.slug(PAPER)}.jsonl").write_text(
         "\n".join(json.dumps(f) for f in FIGURES), encoding="utf-8"
+    )
+    ocr = tmp_path / "biologist" / "figures_ocr"
+    ocr.mkdir(parents=True)
+    (ocr / f"{C.slug(PAPER)}.jsonl").write_text(
+        "\n".join(json.dumps(o) for o in OCR), encoding="utf-8"
     )
     return str(tmp_path)
 
@@ -168,7 +185,8 @@ def test_absence_is_reported_as_absence_from_what_was_read(corpus) -> None:
     out = C.verify(paper_id=PAPER, quoted_value=0.999, root=corpus)
     assert out["verdict"] == "not_in_extracted_text"
     assert "not a finding that the paper does not contain it" in out["why"]
-    assert "raster" in out["not_searched"]
+    # The caveat tracks what is actually read, and every layer is now searched.
+    assert "nothing" in out["not_searched"]
 
 
 def test_the_caption_is_searchable_too(corpus) -> None:
@@ -215,10 +233,88 @@ def test_a_table_hit_says_table(corpus) -> None:
 
 
 def test_what_is_still_not_searched_is_named(corpus) -> None:
-    """Vector figures are read; raster ones are not, and the caveat narrows to say exactly that."""
+    """The caveat has to shrink as coverage grows, or it becomes a disclaimer nobody reads."""
     out = C.verify(paper_id=PAPER, quoted_value=0.999, root=corpus)
     assert out["verdict"] == "not_in_extracted_text"
-    assert out["not_searched"] == "raster figure content (images)"
+    assert out["not_searched"].startswith("nothing")
+
+
+# ── OCR: a reading, and named as one ────────────────────────────────────────────────────
+
+def test_a_number_only_in_a_raster_figure_is_found(corpus) -> None:
+    """19 papers have raster figures and no vector ones, so this is the only way to reach their
+    figure numbers at all. Checked against three real figures whose contents were read by eye,
+    the engine recovered 12 of 12 known values — including the cells of a data table rendered
+    as an image.
+    """
+    out = C.verify(paper_id=PAPER, quoted_value=0.7412, root=corpus)
+    assert out["verdict"] == "number_read_from_image"
+    assert out["evidence_layer"] == "figure_ocr"
+    assert out["engine"] == "macos-vision"
+    assert out["ocr_confidence"] == 0.97
+
+
+def test_the_verdict_is_named_for_the_act_not_the_outcome(corpus) -> None:
+    """The same engine that recovered a data table also produced "00000.0000000000000". A
+    misread number is indistinguishable in a response from a real one, so the verdict says the
+    picture was read rather than that the number is present, and never says "present" alone.
+    """
+    out = C.verify(paper_id=PAPER, quoted_value=0.7412, root=corpus)
+    assert out["verdict"] != "number_present"
+    assert out["verdict"] != "number_present_in_figure"
+    assert "not an extraction" in out["note"]
+
+
+def test_ocr_ranks_below_every_other_layer(corpus) -> None:
+    """Prose, tables and vector text are all searched first: a real body hit must never come
+    back labelled as something an engine read off an image."""
+    assert C.verify(paper_id=PAPER, quoted_value=34.4, root=corpus)["evidence_layer"] == "prose"
+    assert C.verify(paper_id=PAPER, quoted_value=0.063, root=corpus)["evidence_layer"] == "table"
+    assert (
+        C.verify(paper_id=PAPER, quoted_value=0.8626, root=corpus)["evidence_layer"]
+        == "figure_vector"
+    )
+
+
+def test_ocr_does_not_weaken_the_refusal(corpus) -> None:
+    out = C.verify(paper_id=PAPER, quoted_value=0.999, root=corpus)
+    assert out["verdict"] == "not_in_extracted_text"
+
+
+# ── the excerpt, and the licence on it ──────────────────────────────────────────────────
+
+def test_an_excerpt_is_returned_where_the_licence_allows_it(corpus) -> None:
+    out = C.verify("machine learning protein structure", paper_id=PAPER, root=corpus)
+    assert out["closest_text"]
+    assert "excerpt_withheld" not in out
+
+
+def test_an_excerpt_is_withheld_where_it_does_not(corpus, tmp_path) -> None:
+    """A verdict is a statement about the paper and ours to give. 600 characters of a
+    CC BY-NC-ND article sent over an API is the paper, in the part that matters. The location
+    still comes back, which is what a reader needs in order to go and look.
+    """
+    restricted = [dict(c, redistributable="no", license="cc by-nc-nd") for c in CHUNKS]
+    d = tmp_path / "chemist" / "text"
+    d.mkdir(parents=True)
+    other = "arxiv:9999.00001v1"
+    for c in restricted:
+        c["paper_id"] = other
+    (d / f"{C.slug(other)}.jsonl").write_text(
+        "\n".join(json.dumps(c) for c in restricted), encoding="utf-8"
+    )
+    out = C.verify("machine learning protein structure", paper_id=other, root=str(tmp_path))
+    assert out["closest_chunk"] == "c-abstract"     # location still given
+    assert out["closest_text"] is None              # text is not
+    assert "does not permit redistribution" in out["excerpt_withheld"]
+
+
+def test_an_unstated_licence_is_not_permission(corpus) -> None:
+    """Opt-in. 169 of 316 entries are marked yes and all are CC BY; the rest are restricted or
+    silent, and silence is not a permissive licence."""
+    assert C._redistributable({"redistributable": "yes"}) is True
+    assert C._redistributable({"redistributable": "unknown"}) is False
+    assert C._redistributable({}) is False
 
 
 # ── the passage itself ──────────────────────────────────────────────────────────────────

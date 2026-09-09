@@ -162,18 +162,20 @@ items:
   - {tier: material_review, item: "引文数字确在被引段落中", support: partial,
      source_mode: our_material,
      backed_by: {endpoint: "/scientist/verify-citation"},
-     gap: "prose, tables and vector figures are searched; raster figures are not. Counted rather
-           than assumed: across a random 50-image sample, 34% of figures print exact numbers —
-           R-squared, MAE, and the sample sizes ttr.md makes mandatory. About half the figure
-           files are vector PDFs whose text is typeset, so pdftotext reads them the way LaTeX
-           prose is read, and 1,969 decimal figures across 47 papers became checkable that way.
-           They are returned as `number_present_in_figure` with evidence_layer `figure_vector` —
-           not a guess, since nothing looked at a picture, but its own class, because a number
-           printed inside a plot is not the same statement as one written in a sentence.
-           Raster figures remain unread: one paper carries two full data tables and two R-squared
-           values inside PNGs. A figure not found therefore comes back `not_in_extracted_text`
-           naming raster content as unsearched, never as a finding that the paper lacks it.
-           Reading those would need OCR, with the misreading risk that carries",
+     gap: "four layers are searched and each returns a different verdict, because they are not
+           equally trustworthy. Prose and tables give `number_present`. Vector figures give
+           `number_present_in_figure` (evidence_layer `figure_vector`): pdftotext returns the
+           characters the author typeset, so nothing looked at a picture — 424 figures across 53
+           papers, of which 1,969 decimal values appear nowhere in the prose or tables. Raster
+           figures give `number_read_from_image` (evidence_layer `figure_ocr`, with the engine
+           and its confidence): 336 figures across 43 papers, 3,311 values, and this one is a
+           reading — the same engine that recovered a data table's cells also produced
+           `00000.0000000000000`, and a misread number is indistinguishable in a response from a
+           real one. Judge OCR results accordingly or ask for the figure. Junk is filtered by
+           outcome rather than by heuristic: 184 images were dropped for containing no number at
+           all, which is what removes the stock photographs, logos and slide templates that made
+           up 22% of a random sample. Prose ranks first and OCR last, so a real body hit is never
+           labelled as something an engine read",
      note: "added after the identifier check turned out to be the weaker half. A citation that
             resolves to a real paper, carrying a figure that paper does not contain, passes every
             identifier check there is. The figure is now looked for literally in the text it is
@@ -185,6 +187,14 @@ items:
      backed_by: {endpoint: "/scientist/verify-citation"},
      note: "the shape a fabricated reference takes once identifiers are required: the paper
             checks out, so nothing else gets looked at"}
+  - {tier: material_review, item: "被引段落原文回传", support: partial, source_mode: our_material,
+     backed_by: {endpoint: "/scientist/verify-citation"},
+     gap: "the excerpt is returned only for the 169 entries whose licence permits redistribution.
+           A verdict is a statement about a paper and ours to give; 600 characters of a
+           CC BY-NC-ND article sent over an API is the paper, in the part that matters. For the
+           other 147 the passage location comes back and the text does not, with the reason
+           named — the verdict itself is unaffected, since reading a paper we hold is not
+           redistributing it"}
   - {tier: material_review, item: "引文核对的语料覆盖", support: partial,
      source_mode: our_material,
      backed_by: {endpoint: "/scientist/verify-citation"},

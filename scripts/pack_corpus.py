@@ -85,7 +85,7 @@ def main() -> int:
         if not os.path.isdir(src_layer):
             continue
 
-        for sub in ("text", "tables", "figures"):
+        for sub in ("text", "tables", "figures", "figures_ocr"):
             src_dir = os.path.join(src_layer, sub)
             if not os.path.isdir(src_dir):
                 continue
