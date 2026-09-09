@@ -34,6 +34,7 @@ catches it — which is the demonstration, not a safety net bolted on afterwards
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
@@ -221,6 +222,18 @@ def llm_available() -> bool:
     return bool(os.environ.get("LOKA_LLM_BASE_URL") or os.environ.get("LOKA_LLM_API_KEY"))
 
 
+def llm_client_installed() -> bool:
+    """Whether the client library is even present in this build.
+
+    A separate question from whether an endpoint is configured, and the deployment showed why
+    keeping them apart matters: the container image omits the client on purpose — that absence is
+    what makes it unable to call out — while the environment variables were set. Configured and
+    uninstallable is a real state, and it used to surface as a 500, which reads as "the service
+    is broken" when the truth is "this image cannot draft, and that was the point".
+    """
+    return any(importlib.util.find_spec(m) is not None for m in ("openai", "anthropic"))
+
+
 def draft_and_check(
     engine: Any,
     role: str,
@@ -246,6 +259,20 @@ def draft_and_check(
     written against — and it would raise nothing.
     """
     if complete is None:
+        if not llm_client_installed():
+            return {
+                "drafted": False,
+                "code": "no_llm_client_installed",
+                "reason": (
+                    "this build has no LLM client library, so no endpoint can be reached "
+                    "whatever the environment says. That is deliberate in the delivered image: "
+                    "the client's absence is what makes it unable to call out. Rebuild with "
+                    "--build-arg LLM=1 to enable drafting, and note that doing so trades the "
+                    "guarantee away"
+                ),
+                "configured": llm_available(),
+                "role": role,
+            }
         if not llm_available():
             return {
                 "drafted": False,
@@ -256,7 +283,13 @@ def draft_and_check(
                 ),
                 "role": role,
             }
-        complete = _default_completer()
+        try:
+            complete = _default_completer()
+        except Exception as exc:  # noqa: BLE001 — building the client is outside our control
+            return {
+                "drafted": False, "code": "llm_client_unavailable",
+                "reason": f"{type(exc).__name__}: {exc}", "role": role,
+            }
 
     prompt = build_prompt(
         engine, role, mode=mode, material=material, question=question,

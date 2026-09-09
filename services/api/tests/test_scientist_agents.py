@@ -246,9 +246,43 @@ def test_without_a_model_nothing_is_drafted(engine, monkeypatch) -> None:
     """
     monkeypatch.delenv("LOKA_LLM_BASE_URL", raising=False)
     monkeypatch.delenv("LOKA_LLM_API_KEY", raising=False)
+    monkeypatch.setattr(agents, "llm_client_installed", lambda: True)
     out = agents.draft_and_check(engine, "chemist")
     assert out["drafted"] is False
     assert out["code"] == "no_model_configured"
+
+
+def test_configured_but_uninstalled_is_its_own_answer(engine, monkeypatch) -> None:
+    """The state the deployment actually hit: the container omits the client on purpose — that
+    absence is what makes it unable to call out — while the environment variables were set.
+
+    It used to raise ModuleNotFoundError out of the endpoint as a 500, which reads as "the
+    service is broken" when the truth is "this image cannot draft, and that was the point".
+    """
+    monkeypatch.setenv("LOKA_LLM_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("LOKA_LLM_API_KEY", "k")
+    monkeypatch.setattr(agents, "llm_client_installed", lambda: False)
+
+    out = agents.draft_and_check(engine, "chemist")
+    assert out["drafted"] is False
+    assert out["code"] == "no_llm_client_installed"
+    # Says the configuration is fine, so the reader looks at the build and not at the env.
+    assert out["configured"] is True
+    assert "--build-arg LLM=1" in out["reason"]
+
+
+def test_building_the_client_failing_is_not_a_crash(engine, monkeypatch) -> None:
+    """Anything else going wrong while constructing the client is an answer too, not a 500."""
+    monkeypatch.setenv("LOKA_LLM_BASE_URL", "https://api.example.com")
+    monkeypatch.setattr(agents, "llm_client_installed", lambda: True)
+
+    def boom():
+        raise RuntimeError("bad base_url")
+
+    monkeypatch.setattr(agents, "_default_completer", boom)
+    out = agents.draft_and_check(engine, "chemist")
+    assert out["code"] == "llm_client_unavailable"
+    assert "bad base_url" in out["reason"]
 
 
 def test_a_model_failure_is_reported_as_one(engine) -> None:
