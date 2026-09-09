@@ -16,7 +16,10 @@ which integration §〇 counts as a valid output where a sentence written to cov
 
     python scripts/pack_corpus.py ~/Downloads/papers build/corpus
 
-``raw/`` is never copied — 550 MB of source PDFs that nothing in the contract path reads.
+``raw/`` is never copied. It holds the LaTeX tarballs and JATS XML the extraction was made
+from, and 99% of its bytes are figure images. What the contract path needs from it —
+the typeset text inside vector figures — is already extracted into ``figures/`` by
+``scripts/extract_figures.py``, so the sources themselves are not needed at serving time.
 """
 
 from __future__ import annotations
@@ -82,7 +85,7 @@ def main() -> int:
         if not os.path.isdir(src_layer):
             continue
 
-        for sub in ("text", "tables"):
+        for sub in ("text", "tables", "figures"):
             src_dir = os.path.join(src_layer, sub)
             if not os.path.isdir(src_dir):
                 continue

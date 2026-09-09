@@ -92,6 +92,20 @@ def _flatten_table(row: dict[str, Any]) -> dict[str, Any]:
             "is_table": True}
 
 
+def _flatten_figure(row: dict[str, Any]) -> dict[str, Any]:
+    """A vector figure's typeset text, kept addressable and kept apart.
+
+    Not a reading of a picture: ``pdftotext`` returns the characters the author typeset, the way
+    extracting prose from LaTeX does. So it is as reliable as the prose extraction — and still
+    filed as its own evidence class, because a number printed inside a plot is not the same
+    statement as a number the authors wrote in a sentence, and the caller should get to decide
+    what weight that carries.
+    """
+    text = " ".join(part for part in [row.get("label") or "", row.get("text") or ""] if part)
+    return {**row, "chunk_id": row.get("figure_id") or row.get("chunk_id"), "text": text,
+            "is_figure": True}
+
+
 def load_chunks(paper_id: str, root: str | None = None) -> list[dict[str, Any]] | None:
     """Every extracted passage of one paper — prose and tables both — or ``None`` if absent.
 
@@ -114,6 +128,10 @@ def load_chunks(paper_id: str, root: str | None = None) -> list[dict[str, Any]] 
         if os.path.exists(tables):
             found = True
             chunks.extend(_flatten_table(r) for r in _read(tables))
+        figures = os.path.join(root, layer, "figures", name)
+        if os.path.exists(figures):
+            found = True
+            chunks.extend(_flatten_figure(r) for r in _read(figures))
         if found:
             # One layer is enough; a paper filed under two roles holds the same extraction in
             # both, and reading the second would double every passage.
@@ -233,10 +251,28 @@ def verify(
         result["quoted_value"] = quoted_value
         result["searched_as"] = forms
         result["number_found"] = hit is not None
+        # Figures are searched last, so a hit in prose or a table is preferred to one in a plot.
+        
         if hit is not None:
             result["found_in_chunk"] = hit.get("chunk_id")
             result["found_in_section"] = hit.get("section_path")
-        result["verdict"] = "number_present" if hit else "not_in_extracted_text"
+        if hit is not None and hit.get("is_figure"):
+            result["verdict"] = "number_present_in_figure"
+            #: Its own class, as agreed. The text is typeset rather than read off a picture, so
+            #: it is not a guess — but a value printed inside a plot is not the same statement as
+            #: one written in a sentence, and the caller decides what that is worth.
+            result["evidence_layer"] = "figure_vector"
+            result["figure"] = hit.get("filename")
+            result["note"] = (
+                "found in a vector figure's typeset text, not in the prose or tables. Extracted "
+                "with pdftotext rather than read from an image, so it is not a guess — but it is "
+                "reported as its own class rather than as a body-text confirmation"
+            )
+        elif hit is not None:
+            result["verdict"] = "number_present"
+            result["evidence_layer"] = "table" if hit.get("is_table") else "prose"
+        else:
+            result["verdict"] = "not_in_extracted_text"
         if hit is None:
             #: Named for what was actually searched, not for what a reader would like it to
             #: mean. "Not in the paper" is a claim this cannot support: the extraction covers
@@ -245,11 +281,11 @@ def verify(
             #: rendered as PNGs appear nowhere in the extracted text, and a citation to any of
             #: them is a correct citation this check cannot confirm.
             result["why"] = (
-                "the figure does not appear in the extracted prose or tables it is attributed "
-                "to. This is not a finding that the paper does not contain it: figures are "
-                "images and are not searched, and papers do render data tables as figures"
+                "the figure does not appear in the extracted prose, tables, or vector-figure "
+                "text it is attributed to. Still not a finding that the paper does not contain "
+                "it: raster figures are images and are not read"
             )
-            result["not_searched"] = "figure and image content"
+            result["not_searched"] = "raster figure content (images)"
         return result
 
     # 3 — vocabulary overlap. Evidence for a reader, never a verdict.

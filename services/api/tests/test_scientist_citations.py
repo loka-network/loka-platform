@@ -47,6 +47,16 @@ TABLES = [
 ]
 
 
+#: A vector figure's typeset text — pdftotext output, not a reading of a picture.
+FIGURES = [
+    {
+        "paper_id": PAPER, "figure_id": "fig-001", "kind": "figure_vector",
+        "filename": "figures/roc.pdf", "label": "roc", "section_path": "figure",
+        "text": "ROC curve AUC = 0.8626 baseline 0.5000",
+    },
+]
+
+
 @pytest.fixture()
 def corpus(tmp_path):
     """A corpus in the layout the real one uses: {layer}/text/ and {layer}/tables/."""
@@ -59,6 +69,11 @@ def corpus(tmp_path):
     tables.mkdir(parents=True)
     (tables / f"{C.slug(PAPER)}.jsonl").write_text(
         "\n".join(json.dumps(t) for t in TABLES), encoding="utf-8"
+    )
+    figures = tmp_path / "biologist" / "figures"
+    figures.mkdir(parents=True)
+    (figures / f"{C.slug(PAPER)}.jsonl").write_text(
+        "\n".join(json.dumps(f) for f in FIGURES), encoding="utf-8"
     )
     return str(tmp_path)
 
@@ -146,19 +161,64 @@ def test_trailing_zeros_still_match(corpus) -> None:
 
 
 def test_absence_is_reported_as_absence_from_what_was_read(corpus) -> None:
-    """"Not in the paper" is a claim this cannot support. Figures are images and are not
-    extracted, and papers do render data tables as figures — so the verdict is named for what
-    was searched, and says outright what was not.
+    """"Not in the paper" is a claim this cannot support, and the caveat has to track what is
+    actually read. Vector figures are read now; raster ones are not, so the sentence narrowed
+    with the capability rather than staying at its original width.
     """
     out = C.verify(paper_id=PAPER, quoted_value=0.999, root=corpus)
     assert out["verdict"] == "not_in_extracted_text"
-    assert out["not_searched"] == "figure and image content"
     assert "not a finding that the paper does not contain it" in out["why"]
+    assert "raster" in out["not_searched"]
 
 
 def test_the_caption_is_searchable_too(corpus) -> None:
     out = C.verify("per target success rates", paper_id=PAPER, root=corpus)
     assert out["overlap"] > 0.9
+
+
+# ── vector figures: their own class, and their own verdict ──────────────────────────────
+
+def test_a_figure_number_is_found_and_labelled_as_a_figure(corpus) -> None:
+    """Across a random 50-image sample, 34% of figures print exact numbers — R-squared, MAE, and
+    the sample sizes ttr.md makes mandatory. About half the figure files are vector PDFs whose
+    text is typeset rather than pictured, so pdftotext reads them the way LaTeX prose is read.
+    Measured over the corpus: 1,969 decimal figures appear in a vector figure and nowhere in the
+    prose or tables, across 47 papers. Every one used to come back as not found.
+    """
+    out = C.verify(paper_id=PAPER, quoted_value=0.8626, root=corpus)
+    assert out["verdict"] == "number_present_in_figure"
+    assert out["evidence_layer"] == "figure_vector"
+    assert out["figure"] == "figures/roc.pdf"
+
+
+def test_a_figure_hit_is_not_reported_as_a_body_text_hit(corpus) -> None:
+    """Its own class, as agreed with the client. Not a guess — the characters were typeset — but
+    a number printed inside a plot is not the same statement as one written in a sentence, and
+    the caller decides what that is worth.
+    """
+    out = C.verify(paper_id=PAPER, quoted_value=0.8626, root=corpus)
+    assert out["verdict"] != "number_present"
+    assert "not a guess" in out["note"]
+
+
+def test_prose_wins_over_a_figure(corpus) -> None:
+    """34.4 is in the Results text. A hit there must not be downgraded to a figure hit."""
+    out = C.verify(paper_id=PAPER, quoted_value=34.4, root=corpus)
+    assert out["verdict"] == "number_present"
+    assert out["evidence_layer"] == "prose"
+
+
+def test_a_table_hit_says_table(corpus) -> None:
+    out = C.verify(paper_id=PAPER, quoted_value=0.063, root=corpus)
+    assert out["verdict"] == "number_present"
+    assert out["evidence_layer"] == "table"
+
+
+def test_what_is_still_not_searched_is_named(corpus) -> None:
+    """Vector figures are read; raster ones are not, and the caveat narrows to say exactly that."""
+    out = C.verify(paper_id=PAPER, quoted_value=0.999, root=corpus)
+    assert out["verdict"] == "not_in_extracted_text"
+    assert out["not_searched"] == "raster figure content (images)"
 
 
 # ── the passage itself ──────────────────────────────────────────────────────────────────

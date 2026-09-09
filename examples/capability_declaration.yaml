@@ -162,13 +162,18 @@ items:
   - {tier: material_review, item: "引文数字确在被引段落中", support: partial,
      source_mode: our_material,
      backed_by: {endpoint: "/scientist/verify-citation"},
-     gap: "prose and tables are searched; figures are not, and cannot be — they are images and
-           the extraction does not read them. Not a corner case: opening one paper's source
-           found two full data tables and two R-squared values rendered inside PNGs, none of
-           which appear anywhere in its extracted text. So a figure found is a firm confirmation,
-           while a figure not found comes back `not_in_extracted_text` with that caveat attached,
-           never as a finding that the paper does not contain it. Reading figures would need OCR
-           over the raw tarballs, which we do not have",
+     gap: "prose, tables and vector figures are searched; raster figures are not. Counted rather
+           than assumed: across a random 50-image sample, 34% of figures print exact numbers —
+           R-squared, MAE, and the sample sizes ttr.md makes mandatory. About half the figure
+           files are vector PDFs whose text is typeset, so pdftotext reads them the way LaTeX
+           prose is read, and 1,969 decimal figures across 47 papers became checkable that way.
+           They are returned as `number_present_in_figure` with evidence_layer `figure_vector` —
+           not a guess, since nothing looked at a picture, but its own class, because a number
+           printed inside a plot is not the same statement as one written in a sentence.
+           Raster figures remain unread: one paper carries two full data tables and two R-squared
+           values inside PNGs. A figure not found therefore comes back `not_in_extracted_text`
+           naming raster content as unsearched, never as a finding that the paper lacks it.
+           Reading those would need OCR, with the misreading risk that carries",
      note: "added after the identifier check turned out to be the weaker half. A citation that
             resolves to a real paper, carrying a figure that paper does not contain, passes every
             identifier check there is. The figure is now looked for literally in the text it is
