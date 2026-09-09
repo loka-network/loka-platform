@@ -159,6 +159,27 @@ items:
      backed_by: {field: "MeasurementOutput.missing_fields"},
      note: "a first-class field rather than a note, because 缺字段 has to be a normal return: a
             value quietly filled with a default is necessarily invented and raises no error"}
+  - {tier: material_review, item: "引文数字确在被引段落中", support: full,
+     source_mode: our_material,
+     backed_by: {endpoint: "/scientist/verify-citation"},
+     note: "added after the identifier check turned out to be the weaker half. A citation that
+            resolves to a real paper, carrying a figure that paper does not contain, passes every
+            identifier check there is. The figure is now looked for literally in the text it is
+            attributed to, and confined to the named passage — otherwise 'cited to passage X'
+            means no more than 'somewhere in this paper'. Requires the extracted text, so it
+            covers the 169 papers a delivered container carries and all 316 on a deployment that
+            mounts the full corpus"}
+  - {tier: material_review, item: "被引段落确实存在", support: full, source_mode: our_material,
+     backed_by: {endpoint: "/scientist/verify-citation"},
+     note: "the shape a fabricated reference takes once identifiers are required: the paper
+            checks out, so nothing else gets looked at"}
+  - {tier: material_review, item: "主张与被引段落语义相符", support: partial,
+     source_mode: our_material,
+     gap: "we report vocabulary overlap with the closest passage and name the absent words; we do
+           not judge whether the passage supports the claim. A fair paraphrase can share few
+           words and a claim can share most of its words with a passage that says the opposite,
+           so turning the proportion into a verdict would certify what the code cannot see",
+     backed_by: {endpoint: "/scientist/verify-citation"}}
   - {tier: material_review, item: "quoted_numbers 与测量分离", support: full,
      source_mode: our_material,
      backed_by: {norm: AQuotationIsNotAMeasurement, entity: QuotedNumber},

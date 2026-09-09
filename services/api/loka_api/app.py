@@ -241,6 +241,17 @@ class MaterialRequest(BaseModel):
     citations: list[str] = []
 
 
+class VerifyCitationRequest(BaseModel):
+    """Check claims against the text of the papers they cite.
+
+    Each item names a paper (or a `paper_id#chunk_id` passage) and one of two things to check:
+    a `quoted_value`, which is looked for literally, or a `claim`, whose vocabulary overlap with
+    the closest passage is reported without being turned into a verdict.
+    """
+
+    items: list[dict[str, Any]] = []
+
+
 class ScientistFalsifyRequest(BaseModel):
     """A subject-qualified falsification condition, and the values to evaluate it against."""
 
@@ -1234,6 +1245,25 @@ def create_app(world: World | None = None) -> FastAPI:
         result["ontology_version"] = _scientist_world().engine.version
         result["gate_ops"] = screening.GATE_OPS
         return result
+
+    @app.post("/scientist/verify-citation")
+    def scientist_verify_citation(req: VerifyCitationRequest) -> dict[str, Any]:
+        """Check a citation against the paper's text, not against a list of titles.
+
+        `/scientist/material` checks the identifier: do we hold this paper. This checks the
+        sentence attached to it, which is where the failure ttr.md keeps describing actually
+        lives — a citation that resolves to a real paper, carrying a claim that paper does not
+        make, passes every identifier check there is.
+
+        Two of the three checks are exact and decisive: whether the named passage exists, and
+        whether a quoted figure literally appears in the text it is attributed to. The third,
+        vocabulary overlap for a claim, is reported as evidence and never as a verdict — a fair
+        paraphrase can share few words, and a claim can share most of its words with a passage
+        that says the opposite.
+        """
+        from . import citations
+
+        return citations.verify_many(req.items)
 
     @app.get("/scientist/capability")
     def scientist_capability() -> dict[str, Any]:

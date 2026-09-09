@@ -1,0 +1,248 @@
+"""Checking a citation against the paper it cites, rather than against a list of titles.
+
+`/scientist/material` answers whether a citation resolves — whether we hold the paper at all.
+That is a check on the identifier. It says nothing about the sentence attached to it, and the
+sentence is where the failure ttr.md keeps describing actually lives:
+
+    引用只能来自输入里给的材料,原样带回其标识。
+    查到哪篇、哪句话,原样带回标识。**查不到就写"不知道",不要用推测填上。**
+    ⭐ 引文不是测量 …… 这类数字**不是编的,是检索到的**。
+
+A citation that resolves to a real paper, attached to a claim that paper does not make, passes
+every identifier check there is. So does a figure attributed to a passage that does not contain
+it — and that one is worse, because a retrieved number carries the authority of a real source.
+
+Three checks here, and the choice of which three is the point. Each is exact:
+
+  1. **Does the cited passage exist?** Our corpus is chunked, and every chunk already carries a
+     `chunk_id`, so `paper_id#chunk_id` is a real address that either resolves or does not.
+  2. **Does a quoted number actually appear in the passage it is attributed to?** Literal, and
+     it is the check that catches a fabricated quotation outright.
+  3. **How much of the claim's vocabulary appears in the passage?** Reported as a proportion with
+     the words that are missing, and deliberately **not** turned into a verdict.
+
+The third is not a verdict because it cannot honestly be one. A claim can be a fair paraphrase
+sharing few words, and it can share most of its words while saying the opposite. Scoring it and
+calling the result "grounded" would certify something this code cannot see — the failure mode
+the whole contract is written against. So it is evidence for a reader, labelled as such.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any
+
+#: Extracted-text layers, in the order they are searched. A paper may sit in more than one.
+LAYERS = ("biologist", "chemist", "ai-expert")
+
+_WORD = re.compile(r"[a-z0-9]+")
+
+#: Words that carry no evidential weight, so their presence or absence says nothing about
+#: whether a passage supports a claim. Kept short on purpose: a long list starts deciding what
+#: counts as content.
+_STOP = frozenset("""
+a an the and or but if of to in on at by for with from as is are was were be been being it its
+this that these those we our they their he she his her not no than then there here which who
+whom whose what when where how why can could may might must shall should will would do does did
+have has had also such very more most some any each all both other same so too only just
+""".split())
+
+
+def slug(paper_id: str) -> str:
+    """``arxiv:2409.20227v1`` → ``arxiv_2409.20227v1``, the name its file is stored under."""
+    return paper_id.replace(":", "_").replace("/", "_")
+
+
+def load_chunks(paper_id: str, root: str | None = None) -> list[dict[str, Any]] | None:
+    """Every chunk of one paper's extracted text, or ``None`` if the text is not here.
+
+    ``None`` and ``[]`` are different answers and the caller acts on the difference: text we do
+    not hold is a declared gap, while a paper whose extraction produced nothing is a fact about
+    the extraction. Merging them would turn the first into a silent pass.
+    """
+    root = root or os.getenv("LOKA_PAPERS", "")
+    if not root:
+        return None
+    name = f"{slug(paper_id)}.jsonl"
+    for layer in LAYERS:
+        path = os.path.join(root, layer, "text", name)
+        if not os.path.exists(path):
+            continue
+        chunks = []
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line:
+                    try:
+                        chunks.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        continue
+        return chunks
+    return None
+
+
+def _content_words(text: str) -> list[str]:
+    return [w for w in _WORD.findall((text or "").lower()) if w not in _STOP and len(w) > 2]
+
+
+def _number_forms(value: Any) -> list[str]:
+    """The ways one figure gets written, so a real match is not missed on formatting alone.
+
+    66.4 is searched for as "66.4" and as "66.40"; 63.0 also as "63". Deliberately narrow —
+    matching 66.4 against "66" would find the number in almost any paper and certify nothing.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return [str(value)] if value is not None else []
+    forms = {f"{number}", f"{number:.1f}", f"{number:.2f}"}
+    if number == int(number):
+        forms.add(str(int(number)))
+    return sorted(forms)
+
+
+def verify(
+    claim: str = "",
+    *,
+    paper_id: str = "",
+    passage_id: str = "",
+    quoted_value: Any = None,
+    root: str | None = None,
+) -> dict[str, Any]:
+    """Check one citation against the text of the paper it names.
+
+    ``passage_id`` may be given as ``paper_id#chunk_id``, which is the address our corpus already
+    supports — every extracted chunk carries a ``chunk_id``.
+    """
+    if passage_id and not paper_id:
+        paper_id = passage_id.split("#", 1)[0]
+    chunk_id = passage_id.split("#", 1)[1] if "#" in (passage_id or "") else ""
+
+    chunks = load_chunks(paper_id, root)
+    if chunks is None:
+        return {
+            "paper_id": paper_id, "passage_id": passage_id or None,
+            "text_available": False,
+            #: Not a failure of the citation. 147 of our 316 entries are licensed such that the
+            #: text does not travel, and integration §〇 counts a declared gap as a valid output
+            #: where a sentence written to cover it does not.
+            "gap": "the extracted text for this paper is not in this deployment",
+            "verdict": "unverifiable",
+        }
+    if not chunks:
+        return {
+            "paper_id": paper_id, "passage_id": passage_id or None,
+            "text_available": True, "n_chunks": 0,
+            "gap": "extraction produced no text for this paper",
+            "verdict": "unverifiable",
+        }
+
+    # 1 — does the named passage exist?
+    passage = None
+    if chunk_id:
+        passage = next((c for c in chunks if c.get("chunk_id") == chunk_id), None)
+        if passage is None:
+            return {
+                "paper_id": paper_id, "passage_id": passage_id,
+                "text_available": True, "n_chunks": len(chunks),
+                "passage_exists": False,
+                #: The paper is real and the passage is not. A citation that names a passage
+                #: nobody can open is the shape a fabricated reference takes once identifiers
+                #: are required — the paper checks out, so nothing else is looked at.
+                "verdict": "passage_not_found",
+            }
+
+    searched = [passage] if passage else chunks
+    result: dict[str, Any] = {
+        "paper_id": paper_id,
+        "passage_id": passage_id or None,
+        "text_available": True,
+        "n_chunks": len(chunks),
+        "passage_exists": True if passage else None,
+        "title": chunks[0].get("title"),
+        "licence": chunks[0].get("license") or None,
+    }
+
+    # 2 — is a quoted figure actually in the text it is attributed to? Literal, and decisive.
+    if quoted_value is not None:
+        forms = _number_forms(quoted_value)
+        hit = next(
+            (c for c in searched if any(f in (c.get("text") or "") for f in forms)), None
+        )
+        result["quoted_value"] = quoted_value
+        result["searched_as"] = forms
+        result["number_found"] = hit is not None
+        if hit is not None:
+            result["found_in_chunk"] = hit.get("chunk_id")
+            result["found_in_section"] = hit.get("section_path")
+        result["verdict"] = "number_present" if hit else "number_not_in_source"
+        if hit is None:
+            result["why"] = (
+                "the figure does not appear in the text it is attributed to. A retrieved number "
+                "carries the authority of a real source, which is what makes this the more "
+                "dangerous direction"
+            )
+        return result
+
+    # 3 — vocabulary overlap. Evidence for a reader, never a verdict.
+    if claim:
+        want = _content_words(claim)
+        best, best_score, missing = None, 0.0, want
+        for chunk in searched:
+            have = set(_content_words(chunk.get("text") or ""))
+            if not want:
+                break
+            found = [w for w in want if w in have]
+            score = len(found) / len(want)
+            if score > best_score:
+                best, best_score = chunk, score
+                missing = [w for w in want if w not in have]
+        result["claim_words"] = len(want)
+        result["overlap"] = round(best_score, 4)
+        result["absent_words"] = sorted(set(missing))[:20]
+        if best is not None:
+            result["closest_chunk"] = best.get("chunk_id")
+            result["closest_section"] = best.get("section_path")
+            result["closest_text"] = (best.get("text") or "")[:600]
+        #: Stated rather than implied, and it is the honest limit of this check. A fair
+        #: paraphrase can share few words; a claim can share most of its words with a passage
+        #: that says the opposite. Calling a proportion "grounded" would certify what this code
+        #: cannot see.
+        result["verdict"] = "overlap_reported"
+        result["note"] = (
+            "vocabulary overlap with the closest passage, for a reader to judge. Not a finding "
+            "that the passage supports the claim, and not a finding that it does not"
+        )
+        return result
+
+    result["verdict"] = "paper_found"
+    return result
+
+
+def verify_many(items: list[dict[str, Any]], root: str | None = None) -> dict[str, Any]:
+    """Check a batch, and report the counts that a reader acts on."""
+    checked = [
+        verify(
+            item.get("claim", ""),
+            paper_id=item.get("paper_id", ""),
+            passage_id=item.get("passage_id", ""),
+            quoted_value=item.get("quoted_value"),
+            root=root,
+        )
+        for item in items
+    ]
+    verdicts: dict[str, int] = {}
+    for entry in checked:
+        verdicts[entry["verdict"]] = verdicts.get(entry["verdict"], 0) + 1
+    return {
+        "checked": checked,
+        "n": len(checked),
+        "verdicts": verdicts,
+        #: The two that mean something went wrong, separated from the ones that mean we could
+        #: not look. "We do not hold the text" is not a finding about the citation.
+        "n_refuted": verdicts.get("number_not_in_source", 0)
+        + verdicts.get("passage_not_found", 0),
+        "n_unverifiable": verdicts.get("unverifiable", 0),
+    }

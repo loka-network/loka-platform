@@ -1,0 +1,166 @@
+"""Checking a citation against the paper, not against a list of titles.
+
+`/scientist/material` checks the identifier — do we hold this paper. These tests are about the
+sentence attached to it, which is where the failure ttr.md keeps describing lives: a citation
+that resolves to a real paper, carrying a claim that paper does not make, passes every
+identifier check there is.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from loka_api import citations as C
+
+PAPER = "arxiv:1904.06517v2"
+
+CHUNKS = [
+    {
+        "paper_id": PAPER, "chunk_id": "c-abstract", "section_path": "abstract",
+        "title": "Improving detection of protein-ligand binding sites",
+        "license": "cc by",
+        "text": "Machine learning took bio- and cheminformatics by storm, providing new "
+                "solutions for problems related to protein structure and interactions.",
+    },
+    {
+        "paper_id": PAPER, "chunk_id": "c-results", "section_path": "Results",
+        "title": "Improving detection of protein-ligand binding sites",
+        "license": "cc by",
+        "text": "The model reached a success rate of 34.4 on the held-out set, an improvement "
+                "of 5.6 over the previous approach.",
+    },
+]
+
+
+@pytest.fixture()
+def corpus(tmp_path):
+    """A corpus in the layout the real one uses: {layer}/text/{slug}.jsonl."""
+    d = tmp_path / "biologist" / "text"
+    d.mkdir(parents=True)
+    (d / f"{C.slug(PAPER)}.jsonl").write_text(
+        "\n".join(json.dumps(c) for c in CHUNKS), encoding="utf-8"
+    )
+    return str(tmp_path)
+
+
+# ── a quoted figure, checked literally ──────────────────────────────────────────────────
+
+def test_a_figure_that_is_in_the_paper_is_found(corpus) -> None:
+    out = C.verify(paper_id=PAPER, quoted_value=34.4, root=corpus)
+    assert out["verdict"] == "number_present"
+    assert out["found_in_chunk"] == "c-results"
+    assert out["found_in_section"] == "Results"
+
+
+def test_a_figure_that_is_not_in_the_paper_is_refuted(corpus) -> None:
+    """The decisive check. ttr.md flags quoted numbers precisely because they are 不是编的,是
+    检索到的 — a retrieved number carries the authority of a real source, so a figure attributed
+    to a passage that does not contain it is the more dangerous direction, not the lesser one.
+    """
+    out = C.verify(paper_id=PAPER, quoted_value=99.7, root=corpus)
+    assert out["verdict"] == "number_not_in_source"
+    assert out["number_found"] is False
+
+
+def test_an_integer_figure_is_matched_in_either_form(corpus) -> None:
+    """34.4 written as 34.40, or 63.0 as 63. Narrow on purpose: matching 34.4 against "34"
+    would find the figure in almost any paper and certify nothing.
+    """
+    out = C.verify(paper_id=PAPER, quoted_value=34.40, root=corpus)
+    assert out["verdict"] == "number_present"
+    assert "34.4" in out["searched_as"]
+
+
+def test_the_search_is_confined_to_the_named_passage(corpus) -> None:
+    """A figure in the paper but not in the passage it was attributed to is still refuted —
+    otherwise "cited to passage X" would mean no more than "somewhere in this paper".
+    """
+    out = C.verify(
+        paper_id=PAPER, passage_id=f"{PAPER}#c-abstract", quoted_value=34.4, root=corpus
+    )
+    assert out["verdict"] == "number_not_in_source"
+
+
+# ── the passage itself ──────────────────────────────────────────────────────────────────
+
+def test_a_passage_that_does_not_exist_is_reported(corpus) -> None:
+    """The shape a fabricated reference takes once identifiers are required: the paper checks
+    out, so nothing else gets looked at.
+    """
+    out = C.verify("a claim", passage_id=f"{PAPER}#c-nowhere", root=corpus)
+    assert out["verdict"] == "passage_not_found"
+    assert out["passage_exists"] is False
+
+
+def test_text_we_do_not_hold_is_a_gap_not_a_failure(corpus) -> None:
+    """147 of 316 entries are licensed so the text does not travel. Integration §〇 counts a
+    declared gap as a valid output; a sentence written to cover it is not.
+    """
+    out = C.verify("a claim", paper_id="doi:10.9999/absent", root=corpus)
+    assert out["verdict"] == "unverifiable"
+    assert out["text_available"] is False
+    assert "not in this deployment" in out["gap"]
+
+
+def test_no_corpus_configured_is_also_unverifiable(monkeypatch) -> None:
+    monkeypatch.delenv("LOKA_PAPERS", raising=False)
+    assert C.load_chunks(PAPER) is None
+    assert C.verify("a claim", paper_id=PAPER)["verdict"] == "unverifiable"
+
+
+# ── the claim: reported, never adjudicated ──────────────────────────────────────────────
+
+def test_claim_overlap_is_reported_and_is_not_a_verdict(corpus) -> None:
+    """The honest limit. A fair paraphrase can share few words, and a claim can share most of
+    its words with a passage that says the opposite — so a proportion is evidence for a reader,
+    and calling it "grounded" would certify what this code cannot see.
+    """
+    out = C.verify(
+        "machine learning provides solutions for protein structure problems",
+        paper_id=PAPER, root=corpus,
+    )
+    assert out["verdict"] == "overlap_reported"
+    assert out["overlap"] > 0.5
+    assert out["closest_chunk"] == "c-abstract"
+    assert "Not a finding that the passage supports the claim" in out["note"]
+
+
+def test_the_words_that_are_absent_are_named(corpus) -> None:
+    """A proportion alone cannot be acted on; the missing words can."""
+    out = C.verify("quantum entanglement in ribosome assembly", paper_id=PAPER, root=corpus)
+    assert out["overlap"] < 0.5
+    assert "quantum" in out["absent_words"]
+
+
+# ── the batch ───────────────────────────────────────────────────────────────────────────
+
+def test_a_batch_separates_refuted_from_unverifiable(corpus) -> None:
+    """"We do not hold the text" is not a finding about the citation, and folding it in with a
+    refutation would make a licence gap read as a fabrication.
+    """
+    out = C.verify_many(
+        [
+            {"paper_id": PAPER, "quoted_value": 34.4},          # present
+            {"paper_id": PAPER, "quoted_value": 99.7},          # refuted
+            {"paper_id": PAPER, "passage_id": f"{PAPER}#c-x"},  # refuted
+            {"paper_id": "doi:10.9999/absent"},                 # unverifiable
+        ],
+        root=corpus,
+    )
+    assert out["n"] == 4
+    assert out["n_refuted"] == 2
+    assert out["n_unverifiable"] == 1
+    assert out["verdicts"]["number_present"] == 1
+
+
+def test_the_endpoint_serves_it() -> None:
+    from fastapi.testclient import TestClient
+    from loka_api.app import create_app
+
+    client = TestClient(create_app())
+    r = client.post("/scientist/verify-citation", json={
+        "items": [{"paper_id": "doi:10.9999/absent", "quoted_value": 1.0}],
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["n"] == 1
