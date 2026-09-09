@@ -3,8 +3,8 @@
 #     这是开工前唯一必须先完成的动作 … 不先对齐这件事,后果是可预期的:
 #     某一项做不到时,最省事的输出是"一个看起来像的结果",而那种结果不报错。
 #
-# STATUS: DRAFT — not yet signed off. What we can and cannot do is a claim about us, so the
-# support values below are a starting position to be corrected, not an answer. The `backed_by`
+# STATUS: signed off 2026-09-09. What we can and cannot do is a claim about us, so the support
+# values below were reviewed rather than derived. The `backed_by`
 # field on every `full` item names the act or field in scientist-v1 that enforces it, and the
 # endpoint cross-checks that the named thing exists — so a ✅ with nothing behind it is reported
 # as unbacked rather than served.
@@ -25,7 +25,11 @@
 # Set to true only after a person has read every item and agrees these are the claims we
 # want to make. The endpoint reports verification separately: whether the claims match the
 # code is a different question from whether they are the right claims.
-signed_off: false
+# Signed off 2026-09-09. The 19 `none` items are all measurement — every one needs a tool we
+# do not have (cheminformatics toolchain, patent or clinical database, the client's own
+# library and activity data). That follows from the position stated above rather than being
+# a separate judgement, which is why signing it off was one question and not nineteen.
+signed_off: true
 
 roles: [target_scientist, chemist, ai_expert]
 

@@ -468,7 +468,11 @@ def test_the_declaration_is_verified_against_the_contract(client: TestClient) ->
     assert body["n_unbacked"] == 0, [
         i for i in body["capability_declaration"]["items"] if i.get("unbacked")
     ]
-    assert body["signed_off"] is False  # a person has not agreed to these claims yet
+    # Two separate questions, and the endpoint keeps them apart: n_unbacked says the claims
+    # match the code, signed_off says a person agreed these are the claims to make. Verification
+    # cannot answer the second, so an unreviewed declaration never presents itself as agreed.
+    assert body["signed_off"] is True
+    assert body["status"] == "verified and signed off"
     assert body["counts"]["none"] > 0, "declaring ❌ is a valid answer and we do declare some"
     # Every partial and none states what is missing — the client decides between supplying the
     # input and narrowing the scope by reading exactly that field.
