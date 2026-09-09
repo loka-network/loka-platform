@@ -247,10 +247,21 @@ entities:
       calibration_echoed:  {type: integer, required: true}
       #: 1 material_review (资料梳理与整合) · 2 consultation (咨询).
       mode:                {type: integer, required: true}
+      #: The judgement itself. Required, and it was missing from the first version of this type:
+      #: basis and falsified_if are what support a finding, and declaring only those produced an
+      #: output that carried its evidence and its refutation condition with nothing in between.
+      #: A real model filled the gap by putting the substance into falsified_if, which is exactly
+      #: the sort of drift a missing field causes and nothing reports.
+      finding:             {type: string,  required: true}
       #: The falsifying condition. Mandatory for consultation: without it, and without a basis,
       #: what is handed over is not an opinion but a conclusion dressed as one.
       falsified_if:        {type: string,  required: true}
       basis:               {type: string,  required: true}
+      #: What the supplied material does not cover — integration §〇 names `uncovered[]` for
+      #: material review. Not required, because a consultation may genuinely have no gap, but
+      #: declared so that a gap has somewhere to go other than into the prose, where nothing
+      #: downstream can see it.
+      uncovered:           {type: string}
       #: 1 if every claim hangs back on a specific passage identifier that can be echoed.
       claims_are_anchored: {type: integer, required: true}
       #: Count of measurement records placed in this output. Must be zero — a judgment return
@@ -578,6 +589,15 @@ norms:
       ours_measured appearing inside one is cross-class mixing by definition. An opinion does not
       become a measurement because a number sits beside it, and a number does not become a
       conclusion because someone wrote a paragraph around it.
+
+  - rule: "Forbidden(publish_judgment(r, o)) when calibration_not_echoed(o)"
+    name: EchoTheCalibrationVersionInJudgmentToo
+    why: >
+      ttr.md §三 puts calibration_version on every output, not on measurements alone — 每份产出
+      原样回带. The measurement rule alone left judgment outputs unchecked, and the gap was not
+      visible from either side: JudgmentOutput declares the field as required, so an output
+      carrying a wrong echo looked complete. A drafting agent echoing the wrong protocol string
+      is exactly the drift discipline two describes, and it raises nothing.
 
   - rule: "Forbidden(publish_judgment(r, o)) when claims_unanchored(o)"
     name: EveryClaimHangsBackOnAPassage

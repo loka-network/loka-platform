@@ -64,7 +64,7 @@ from loka_api.world import build_scientist_world; \
 e = build_scientist_world().engine; \
 n = sum(len(e.norms_for(a.name)) for a in e.action_types()); \
 assert e.version == 'scientist-v1', e.version; \
-assert n == 23, f'expected 23 norms attached to acts, found {n}'; \
+assert n == 24, f'expected 24 norms attached to acts, found {n}'; \
 print(f'{e.version}: {len(e.entity_types())} entities, {n} norms')"
 
 EXPOSE 8100

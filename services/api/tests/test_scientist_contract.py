@@ -93,7 +93,7 @@ def test_contract_is_served_from_the_ontology(client: TestClient) -> None:
     # Every norm the contract declares is attached to an act; none is inert. The load-time check
     # is what makes that true rather than hoped for — it refuses a rule whose condition its act's
     # participants do not declare, so a norm cannot sit in the file quietly never firing.
-    assert sum(len(a["norms"]) for a in body["acts"]) == 23
+    assert sum(len(a["norms"]) for a in body["acts"]) == 24
 
 
 def test_a_clean_output_is_admissible(client: TestClient) -> None:
@@ -235,7 +235,7 @@ def test_a_judgment_output_may_not_carry_measurement_records(client: TestClient)
         role="target_scientist",
         output_class="judgment",
         output={
-            "output_id": "j-1", "mode": "consultation",
+            "output_id": "j-1", "mode": "consultation", "finding": "an opinion",
             "calibration_version": "cal-2026-09-02-a",
             "falsified_if": "recovery within 1pt of crystal", "basis": "passage p4, p9",
             "claims_are_anchored": 1,
@@ -253,7 +253,7 @@ def test_a_consultation_needs_both_falsified_if_and_basis(client: TestClient) ->
         role="target_scientist",
         output_class="judgment",
         output={
-            "output_id": "j-1", "mode": "consultation",
+            "output_id": "j-1", "mode": "consultation", "finding": "an opinion",
             "calibration_version": "cal-2026-09-02-a",
             "falsified_if": "recovery within 1pt of crystal",
             "claims_are_anchored": 1,
@@ -271,7 +271,7 @@ def test_unanchored_claims_are_refused(client: TestClient) -> None:
         role="target_scientist",
         output_class="judgment",
         output={
-            "output_id": "j-1", "mode": "material_review",
+            "output_id": "j-1", "mode": "material_review", "finding": "an opinion",
             "calibration_version": "cal-2026-09-02-a",
             "falsified_if": "-", "basis": "-", "claims_are_anchored": 0,
         },

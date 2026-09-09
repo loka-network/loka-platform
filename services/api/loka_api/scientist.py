@@ -280,6 +280,137 @@ def check_authority(engine: Any, verb: str, role: str, target_entity: str) -> di
     }
 
 
+def check_output(
+    engine: Any,
+    *,
+    role: str,
+    output_class: str = "measurement",
+    calibration_version_given: str | None = None,
+    output: dict[str, Any] | None = None,
+    measurements: list[dict[str, Any]] | None = None,
+    quoted_numbers: list[dict[str, Any]] | None = None,
+    target_ref: dict[str, Any] | None = None,
+    citations: list[str] | None = None,
+) -> dict[str, Any]:
+    """Whether one output may enter a report, and where it fails if not.
+
+    The one thing this must never answer is "looks fine". Nearly every failure ttr.md names
+    raises no error on its own, so the return is a verdict with the failing rule named — and a
+    condition that could not be read is reported as unreadable rather than counted as a pass.
+
+    Lives here rather than in the endpoint because the drafting loop checks its own output with
+    it. A second copy of this logic would be a second copy of the contract, which is the drift
+    discipline two forbids for exactly the reason that applies here: it would not raise an error.
+    """
+    output = dict(output or {})
+    measurements = list(measurements or [])
+    quoted_numbers = list(quoted_numbers or [])
+    given = calibration_version_given
+
+    output_values, rejected = encode({**output, "role": role})
+    findings: list[dict[str, Any]] = [
+        {"kind": "unrecognised_value", **r} for r in rejected
+    ]
+
+    # The two conjunctions the condition language cannot express, reduced from what the caller
+    # supplied rather than taken on trust.
+    authorized = disposition_authorized(output)
+    output_values["disposition_authorized"] = authorized["authorized"]
+    output_values.setdefault(
+        "calibration_echoed",
+        1 if given is not None and output.get("calibration_version") == given else 0,
+    )
+
+    is_judgment = output_class == "judgment"
+    entity = "JudgmentOutput" if is_judgment else "MeasurementOutput"
+    act = "PublishJudgment" if is_judgment else "PublishMeasurement"
+    if is_judgment:
+        output_values["measurement_rows"] = len(measurements)
+
+    record = check_record(engine, entity, output_values)
+    norms = check_norms(engine, act, output_values)
+
+    # Each numeric record on its own — the eight mandatory fields, and the evidence class it
+    # claims. ours_measured is not accepted as stated; the four conditions are evaluated.
+    checked_measurements = []
+    for raw in measurements:
+        values, bad = encode(raw)
+        claim = ours_claim_supported(
+            {**values,
+             "calibration_version": raw.get("calibration_version",
+                                            output.get("calibration_version"))},
+            given,
+        )
+        values["ours_claim_supported"] = claim["supported"]
+        checked_measurements.append({
+            "measurement_id": raw.get("measurement_id"),
+            "unrecognised_values": bad,
+            "completeness": check_record(engine, "Measurement", values),
+            "ours_claim": claim,
+            "norms": check_norms(engine, "ReportNumber", values),
+            "metric_value_norms": check_norms(engine, "ReportMetricValue", values),
+        })
+
+    quoted = [
+        {
+            "quote_id": q.get("quote_id"),
+            "completeness": check_record(engine, "QuotedNumber", encode(q)[0]),
+            "norms": check_norms(engine, "QuoteNumber", encode(q)[0]),
+        }
+        for q in quoted_numbers
+    ]
+
+    target = None
+    if target_ref is not None:
+        values, _ = encode(target_ref)
+        values.setdefault(
+            "target_type_warned",
+            1 if values.get("target_type", 1) == 1 else int(bool(target_ref.get("warning"))),
+        )
+        target = {
+            "completeness": check_record(engine, "TargetRef", values),
+            "echo_norms": check_norms(engine, "EchoTarget", values),
+            "activity_norms": check_norms(engine, "ReadActivityData", values),
+        }
+
+    material = resolve_material(citations, load_registry()) if citations else None
+
+    def failed(block: dict[str, Any]) -> list[str]:
+        return [v["norm"] for v in block.get("violations", [])]
+
+    blocking: list[str] = list(failed(norms))
+    for m in checked_measurements:
+        blocking += failed(m["norms"]) + failed(m["metric_value_norms"])
+        blocking += [f"missing:{f}" for f in m["completeness"]["missing_required"]]
+    for q in quoted:
+        blocking += failed(q["norms"])
+    if target:
+        blocking += failed(target["echo_norms"]) + failed(target["activity_norms"])
+    blocking += [f"missing:{f}" for f in record["missing_required"]]
+
+    unreadable = list(norms["unreadable"])
+    for m in checked_measurements:
+        unreadable += m["norms"]["unreadable"] + m["metric_value_norms"]["unreadable"]
+
+    return {
+        "contract": CONTRACT,
+        "ontology_version": engine.version,
+        "admissible": not blocking and not findings,
+        "blocking": sorted(set(blocking)),
+        "findings": findings,
+        "output_class": output_class,
+        "role": role,
+        "output": {"completeness": record, "norms": norms, "disposition": authorized},
+        "measurements": checked_measurements,
+        "quoted_numbers": quoted,
+        "target_ref": target,
+        "material": material,
+        #: Conditions that could not be read. Reported rather than folded into the verdict:
+        #: an unsupplied attribute is a gap in the input, not a rule that passed.
+        "unreadable_conditions": unreadable,
+    }
+
+
 # ── The falsifier, in the shape ttr.md §三 requires ──────────────────────────────────────
 # The earlier subject-less form — "<name> <op> <number>" — is what ttr.md calls insufficient:
 # it cannot write "these two lie within the same band", and that is the mechanism against a

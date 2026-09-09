@@ -218,6 +218,25 @@ class ScreenRequest(BaseModel):
     calibration_version_echoed: str | None = None
 
 
+class DraftRequest(BaseModel):
+    """Ask a role to draft one judgment-class output from the supplied material.
+
+    Everything the agent may use is in this request. Nothing is fetched — integration §一 says
+    你方不做任何文件读取或外部检索, and a retrieved fact is one the client cannot trace back.
+    """
+
+    role: str
+    #: material_review (资料梳理与整合) | consultation (咨询)
+    mode: str = "material_review"
+    #: [{passage_id, text}] — the identifiers here are the only ones the draft may cite.
+    material: list[dict[str, Any]] = []
+    question: str = ""
+    calibration_version: str = ""
+    #: The protocol rules in force for this call, inlined by the caller.
+    protocol_rules: str = ""
+    max_attempts: int = 3
+
+
 class MaterialRequest(BaseModel):
     citations: list[str] = []
 
@@ -1113,110 +1132,17 @@ def create_app(world: World | None = None) -> FastAPI:
         """
         from . import scientist as S
 
-        engine = _scientist_world().engine
-        given = req.calibration_version_given
-
-        output_values, rejected = S.encode({**req.output, "role": req.role})
-        findings: list[dict[str, Any]] = []
-        for r in rejected:
-            findings.append({"kind": "unrecognised_value", **r})
-
-        # The two conjunctions the condition language cannot express, reduced from what the
-        # caller supplied rather than taken on trust.
-        authorized = S.disposition_authorized(req.output)
-        output_values["disposition_authorized"] = authorized["authorized"]
-        output_values.setdefault(
-            "calibration_echoed",
-            1 if given is not None and req.output.get("calibration_version") == given else 0,
+        return S.check_output(
+            _scientist_world().engine,
+            role=req.role,
+            output_class=req.output_class,
+            calibration_version_given=req.calibration_version_given,
+            output=req.output,
+            measurements=req.measurements,
+            quoted_numbers=req.quoted_numbers,
+            target_ref=req.target_ref,
+            citations=req.citations,
         )
-
-        is_judgment = req.output_class == "judgment"
-        entity = "JudgmentOutput" if is_judgment else "MeasurementOutput"
-        act = "PublishJudgment" if is_judgment else "PublishMeasurement"
-        if is_judgment:
-            output_values["measurement_rows"] = len(req.measurements)
-
-        record = S.check_record(engine, entity, output_values)
-        norms = S.check_norms(engine, act, output_values)
-
-        # Each numeric record on its own — the eight mandatory fields, and the evidence class it
-        # claims. ours_measured is not accepted as stated; the four conditions are evaluated.
-        measurements = []
-        for raw in req.measurements:
-            values, bad = S.encode(raw)
-            claim = S.ours_claim_supported({**values, "calibration_version":
-                                            raw.get("calibration_version",
-                                                    req.output.get("calibration_version"))}, given)
-            values["ours_claim_supported"] = claim["supported"]
-            measurements.append({
-                "measurement_id": raw.get("measurement_id"),
-                "unrecognised_values": bad,
-                "completeness": S.check_record(engine, "Measurement", values),
-                "ours_claim": claim,
-                "norms": S.check_norms(engine, "ReportNumber", values),
-                "metric_value_norms": S.check_norms(engine, "ReportMetricValue", values),
-            })
-
-        quoted = [
-            {
-                "quote_id": q.get("quote_id"),
-                "completeness": S.check_record(engine, "QuotedNumber", S.encode(q)[0]),
-                "norms": S.check_norms(engine, "QuoteNumber", S.encode(q)[0]),
-            }
-            for q in req.quoted_numbers
-        ]
-
-        target = None
-        if req.target_ref is not None:
-            values, _ = S.encode(req.target_ref)
-            values.setdefault(
-                "target_type_warned",
-                1 if values.get("target_type", 1) == 1 else int(bool(req.target_ref.get("warning")))
-            )
-            target = {
-                "completeness": S.check_record(engine, "TargetRef", values),
-                "echo_norms": S.check_norms(engine, "EchoTarget", values),
-                "activity_norms": S.check_norms(engine, "ReadActivityData", values),
-            }
-
-        material = None
-        if req.citations:
-            material = S.resolve_material(req.citations, S.load_registry())
-
-        def failures(block: dict[str, Any]) -> list[str]:
-            return [v["norm"] for v in block.get("violations", [])]
-
-        blocking: list[str] = list(failures(norms))
-        for m in measurements:
-            blocking += failures(m["norms"]) + failures(m["metric_value_norms"])
-            blocking += [f"missing:{f}" for f in m["completeness"]["missing_required"]]
-        for q in quoted:
-            blocking += failures(q["norms"])
-        if target:
-            blocking += failures(target["echo_norms"]) + failures(target["activity_norms"])
-        blocking += [f"missing:{f}" for f in record["missing_required"]]
-
-        unreadable = list(norms["unreadable"])
-        for m in measurements:
-            unreadable += m["norms"]["unreadable"] + m["metric_value_norms"]["unreadable"]
-
-        return {
-            "contract": S.CONTRACT,
-            "ontology_version": engine.version,
-            "admissible": not blocking and not findings,
-            "blocking": sorted(set(blocking)),
-            "findings": findings,
-            "output_class": req.output_class,
-            "role": req.role,
-            "output": {"completeness": record, "norms": norms, "disposition": authorized},
-            "measurements": measurements,
-            "quoted_numbers": quoted,
-            "target_ref": target,
-            "material": material,
-            #: Conditions that could not be read. Reported rather than folded into the verdict:
-            #: an unsupplied attribute is a gap in the input, not a rule that passed.
-            "unreadable_conditions": unreadable,
-        }
 
     @app.post("/scientist/falsify")
     def scientist_falsify(req: ScientistFalsifyRequest) -> dict[str, Any]:
@@ -1244,6 +1170,44 @@ def create_app(world: World | None = None) -> FastAPI:
         from . import scientist as S
 
         return S.resolve_material(req.citations, S.load_registry())
+
+    @app.get("/scientist/role/{role}")
+    def scientist_role(role: str) -> dict[str, Any]:
+        """What the contract says this role may do, must produce, and may not touch.
+
+        The third list is the one worth reading. A model asked to be helpful will offer a view on
+        the contact metric while holding chemistry tools — ttr.md §一 B 档 names exactly that —
+        and it is the acts this role has *no* signature for that say so.
+        """
+        from . import agents
+
+        try:
+            return agents.role_contract(_scientist_world().engine, role)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/scientist/draft")
+    def scientist_draft(req: DraftRequest) -> dict[str, Any]:
+        """Draft an output for this role, check it against the contract, and say which it is.
+
+        A language model will invent; the contract is what stops the invention getting out. The
+        prompt is generated from Ω — permitted acts, required fields, and the norms quoted with
+        their own reasons — so what the agent is told cannot drift from what is enforced. The
+        draft is then checked, refusals are handed back by name, and a draft that still fails is
+        returned as failing. Nothing here fills a field to make a check pass.
+        """
+        from . import agents
+
+        return agents.draft_and_check(
+            _scientist_world().engine,
+            req.role,
+            mode=req.mode,
+            material=req.material,
+            question=req.question,
+            calibration_version=req.calibration_version,
+            protocol_rules=req.protocol_rules,
+            max_attempts=max(1, min(req.max_attempts, 5)),
+        )
 
     @app.post("/scientist/screen")
     def scientist_screen(req: ScreenRequest) -> dict[str, Any]:
