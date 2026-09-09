@@ -159,9 +159,16 @@ items:
      backed_by: {field: "MeasurementOutput.missing_fields"},
      note: "a first-class field rather than a note, because 缺字段 has to be a normal return: a
             value quietly filled with a default is necessarily invented and raises no error"}
-  - {tier: material_review, item: "引文数字确在被引段落中", support: full,
+  - {tier: material_review, item: "引文数字确在被引段落中", support: partial,
      source_mode: our_material,
      backed_by: {endpoint: "/scientist/verify-citation"},
+     gap: "prose and tables are searched; figures are not, and cannot be — they are images and
+           the extraction does not read them. Not a corner case: opening one paper's source
+           found two full data tables and two R-squared values rendered inside PNGs, none of
+           which appear anywhere in its extracted text. So a figure found is a firm confirmation,
+           while a figure not found comes back `not_in_extracted_text` with that caveat attached,
+           never as a finding that the paper does not contain it. Reading figures would need OCR
+           over the raw tarballs, which we do not have",
      note: "added after the identifier check turned out to be the weaker half. A citation that
             resolves to a real paper, carrying a figure that paper does not contain, passes every
             identifier check there is. The figure is now looked for literally in the text it is

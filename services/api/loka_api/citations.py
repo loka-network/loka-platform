@@ -16,8 +16,11 @@ Three checks here, and the choice of which three is the point. Each is exact:
 
   1. **Does the cited passage exist?** Our corpus is chunked, and every chunk already carries a
      `chunk_id`, so `paper_id#chunk_id` is a real address that either resolves or does not.
-  2. **Does a quoted number actually appear in the passage it is attributed to?** Literal, and
-     it is the check that catches a fabricated quotation outright.
+  2. **Does a quoted number appear in the extracted text of the passage it is attributed to?**
+     Literal — and named for what it searched. Figures are images and are not extracted, and
+     papers do render data tables as figures: one paper here carries two full data tables and
+     two R² values inside PNGs, none of which appear in its extracted text. So absence is
+     reported as "not in the extracted text", never as "not in the paper".
   3. **How much of the claim's vocabulary appears in the passage?** Reported as a proportion with
      the words that are missing, and deliberately **not** turned into a verdict.
 
@@ -125,17 +128,38 @@ def _content_words(text: str) -> list[str]:
 def _number_forms(value: Any) -> list[str]:
     """The ways one figure gets written, so a real match is not missed on formatting alone.
 
-    66.4 is searched for as "66.4" and as "66.40"; 63.0 also as "63". Deliberately narrow —
-    matching 66.4 against "66" would find the number in almost any paper and certify nothing.
+    Only trailing zeros are added — 66.4 is also searched for as "66.40" — and nothing is ever
+    shortened. The first version used ``:.1f`` and ``:.2f``, which *truncate*: 0.6347 was also
+    searched for as "0.6", and "0.6" occurs inside almost every decimal in a paper. That turned
+    a figure which appears nowhere in the text into `number_present` — certifying a fabricated
+    quotation, which is the one direction this check must never fail in.
     """
     try:
         number = float(value)
     except (TypeError, ValueError):
         return [str(value)] if value is not None else []
-    forms = {f"{number}", f"{number:.1f}", f"{number:.2f}"}
+    text = repr(number)
+    forms = {text}
     if number == int(number):
         forms.add(str(int(number)))
+        forms.add(f"{int(number)}.0")
+    if "." in text:
+        decimals = len(text.split(".", 1)[1])
+        # Trailing zeros only: 6.5 also as 6.50 and 6.500. Never fewer digits than given.
+        for extra in (1, 2):
+            forms.add(f"{number:.{decimals + extra}f}")
     return sorted(forms)
+
+
+def _occurs(form: str, text: str) -> bool:
+    """Whether a numeric form appears as a whole number rather than inside a longer one.
+
+    Substring matching is what let "0.63" be found inside "0.6347" and inside "10.6300". A digit
+    or a decimal point on either side means this is a different number, and treating it as the
+    same one is a false confirmation — worse here than a miss, because the check is what a
+    reader leans on to believe a quotation.
+    """
+    return re.search(rf"(?<![\d.]){re.escape(form)}(?![\d.])", text) is not None
 
 
 def verify(
@@ -204,7 +228,7 @@ def verify(
     if quoted_value is not None:
         forms = _number_forms(quoted_value)
         hit = next(
-            (c for c in searched if any(f in (c.get("text") or "") for f in forms)), None
+            (c for c in searched if any(_occurs(f, c.get("text") or "") for f in forms)), None
         )
         result["quoted_value"] = quoted_value
         result["searched_as"] = forms
@@ -212,13 +236,20 @@ def verify(
         if hit is not None:
             result["found_in_chunk"] = hit.get("chunk_id")
             result["found_in_section"] = hit.get("section_path")
-        result["verdict"] = "number_present" if hit else "number_not_in_source"
+        result["verdict"] = "number_present" if hit else "not_in_extracted_text"
         if hit is None:
+            #: Named for what was actually searched, not for what a reader would like it to
+            #: mean. "Not in the paper" is a claim this cannot support: the extraction covers
+            #: prose and tables, and a paper's figures are images. Checked directly on one
+            #: paper — its scatter-plot R² values (0.6347, 0.6965) and two full data tables
+            #: rendered as PNGs appear nowhere in the extracted text, and a citation to any of
+            #: them is a correct citation this check cannot confirm.
             result["why"] = (
-                "the figure does not appear in the text it is attributed to. A retrieved number "
-                "carries the authority of a real source, which is what makes this the more "
-                "dangerous direction"
+                "the figure does not appear in the extracted prose or tables it is attributed "
+                "to. This is not a finding that the paper does not contain it: figures are "
+                "images and are not searched, and papers do render data tables as figures"
             )
+            result["not_searched"] = "figure and image content"
         return result
 
     # 3 — vocabulary overlap. Evidence for a reader, never a verdict.
@@ -277,7 +308,10 @@ def verify_many(items: list[dict[str, Any]], root: str | None = None) -> dict[st
         "verdicts": verdicts,
         #: The two that mean something went wrong, separated from the ones that mean we could
         #: not look. "We do not hold the text" is not a finding about the citation.
-        "n_refuted": verdicts.get("number_not_in_source", 0)
+        #: Not "refuted" — "not found in what we can read". A passage that does not exist is a
+        #: firm finding; a figure absent from the extracted text is not, because figures are not
+        #: extracted. Merging them would let this report accuse a correct citation.
+        "n_not_found": verdicts.get("not_in_extracted_text", 0)
         + verdicts.get("passage_not_found", 0),
         "n_unverifiable": verdicts.get("unverifiable", 0),
     }

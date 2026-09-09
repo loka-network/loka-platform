@@ -78,7 +78,7 @@ def test_a_figure_that_is_not_in_the_paper_is_refuted(corpus) -> None:
     to a passage that does not contain it is the more dangerous direction, not the lesser one.
     """
     out = C.verify(paper_id=PAPER, quoted_value=99.7, root=corpus)
-    assert out["verdict"] == "number_not_in_source"
+    assert out["verdict"] == "not_in_extracted_text"
     assert out["number_found"] is False
 
 
@@ -98,7 +98,7 @@ def test_the_search_is_confined_to_the_named_passage(corpus) -> None:
     out = C.verify(
         paper_id=PAPER, passage_id=f"{PAPER}#c-abstract", quoted_value=34.4, root=corpus
     )
-    assert out["verdict"] == "number_not_in_source"
+    assert out["verdict"] == "not_in_extracted_text"
 
 
 # ── tables, where most of the figures actually are ──────────────────────────────────────
@@ -125,7 +125,35 @@ def test_a_table_is_addressable_by_its_own_id(corpus) -> None:
 def test_a_figure_in_no_table_and_no_prose_is_still_refuted(corpus) -> None:
     """Widening where we look must not weaken the refusal."""
     out = C.verify(paper_id=PAPER, quoted_value=0.999, root=corpus)
-    assert out["verdict"] == "number_not_in_source"
+    assert out["verdict"] == "not_in_extracted_text"
+
+
+def test_a_shorter_form_does_not_match_inside_a_longer_number(corpus) -> None:
+    """The false confirmation. The first version searched 0.6347 also as "0.6" and "0.63" — the
+    :.1f and :.2f forms truncate — and "0.63" occurs inside almost every decimal in a paper. A
+    figure appearing nowhere in the text came back number_present, certifying a fabricated
+    quotation, which is the one direction this check must never fail in.
+    """
+    assert C._number_forms(0.63) == ["0.63", "0.630", "0.6300"]
+    assert C._occurs("0.63", "value was 0.63 here") is True
+    assert C._occurs("0.63", "value was 0.6347 here") is False
+    assert C._occurs("0.63", "value was 10.6300 here") is False
+
+
+def test_trailing_zeros_still_match(corpus) -> None:
+    """Widening was never the problem; shortening was. 6.5 must still find 6.50."""
+    assert any(C._occurs(f, "rate 6.50 pct") for f in C._number_forms(6.5))
+
+
+def test_absence_is_reported_as_absence_from_what_was_read(corpus) -> None:
+    """"Not in the paper" is a claim this cannot support. Figures are images and are not
+    extracted, and papers do render data tables as figures — so the verdict is named for what
+    was searched, and says outright what was not.
+    """
+    out = C.verify(paper_id=PAPER, quoted_value=0.999, root=corpus)
+    assert out["verdict"] == "not_in_extracted_text"
+    assert out["not_searched"] == "figure and image content"
+    assert "not a finding that the paper does not contain it" in out["why"]
 
 
 def test_the_caption_is_searchable_too(corpus) -> None:
@@ -200,7 +228,7 @@ def test_a_batch_separates_refuted_from_unverifiable(corpus) -> None:
         root=corpus,
     )
     assert out["n"] == 4
-    assert out["n_refuted"] == 2
+    assert out["n_not_found"] == 2
     assert out["n_unverifiable"] == 1
     assert out["verdicts"]["number_present"] == 1
 
