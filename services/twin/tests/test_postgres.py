@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from loka_twin import identity, settler
+from loka_twin import store as store_module
 from loka_twin.store import PostgresStore
 
 DSN = os.getenv("LOKA_TWIN_DSN")
@@ -34,8 +35,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="set LOKA_TWIN_DSN to run the Po
 def store() -> PostgresStore:
     assert DSN
     instance = PostgresStore(DSN)
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    instance.migrate(os.path.join(here, "migrations", "001_init.sql"))
+    instance.migrate(store_module.migration_path())
     return instance
 
 
@@ -99,8 +99,7 @@ def _context(store: PostgresStore, twin_id: str) -> str:
 
 
 def test_migration_is_idempotent(store: PostgresStore) -> None:
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    store.migrate(os.path.join(here, "migrations", "001_init.sql"))  # a second time
+    store.migrate(store_module.migration_path())  # a second time
 
 
 def test_jsonb_round_trips(store: PostgresStore, twin_id: str) -> None:

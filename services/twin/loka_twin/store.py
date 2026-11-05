@@ -703,6 +703,18 @@ class PostgresStore(Store):
         return rows[0] if rows else None
 
 
+def migration_path() -> str:
+    """Where the schema lives, resolved relative to this module rather than to the tree.
+
+    The SQL sits *inside* the package and is shipped as package data. It used to sit beside it,
+    which worked under ``pip install -e`` — an editable install points at the source tree, where
+    the file is one directory up — and failed in the image, where the package is installed into
+    site-packages and nothing outside it comes along. A service that cannot find its own schema
+    does not start, so this path is resolved the one way that holds in both.
+    """
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations", "001_init.sql")
+
+
 def build_store() -> Store:
     """Postgres when ``LOKA_TWIN_DSN`` is set, else in-memory.
 
@@ -714,6 +726,5 @@ def build_store() -> Store:
     if not dsn:
         return MemoryStore()
     store = PostgresStore(dsn)
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    store.migrate(os.path.join(here, "migrations", "001_init.sql"))
+    store.migrate(migration_path())
     return store

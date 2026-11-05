@@ -419,6 +419,35 @@ def test_every_call_is_metered() -> None:
     assert usage["tokens_in"] > 0
 
 
+def test_the_schema_ships_with_the_package() -> None:
+    """The file the service reads on startup must travel with the installed package.
+
+    It once sat beside the package instead of inside it, which an editable install hides and a
+    container finds immediately: uvicorn died importing the app, before serving a single request.
+    Reading the file here rather than only checking the path means a wheel that carries an empty
+    or truncated schema fails too.
+    """
+    from loka_twin import store as store_module
+
+    path = store_module.migration_path()
+    with open(path, encoding="utf-8") as fh:
+        ddl = fh.read()
+    assert "CREATE TABLE IF NOT EXISTS judgments" in ddl
+    assert "judgments_no_update" in ddl  # the trigger the whole ledger rests on
+
+    # Living inside the package is only half of it: setuptools still has to be told to carry
+    # non-Python files. Under `pip install -e` the two assertions above pass whether or not it
+    # was told, because an editable install reads the source tree — so the declaration itself
+    # is checked here, where deleting it fails a test instead of a deployment.
+    import os
+
+    pyproject = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "pyproject.toml")
+    if os.path.exists(pyproject):  # absent when the tests run against an installed wheel
+        with open(pyproject, encoding="utf-8") as fh:
+            assert 'loka_twin = ["migrations/*.sql"]' in fh.read()
+
+
 def test_health_reports_which_backend_answered() -> None:
     body = client.get("/health").json()
     assert body["status"] == "ok"

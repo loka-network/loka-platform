@@ -38,7 +38,7 @@ curl localhost:8100/health
 docker compose -f infra/docker-compose.yml up -d postgres twin
 ```
 
-建表是服务启动时自动做的（`migrations/001_init.sql`），不用手动跑。
+建表是服务启动时自动做的（`loka_twin/migrations/001_init.sql`，随包一起安装），不用手动跑。
 
 ### 接上模型
 
