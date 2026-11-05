@@ -9,7 +9,7 @@ be asked about.
 Run it against the compose Postgres:
 
     docker compose -f infra/docker-compose.yml up -d postgres
-    export LOKA_TWIN_DSN="postgresql://loka:loka@localhost:5432/loka"
+    export LOKA_TWIN_DSN="postgresql://loka:loka@localhost:5433/loka"
     pytest services/twin/tests/test_postgres.py -v
 
 If the seal test below fails, the ledger is editable and nothing built on it means anything.
