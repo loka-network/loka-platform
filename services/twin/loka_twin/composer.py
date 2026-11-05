@@ -1,0 +1,218 @@
+"""Composing the questions — the join between a person's ontology and the model.
+
+The model is never asked an open question about someone. It is asked a fixed set of questions
+whose options came from somewhere nameable, and every question carries the row of the ontology
+that produced it. That `from` field is not decoration: it is what lets the twin say "by the rule
+you set yourself" and be telling the truth, and it is what makes editing a role change what gets
+asked rather than change nothing visible.
+
+Options come from exactly three places, and which one a question drew from decides what happens
+to the answer afterwards:
+
+    ① the roles in this person's ontology   — the user owns these; editing a role moves the option
+    ② a fixed product bank                  — the same for everyone, held in code, not editable
+    ③ the model's own proposal              — open questions with no enumerable option set
+
+Only ③ feeds back: an option the model keeps inventing, and keeps choosing, is a part of the
+person the ontology does not name yet, and after enough hits the twin asks whether to write it
+down. That is the whole mechanism by which an ontology grows, and the user never sees a form.
+
+Every closed question gets an abstain option appended. The document this follows is explicit
+that a closed set without one forces a wrong answer out of the model; in a product whose only
+asset is a trustworthy confidence number, a forced answer is worse than no answer.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+Source = Literal["roles", "rule", "bank", "model"]
+
+#: The option every closed question ends with. Named in the person's own register rather than
+#: as "abstain", because this string is shown to the user when the twin explains its reasoning.
+ABSTAIN = "说不清"
+
+#: Source ② — the product's own questions. The same for every user and deliberately not in the
+#: ontology: these are how the system decides whether to speak at all, and a user who could
+#: delete them could delete the twin's restraint without being told that is what they did.
+BANK: dict[str, dict[str, Any]] = {
+    "useful": {
+        "type": "choice",
+        "text": "这件事做完会被用上吗？",
+        "options": ["会", "不会"],
+        "domain": "判断一件事会不会白做",
+    },
+    "worth": {
+        "type": "score",
+        "text": "现在打断他，值不值得？",
+        # An ordered scale run through the Choice decoder, which is what the model will have
+        # first. The order is carried here so that a later ordinal head can use it without the
+        # stored questions changing shape.
+        "levels": ["不值", "一般", "值", "非常值"],
+    },
+    "horizon": {
+        "type": "choice",
+        "text": "多久能看出结果？",
+        "options": ["今天", "本周", "这个月", "更久"],
+    },
+}
+
+#: Source ③ — questions with no enumerable options, answered in two passes: the model proposes
+#: candidates, then chooses among its own. The Hybrid mode of the model design.
+OPEN: dict[str, dict[str, Any]] = {
+    "avoiding": {
+        "type": "open_choice",
+        "text": "他在躲什么？",
+        "propose": "列出 3 到 5 个他可能在回避的事，每个不超过十个字。",
+    },
+}
+
+
+class Question(dict[str, Any]):
+    """A composed question. A plain dict so it stores and serialises without translation."""
+
+
+def _role_options(roles: list[dict[str, Any]]) -> list[str]:
+    """One option per role, worded as that role's position rather than as its name.
+
+    A model asked to choose between "explorer" and "skeptic" is choosing between two labels it
+    has to interpret; asked to choose between "还有希望" and "觉得白费了" it is choosing between
+    two positions stated in the same terms as the context. The second is the question we mean.
+    """
+    return [str(r.get("stance") or r.get("label") or r["id"]) for r in roles]
+
+
+def compose(
+    ontology: dict[str, Any],
+    features: dict[str, Any] | None = None,
+    *,
+    include_open: bool = True,
+) -> list[Question]:
+    """The questions to ask about one moment, given this person's ontology.
+
+    ``features`` are the counts the observer computed on device. They are not used to answer
+    anything here — they are used to decide which rules are even worth testing, so that a twin
+    with twenty rules does not ask twenty questions about a two-minute event.
+    """
+    features = features or {}
+    roles: list[dict[str, Any]] = list(ontology.get("roles") or [])
+    rules: list[dict[str, Any]] = list(ontology.get("rules") or [])
+    questions: list[Question] = []
+
+    # ① Each rule the user set themselves becomes a question about whether it has triggered.
+    #    The twin cannot know; that is the point of asking.
+    for rule in rules:
+        check = rule.get("check") or {}
+        text = check.get("question")
+        if not text:
+            continue
+        questions.append(
+            Question(
+                id=f"rule_{rule['id']}",
+                type="choice",
+                text=text,
+                options=["是", "否", ABSTAIN],
+                source="rule",
+                from_=f"rule:{rule['id']}",
+                then=rule.get("then"),
+                rule_text=rule.get("text"),
+            )
+        )
+
+    # ② The roles, as one question about which position wins. This is the question whose
+    #    options a user changes by editing themselves, and the only one that does.
+    if len(roles) >= 2:
+        questions.append(
+            Question(
+                id="why",
+                type="choice",
+                text="他为什么还在做这件事？",
+                options=[*_role_options(roles), ABSTAIN],
+                option_role_ids=[r["id"] for r in roles],
+                source="roles",
+                from_="roles:" + ",".join(r["id"] for r in roles),
+            )
+        )
+
+    # ③ The product's own bank.
+    for qid in ("useful", "worth"):
+        spec = BANK[qid]
+        if spec["type"] == "score":
+            questions.append(
+                Question(
+                    id=qid,
+                    type="score",
+                    text=spec["text"],
+                    options=[*spec["levels"], ABSTAIN],
+                    ordered=len(spec["levels"]),
+                    source="bank",
+                    from_="bank",
+                )
+            )
+        else:
+            questions.append(
+                Question(
+                    id=qid,
+                    type="choice",
+                    text=spec["text"],
+                    options=[*spec["options"], ABSTAIN],
+                    source="bank",
+                    from_="bank",
+                )
+            )
+
+    # ④ One open question, only when there is enough going on to be worth two passes.
+    if include_open and features.get("edits_today", 0) >= 3:
+        spec = OPEN["avoiding"]
+        questions.append(
+            Question(
+                id="avoiding",
+                type="open_choice",
+                text=spec["text"],
+                propose=spec["propose"],
+                options=None,          # filled by the model's first pass
+                source="model",
+                from_="model",
+            )
+        )
+
+    return questions
+
+
+def domain_of(questions: list[Question], ontology: dict[str, Any]) -> str:
+    """Which domain this judgment counts towards.
+
+    Calibration is per domain and never global, because "it is right 70% of the time" across
+    unrelated kinds of question is a number with no referent — and because a twin qualifies to
+    advise in a domain, not in general.
+    """
+    for q in questions:
+        if q["id"] == "useful":
+            return str(BANK["useful"]["domain"])
+    return str(ontology.get("default_domain") or "一般判断")
+
+
+def conclusion_from(
+    questions: list[Question], results: dict[str, Any], ontology: dict[str, Any]
+) -> tuple[str, float, str | None]:
+    """The sentence the twin would stand behind, its confidence, and which rule drove it.
+
+    The conclusion is taken from the ``useful`` question rather than assembled from all of them,
+    because a judgment has to be a single falsifiable claim with a date on it. "He is avoiding
+    something and it has been three weeks and it is probably not worth interrupting" cannot be
+    settled; "this will not be used" can.
+    """
+    useful = results.get("useful") or {}
+    probs: dict[str, float] = useful.get("probabilities") or {}
+    p_not_used = float(probs.get("不会", 0.0))
+
+    triggered: str | None = None
+    for q in questions:
+        if q.get("source") != "rule":
+            continue
+        rule_probs = (results.get(q["id"]) or {}).get("probabilities") or {}
+        if float(rule_probs.get("是", 0.0)) >= 0.75:
+            triggered = str(q.get("from_", "")).removeprefix("rule:")
+            break
+
+    return "这件事做完不会被用上", p_not_used, triggered

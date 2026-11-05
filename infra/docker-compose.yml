@@ -66,6 +66,32 @@ services:
       neo4j:
         condition: service_healthy
 
+  # The twin backend: the ledger a twin's judgements are sealed and settled in.
+  #
+  #   docker compose -f infra/docker-compose.yml up -d twin
+  #   curl localhost:8100/health
+  #
+  # It needs Postgres and nothing else. With LOKA_LLM_BASE_URL unset it answers from the stub
+  # backend and says so in /health and on every judgment, so the front end can be built against
+  # the real contract before the model side exists. Point it at a vLLM (or any OpenAI-compatible
+  # endpoint) to switch — no code change, same variables the platform's model gateway reads.
+  twin:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.twin
+    ports:
+      - "8100:8100"
+    environment:
+      LOKA_TWIN_DSN: "postgresql://loka:loka@postgres:5432/loka"
+      # LOKA_LLM_BASE_URL:   "http://模型机:8000/v1"
+      # LOKA_LLM_MODEL_JUDGE: "Qwen3-4B"
+      # LOKA_LLM_API_KEY:    "EMPTY"
+      # Carried on every judgment; nothing is broadcast in v1.
+      LOKA_NOSTR_RELAYS: "wss://relay.damus.io,wss://nos.lol"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 volumes:
   pgdata:
   neo4jdata:

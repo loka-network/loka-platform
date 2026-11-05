@@ -1,0 +1,23 @@
+# Loka twin backend.
+#   docker build -f infra/Dockerfile.twin -t loka-twin .
+#   docker run -p 8100:8100 loka-twin
+#
+# Deliberately not built on Dockerfile.api: the twin backend depends on no other Loka package,
+# so its image is a few tens of megabytes and starts in a second. It talks to the model side
+# over HTTP like any other client, which is what keeps "the model is still a document" from
+# being a reason this cannot ship.
+FROM python:3.11-slim
+
+WORKDIR /app
+COPY services/twin /app/services/twin
+
+RUN pip install --no-cache-dir "./services/twin[postgres]"
+
+# Without LOKA_TWIN_DSN the service runs on an in-memory store — fine for a demo, and it loses
+# everything on restart. A deployment that is meant to keep a record must set it.
+ENV LOKA_TWIN_DSN=""
+# Without LOKA_LLM_BASE_URL the judge backend is the stub, and every response says so.
+ENV LOKA_LLM_BASE_URL=""
+
+EXPOSE 8100
+CMD ["uvicorn", "loka_twin.app:app", "--host", "0.0.0.0", "--port", "8100"]

@@ -1,0 +1,375 @@
+"""Answering the questions, and then distrusting the answer.
+
+Two separate jobs live here, and keeping them separate is the point of the module.
+
+**Answering.** A backend takes the state text and the composed questions and returns a
+distribution per question. Three exist: a deterministic stub (so the service runs end to end
+before the model side exists), a chat backend against any OpenAI-compatible endpoint, and the
+seam where a native choice decoder will go when there is one. Which backend answered is carried
+out with the answer and recorded, because they are not interchangeable and an output that does
+not say which produced it invites being read as though the best one did.
+
+**Distrusting.** A model's softmax over options is not the probability that the option is
+right. The model design this follows says so in as many words, and every language model is
+systematically overconfident at the top of the range. So the raw number is never shown and never
+priced; it is mapped through an isotonic fit of what this twin's past stated confidences
+actually turned out to be, in this domain, and the result is marked ``calibrated`` only once
+there are enough settlements to have fitted anything.
+
+This is the one place where we have an advantage over a general judgment model: we are not
+trying to be calibrated for everyone on everything. We need one person, one domain, and we have
+their settled record — which makes a hard research problem into a few hundred lines of
+monotone regression.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from typing import Any
+
+#: Below this many settled judgments in a domain, a fitted curve would be noise wearing the
+#: costume of a correction. The raw number is passed through and flagged provisional instead.
+MIN_CALIBRATION_SAMPLES = 30
+
+#: A fitted curve is still a sample estimate; this keeps it from moving a probability further
+#: than the evidence can carry it, which matters most in the tails where samples are thinnest.
+MAX_CALIBRATION_SHIFT = 0.25
+
+
+# ══════════════════════════════════════ calibration ══════════════════════════════════════
+
+
+def _pava(values: list[float], weights: list[float]) -> list[tuple[float, float]]:
+    """Pool adjacent violators: the least-squares non-decreasing fit to ``values``."""
+    blocks: list[list[float]] = [[v, w] for v, w in zip(values, weights, strict=True)]
+    i = 0
+    while i < len(blocks) - 1:
+        if blocks[i][0] <= blocks[i + 1][0] + 1e-12:
+            i += 1
+            continue
+        v0, w0 = blocks[i]
+        v1, w1 = blocks[i + 1]
+        blocks[i : i + 2] = [[(v0 * w0 + v1 * w1) / (w0 + w1), w0 + w1]]
+        i = max(i - 1, 0)
+    return [(b[0], b[1]) for b in blocks]
+
+
+def fit_isotonic(pairs: list[tuple[float, bool]]) -> list[dict[str, float]]:
+    """A step curve mapping stated confidence to observed frequency.
+
+    ``pairs`` are (what it said, what happened) for settled judgments in one domain. The fit is
+    monotone by construction: saying 0.9 must never map below what saying 0.8 maps to, or the
+    twin's own scale stops meaning anything to the person reading it.
+    """
+    if not pairs:
+        return []
+    ordered = sorted(pairs, key=lambda p: p[0])
+    xs = [p[0] for p in ordered]
+    ys = [1.0 if p[1] else 0.0 for p in ordered]
+    blocks = _pava(ys, [1.0] * len(ys))
+
+    curve: list[dict[str, float]] = []
+    index = 0
+    for value, weight in blocks:
+        count = int(round(weight))
+        lo = xs[index]
+        hi = xs[min(index + count - 1, len(xs) - 1)]
+        curve.append({"lo": lo, "hi": hi, "y": value, "n": float(count)})
+        index += count
+    return curve
+
+
+def apply_calibration(curve: list[dict[str, float]], raw: float) -> float:
+    """Map a raw confidence through the curve, clamped so a thin fit cannot run away with it."""
+    if not curve:
+        return raw
+    mapped = curve[0]["y"]
+    for block in curve:
+        if raw >= block["lo"]:
+            mapped = block["y"]
+        else:
+            break
+    low, high = raw - MAX_CALIBRATION_SHIFT, raw + MAX_CALIBRATION_SHIFT
+    return max(0.0, min(1.0, max(low, min(high, mapped))))
+
+
+def expected_calibration_error(pairs: list[tuple[float, bool]], bins: int = 10) -> float | None:
+    """ECE over equal-width bins. ``None`` when there is nothing to measure."""
+    if not pairs:
+        return None
+    buckets: list[list[tuple[float, bool]]] = [[] for _ in range(bins)]
+    for conf, ok in pairs:
+        buckets[min(int(conf * bins), bins - 1)].append((conf, ok))
+    total = len(pairs)
+    error = 0.0
+    for bucket in buckets:
+        if not bucket:
+            continue
+        mean_conf = sum(c for c, _ in bucket) / len(bucket)
+        accuracy = sum(1 for _, ok in bucket if ok) / len(bucket)
+        error += abs(accuracy - mean_conf) * len(bucket) / total
+    return error
+
+
+# ═══════════════════════════════════════ backends ════════════════════════════════════════
+
+
+class JudgeResult(dict[str, Any]):
+    """``{"results": {...}, "backend": str, "model": str, "tokens_in": int, ...}``"""
+
+
+#: Surface cues the stub leans on. Not features, not a model, not judgment — two regexes over
+#: the state text, so that an obviously sunk-cost situation produces an obviously skewed answer
+#: and the product's main path can actually be walked before a model exists.
+_DAYS = re.compile(r"投入\s*(\d+)\s*天")
+_EDITS = re.compile(r"改了\s*(\d+)\s*次")
+
+
+class StubBackend:
+    """Deterministic answers derived from the text itself.
+
+    Not a mock in the testing sense — it is what the service answers with when no model is
+    reachable, and it is labelled as such all the way out to the API response, in ``/health``
+    and on every judgment. It exists so the product's shape can be reviewed, and the API
+    contract frozen, while the model side is still a design document.
+
+    It leans on two surface cues so that a clear-cut situation comes out clear-cut. That is a
+    demo affordance and nothing more: a stub that could never reach the speaking path would
+    fail at its only job, but reading "21 天" out of a sentence is not judgement and no number
+    it returns means anything. Everything it produces is marked ``provisional`` downstream and
+    is never the basis of a settled claim.
+    """
+
+    name = "stub"
+    model = "stub"
+
+    def judge(self, state_text: str, questions: list[dict[str, Any]]) -> JudgeResult:
+        skew = self._skew(state_text)
+        results: dict[str, Any] = {}
+        for question in questions:
+            options = question.get("options") or self._proposed(state_text, question)
+            seed = hashlib.sha256(
+                (state_text + "|" + question["id"]).encode("utf-8")
+            ).digest()
+            weights = [1.0 + seed[i % len(seed)] for i in range(len(options))]
+            for index, option in enumerate(options):
+                weights[index] *= 1.0 + skew * self._lean(question["id"], option)
+            total = float(sum(weights))
+            probs = {opt: round(w / total, 4) for opt, w in zip(options, weights, strict=True)}
+            results[question["id"]] = {
+                "type": question["type"],
+                "options": options,
+                "probabilities": probs,
+                "selected": max(probs, key=lambda k: probs[k]),
+            }
+        return JudgeResult(
+            results=results, backend=self.name, model=self.model,
+            tokens_in=len(state_text) // 3, tokens_out=0,
+        )
+
+    @staticmethod
+    def _skew(state_text: str) -> float:
+        """0 when nothing stands out, up to ~6 when everything does."""
+        days = _DAYS.search(state_text)
+        edits = _EDITS.search(state_text)
+        strength = 0.0
+        if days and int(days.group(1)) >= 14:
+            strength += min(int(days.group(1)) / 14.0, 3.0)
+        if edits and int(edits.group(1)) >= 5:
+            strength += min(int(edits.group(1)) / 5.0, 3.0)
+        return strength
+
+    @staticmethod
+    def _lean(question_id: str, option: str) -> float:
+        """Which option a strong cue should push towards, per question."""
+        leanings = {
+            "useful": {"不会": 1.0},
+            "worth": {"值": 0.8, "非常值": 1.0},
+            "why": {"不想承认白费": 1.0, "早该停了": 0.4},
+            "horizon": {"这个月": 1.0},
+        }
+        for key, options in leanings.items():
+            if question_id == key or question_id.startswith(f"{key}_"):
+                return options.get(option, 0.0)
+        if question_id.startswith("rule_"):
+            return 1.0 if option == "是" else 0.0
+        return 0.0
+
+    @staticmethod
+    def _proposed(state_text: str, question: dict[str, Any]) -> list[str]:
+        return ["改假设这件事", "承认前三周白费", "跟导师说进度", "说不清"]
+
+
+class ChatBackend:
+    """Any OpenAI-compatible chat endpoint — vLLM, or a hosted model.
+
+    The model is asked for a distribution and the reply is parsed, renormalised and clamped.
+    This is the baseline the model design itself lists ("LLM Prompt" / "LLM + Logprob Choice"):
+    useful, honest about what it is, and specifically *not* a calibrated judgment — which is
+    why everything it returns goes through the isotonic step before anyone sees it.
+    """
+
+    name = "chat"
+
+    def __init__(self, base_url: str, api_key: str | None, model: str, timeout: float = 30.0):
+        self._base = base_url.rstrip("/")
+        self._key = api_key or "EMPTY"
+        self.model = model
+        self._timeout = timeout
+
+    def _call(self, messages: list[dict[str, str]]) -> tuple[str, int, int]:
+        import httpx
+
+        response = httpx.post(
+            f"{self._base}/chat/completions",
+            headers={"Authorization": f"Bearer {self._key}"},
+            json={
+                "model": self.model,
+                "messages": messages,
+                "temperature": 0.0,
+                "max_tokens": 800,
+            },
+            timeout=self._timeout,
+        )
+        response.raise_for_status()
+        body = response.json()
+        usage = body.get("usage") or {}
+        return (
+            body["choices"][0]["message"]["content"],
+            int(usage.get("prompt_tokens", 0)),
+            int(usage.get("completion_tokens", 0)),
+        )
+
+    def judge(self, state_text: str, questions: list[dict[str, Any]]) -> JudgeResult:
+        tokens_in = tokens_out = 0
+
+        # Pass one, only if some question has no option set: let the model propose candidates.
+        # This is the generate half of the hybrid mode; the choice half follows below, over the
+        # model's own proposals, so its stated reason and its answer come from one context.
+        open_questions = [q for q in questions if not q.get("options")]
+        proposals: dict[str, list[str]] = {}
+        for question in open_questions:
+            text, t_in, t_out = self._call(
+                [
+                    {"role": "system", "content": "你在观察一个人。只输出 JSON 数组，不要解释。"},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"情境：\n{state_text}\n\n问题：{question['text']}\n"
+                            f"{question.get('propose', '列出 3 到 5 个候选答案。')}\n"
+                            '输出格式：["候选一", "候选二", "候选三"]'
+                        ),
+                    },
+                ]
+            )
+            tokens_in += t_in
+            tokens_out += t_out
+            proposals[question["id"]] = [*_parse_list(text)[:5], "说不清"]
+
+        payload = [
+            {
+                "id": q["id"],
+                "question": q["text"],
+                "options": q.get("options") or proposals.get(q["id"], ["说不清"]),
+            }
+            for q in questions
+        ]
+        text, t_in, t_out = self._call(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "你在判断一个人的处境。对每道题，给每个选项一个 0 到 1 的概率，"
+                        "同一题的概率加起来等于 1。只输出 JSON，不要解释。"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"情境：\n{state_text}\n\n题目：\n"
+                        f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
+                        '输出格式：{"题目id": {"选项": 概率, ...}, ...}'
+                    ),
+                },
+            ]
+        )
+        tokens_in += t_in
+        tokens_out += t_out
+
+        raw = _parse_object(text)
+        results: dict[str, Any] = {}
+        for question in questions:
+            options = question.get("options") or proposals.get(question["id"], ["说不清"])
+            probs = _normalise(raw.get(question["id"]) or {}, options)
+            results[question["id"]] = {
+                "type": question["type"],
+                "options": options,
+                "probabilities": probs,
+                "selected": max(probs, key=lambda k: probs[k]),
+            }
+        return JudgeResult(
+            results=results, backend=self.name, model=self.model,
+            tokens_in=tokens_in, tokens_out=tokens_out,
+        )
+
+
+def _parse_list(text: str) -> list[str]:
+    start, end = text.find("["), text.rfind("]")
+    if start == -1 or end == -1:
+        return []
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return []
+    return [str(item) for item in parsed if isinstance(item, (str, int, float))]
+
+
+def _parse_object(text: str) -> dict[str, Any]:
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        return {}
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _normalise(raw: dict[str, Any], options: list[str]) -> dict[str, float]:
+    """Keep only the offered options, renormalise, fall back to uniform.
+
+    A model that answers with an option nobody offered has not answered the question asked, and
+    silently keeping its invention would put an un-asked-for claim into a sealed record.
+    """
+    values: dict[str, float] = {}
+    for option in options:
+        try:
+            values[option] = max(0.0, float(raw.get(option, 0.0)))
+        except (TypeError, ValueError):
+            values[option] = 0.0
+    total = sum(values.values())
+    if total <= 0:
+        return {option: round(1.0 / len(options), 4) for option in options}
+    return {option: round(value / total, 4) for option, value in values.items()}
+
+
+def build_backend() -> StubBackend | ChatBackend:
+    """The chat backend when an endpoint is configured, else the stub.
+
+    Reads the same variables as the platform's model gateway, so pointing this service at the
+    model side is the same act as pointing any other service at it.
+    """
+    base = os.getenv("LOKA_LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL")
+    if not base:
+        return StubBackend()
+    model = (
+        os.getenv("LOKA_LLM_MODEL_JUDGE")
+        or os.getenv("LOKA_LLM_MODEL")
+        or os.getenv("OPENAI_MODEL")
+        or "Qwen3-4B"
+    )
+    key = os.getenv("LOKA_LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
+    return ChatBackend(base, key, model)

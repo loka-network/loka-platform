@@ -1,0 +1,719 @@
+"""Storage, behind one interface with two backends.
+
+Postgres is the deployment target; the in-memory backend exists so the service runs, and the
+whole flow can be exercised, before a database or a model is reachable. That mirrors how the
+rest of this repo treats its backends, and it is also the only way the API contract could be
+frozen today while the model side is still a document.
+
+The one rule both backends enforce identically: a judgment, once written, cannot be changed.
+In Postgres a trigger refuses the write; here the method simply does not exist. Both are the
+same promise, and it is the promise the whole record rests on.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from abc import ABC, abstractmethod
+from datetime import datetime, timezone
+from typing import Any
+
+Row = dict[str, Any]
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class SealViolation(RuntimeError):
+    """An attempt to alter a sealed judgment."""
+
+
+class Store(ABC):
+    """What the service needs of a database, and nothing more."""
+
+    # twins ───────────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def create_twin(self, row: Row) -> None: ...
+    @abstractmethod
+    def get_twin(self, twin_id: str) -> Row | None: ...
+    @abstractmethod
+    def list_twins(self) -> list[Row]: ...
+
+    # grants ──────────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def set_grant(self, twin_id: str, scope: str, granted: bool) -> None: ...
+    @abstractmethod
+    def list_grants(self, twin_id: str) -> list[Row]: ...
+
+    # ontology ────────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def put_ontology(self, row: Row) -> int: ...
+    @abstractmethod
+    def get_ontology(self, twin_id: str, version: int | None = None) -> Row | None: ...
+
+    # contexts ────────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def add_context(self, row: Row) -> None: ...
+    @abstractmethod
+    def get_context(self, context_id: str) -> Row | None: ...
+
+    # judgments ───────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def add_judgment(self, row: Row) -> None: ...
+    @abstractmethod
+    def get_judgment(self, judgment_id: str) -> Row | None: ...
+    @abstractmethod
+    def list_judgments(
+        self, twin_id: str, *, since: datetime | None = None, spoke: bool | None = None
+    ) -> list[Row]: ...
+    @abstractmethod
+    def count_spoken_since(self, twin_id: str, since: datetime) -> int: ...
+    @abstractmethod
+    def due_judgments(self, now: datetime, twin_id: str | None = None) -> list[Row]: ...
+    @abstractmethod
+    def overdue_unsettled(self, now: datetime, twin_id: str | None = None) -> int: ...
+
+    # settlements ─────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def add_settlement(self, row: Row) -> None: ...
+    @abstractmethod
+    def get_settlement(self, judgment_id: str) -> Row | None: ...
+    @abstractmethod
+    def settled_pairs(self, twin_id: str, domain: str) -> list[tuple[float, bool]]: ...
+    @abstractmethod
+    def domain_stats(self, twin_id: str) -> list[Row]: ...
+
+    # calibration ─────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def put_calibration(self, row: Row) -> None: ...
+    @abstractmethod
+    def get_calibration(self, twin_id: str, domain: str) -> Row | None: ...
+
+    # emergent options ────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def bump_emergent(self, twin_id: str, option_text: str) -> int: ...
+    @abstractmethod
+    def pending_emergent(self, twin_id: str, threshold: int) -> list[Row]: ...
+    @abstractmethod
+    def resolve_emergent(self, twin_id: str, option_text: str, role_id: str | None) -> None: ...
+
+    # asks ────────────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def add_ask(self, row: Row) -> None: ...
+    @abstractmethod
+    def open_asks(self, twin_id: str) -> list[Row]: ...
+    @abstractmethod
+    def answer_ask(self, ask_id: str, answer: str) -> Row | None: ...
+    @abstractmethod
+    def asks_since(self, twin_id: str, since: datetime) -> int: ...
+
+    # usage ───────────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def add_usage(self, row: Row) -> None: ...
+    @abstractmethod
+    def usage_summary(self, twin_id: str) -> Row: ...
+
+    # anchors ─────────────────────────────────────────────────────────────────────────────
+    @abstractmethod
+    def set_anchor(self, row: Row) -> None: ...
+    @abstractmethod
+    def get_anchor(self, judgment_id: str) -> Row | None: ...
+
+
+# ═══════════════════════════════════════ in-memory ═══════════════════════════════════════
+
+
+class MemoryStore(Store):
+    """Everything in dicts. Used by the tests and by a deployment with no DSN set."""
+
+    def __init__(self) -> None:
+        self._twins: dict[str, Row] = {}
+        self._grants: dict[tuple[str, str], Row] = {}
+        self._ontologies: dict[tuple[str, int], Row] = {}
+        self._contexts: dict[str, Row] = {}
+        self._judgments: dict[str, Row] = {}
+        self._settlements: dict[str, Row] = {}
+        self._calibration: dict[tuple[str, str], Row] = {}
+        self._emergent: dict[tuple[str, str], Row] = {}
+        self._asks: dict[str, Row] = {}
+        self._usage: list[Row] = []
+        self._anchors: dict[str, Row] = {}
+
+    # twins
+    def create_twin(self, row: Row) -> None:
+        self._twins[row["twin_id"]] = dict(row)
+
+    def get_twin(self, twin_id: str) -> Row | None:
+        row = self._twins.get(twin_id)
+        return dict(row) if row else None
+
+    def list_twins(self) -> list[Row]:
+        return [dict(r) for r in self._twins.values()]
+
+    # grants
+    def set_grant(self, twin_id: str, scope: str, granted: bool) -> None:
+        self._grants[(twin_id, scope)] = {
+            "twin_id": twin_id,
+            "scope": scope,
+            "granted_at": _now() if granted else self._grants.get(
+                (twin_id, scope), {}
+            ).get("granted_at", _now()),
+            "revoked_at": None if granted else _now(),
+        }
+
+    def list_grants(self, twin_id: str) -> list[Row]:
+        return [dict(v) for (t, _), v in self._grants.items() if t == twin_id]
+
+    # ontology
+    def put_ontology(self, row: Row) -> int:
+        existing = [v for (t, _), v in self._ontologies.items() if t == row["twin_id"]]
+        version = max((v["version"] for v in existing), default=0) + 1
+        row = dict(row, version=version, created_at=_now())
+        self._ontologies[(row["twin_id"], version)] = row
+        return version
+
+    def get_ontology(self, twin_id: str, version: int | None = None) -> Row | None:
+        rows = [
+            v
+            for (t, _), v in self._ontologies.items()
+            if t == twin_id and (version is None or v["version"] == version)
+        ]
+        if version is None:
+            rows = [r for r in rows if r.get("state", "published") == "published"]
+        if not rows:
+            return None
+        return dict(max(rows, key=lambda r: r["version"]))
+
+    # contexts
+    def add_context(self, row: Row) -> None:
+        self._contexts[row["context_id"]] = dict(row)
+
+    def get_context(self, context_id: str) -> Row | None:
+        row = self._contexts.get(context_id)
+        return dict(row) if row else None
+
+    # judgments
+    def add_judgment(self, row: Row) -> None:
+        if row["judgment_id"] in self._judgments:
+            raise SealViolation(f"judgment {row['judgment_id']} already sealed")
+        self._judgments[row["judgment_id"]] = dict(row)
+
+    def get_judgment(self, judgment_id: str) -> Row | None:
+        row = self._judgments.get(judgment_id)
+        return dict(row) if row else None
+
+    def list_judgments(
+        self, twin_id: str, *, since: datetime | None = None, spoke: bool | None = None
+    ) -> list[Row]:
+        rows = [r for r in self._judgments.values() if r["twin_id"] == twin_id]
+        if since is not None:
+            rows = [r for r in rows if r["created_at"] >= since]
+        if spoke is not None:
+            rows = [r for r in rows if r["spoke"] is spoke]
+        return [dict(r) for r in sorted(rows, key=lambda r: r["created_at"], reverse=True)]
+
+    def count_spoken_since(self, twin_id: str, since: datetime) -> int:
+        return len(self.list_judgments(twin_id, since=since, spoke=True))
+
+    def due_judgments(self, now: datetime, twin_id: str | None = None) -> list[Row]:
+        return [
+            dict(r)
+            for r in self._judgments.values()
+            if r.get("due_at")
+            and r["due_at"] <= now
+            and r["judgment_id"] not in self._settlements
+            and (twin_id is None or r["twin_id"] == twin_id)
+        ]
+
+    def overdue_unsettled(self, now: datetime, twin_id: str | None = None) -> int:
+        return len(self.due_judgments(now, twin_id))
+
+    # settlements
+    def add_settlement(self, row: Row) -> None:
+        self._settlements[row["judgment_id"]] = dict(row)
+
+    def get_settlement(self, judgment_id: str) -> Row | None:
+        row = self._settlements.get(judgment_id)
+        return dict(row) if row else None
+
+    def settled_pairs(self, twin_id: str, domain: str) -> list[tuple[float, bool]]:
+        out = []
+        for jid, s in self._settlements.items():
+            if s["outcome"] != "passed":
+                continue
+            j = self._judgments.get(jid)
+            if j and j["twin_id"] == twin_id and j["domain"] == domain:
+                out.append((float(j["confidence_raw"]), bool(s["correct"])))
+        return out
+
+    def domain_stats(self, twin_id: str) -> list[Row]:
+        domains: dict[str, Row] = {}
+        for j in self._judgments.values():
+            if j["twin_id"] != twin_id:
+                continue
+            d = domains.setdefault(
+                j["domain"], {"domain": j["domain"], "judged": 0, "settled": 0, "correct": 0}
+            )
+            d["judged"] += 1
+            s = self._settlements.get(j["judgment_id"])
+            if s and s["outcome"] == "passed":
+                d["settled"] += 1
+                d["correct"] += 1 if s["correct"] else 0
+        return list(domains.values())
+
+    # calibration
+    def put_calibration(self, row: Row) -> None:
+        self._calibration[(row["twin_id"], row["domain"])] = dict(row)
+
+    def get_calibration(self, twin_id: str, domain: str) -> Row | None:
+        row = self._calibration.get((twin_id, domain))
+        return dict(row) if row else None
+
+    # emergent
+    def bump_emergent(self, twin_id: str, option_text: str) -> int:
+        row = self._emergent.setdefault(
+            (twin_id, option_text),
+            {
+                "twin_id": twin_id,
+                "option_text": option_text,
+                "hit_count": 0,
+                "promoted_to_role": None,
+                "declined": False,
+                "first_seen": _now(),
+            },
+        )
+        row["hit_count"] += 1
+        row["last_seen"] = _now()
+        return int(row["hit_count"])
+
+    def pending_emergent(self, twin_id: str, threshold: int) -> list[Row]:
+        return [
+            dict(r)
+            for (t, _), r in self._emergent.items()
+            if t == twin_id
+            and r["hit_count"] >= threshold
+            and not r["declined"]
+            and r["promoted_to_role"] is None
+        ]
+
+    def resolve_emergent(self, twin_id: str, option_text: str, role_id: str | None) -> None:
+        row = self._emergent.get((twin_id, option_text))
+        if row is None:
+            return
+        if role_id:
+            row["promoted_to_role"] = role_id
+        else:
+            row["declined"] = True
+
+    # asks
+    def add_ask(self, row: Row) -> None:
+        self._asks[row["ask_id"]] = dict(row)
+
+    def open_asks(self, twin_id: str) -> list[Row]:
+        return [
+            dict(r)
+            for r in self._asks.values()
+            if r["twin_id"] == twin_id and r.get("answered_at") is None
+        ]
+
+    def answer_ask(self, ask_id: str, answer: str) -> Row | None:
+        row = self._asks.get(ask_id)
+        if row is None:
+            return None
+        row["answer"] = answer
+        row["answered_at"] = _now()
+        return dict(row)
+
+    def asks_since(self, twin_id: str, since: datetime) -> int:
+        return len(
+            [
+                r
+                for r in self._asks.values()
+                if r["twin_id"] == twin_id and r["created_at"] >= since
+            ]
+        )
+
+    # usage
+    def add_usage(self, row: Row) -> None:
+        self._usage.append(dict(row))
+
+    def usage_summary(self, twin_id: str) -> Row:
+        # Defaults mirror the column defaults in migrations/001_init.sql, so a caller that
+        # omits a field gets the same answer from either backend rather than a KeyError here
+        # and a zero there.
+        rows = [r for r in self._usage if r["twin_id"] == twin_id]
+        return {
+            "calls": len(rows),
+            "tokens_in": sum(int(r.get("tokens_in", 0)) for r in rows),
+            "tokens_out": sum(int(r.get("tokens_out", 0)) for r in rows),
+            "amount": sum(float(r.get("amount", 0)) for r in rows),
+        }
+
+    # anchors
+    def set_anchor(self, row: Row) -> None:
+        self._anchors[row["judgment_id"]] = dict(row)
+
+    def get_anchor(self, judgment_id: str) -> Row | None:
+        row = self._anchors.get(judgment_id)
+        return dict(row) if row else None
+
+
+# ═══════════════════════════════════════ postgres ════════════════════════════════════════
+
+
+class PostgresStore(Store):
+    """psycopg over the schema in migrations/001_init.sql.
+
+    Synchronous on purpose: the endpoints are declared ``def`` rather than ``async def``, so
+    FastAPI runs them in its threadpool and nothing here can block the event loop. At one
+    judgment per user per few minutes, a pool of ten is not the constraint, and sync code is
+    the kind that can be read for correctness on the day it ships.
+    """
+
+    def __init__(self, dsn: str) -> None:
+        from psycopg_pool import ConnectionPool  # imported late: optional dependency
+
+        self._pool = ConnectionPool(dsn, min_size=1, max_size=10, open=True)
+
+    def migrate(self, sql_path: str) -> None:
+        with open(sql_path, encoding="utf-8") as fh:
+            ddl = fh.read()
+        with self._pool.connection() as conn:
+            conn.execute(ddl)
+
+    def _q(self, sql: str, params: tuple[Any, ...] = ()) -> list[Row]:
+        from psycopg.rows import dict_row
+
+        with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(sql, params)
+            return list(cur.fetchall()) if cur.description else []
+
+    def _x(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        with self._pool.connection() as conn:
+            conn.execute(sql, params)
+
+    @staticmethod
+    def _j(value: Any) -> str:
+        return json.dumps(value, ensure_ascii=False, default=str)
+
+    # twins
+    def create_twin(self, row: Row) -> None:
+        self._x(
+            """INSERT INTO twins (twin_id, display_name, nostr_pubkey, npub, eth_address,
+                                  chain_id, key_custody, wallet_state, cold_start_until,
+                                  daily_speak_cap, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (
+                row["twin_id"], row["display_name"], row["nostr_pubkey"], row["npub"],
+                row["eth_address"], row.get("chain_id"), row.get("key_custody", "managed"),
+                row.get("wallet_state", "created"), row["cold_start_until"],
+                row.get("daily_speak_cap", 3), row.get("created_at", _now()),
+            ),
+        )
+
+    def get_twin(self, twin_id: str) -> Row | None:
+        rows = self._q("SELECT * FROM twins WHERE twin_id = %s", (twin_id,))
+        return rows[0] if rows else None
+
+    def list_twins(self) -> list[Row]:
+        return self._q("SELECT * FROM twins ORDER BY created_at DESC")
+
+    # grants
+    def set_grant(self, twin_id: str, scope: str, granted: bool) -> None:
+        if granted:
+            self._x(
+                """INSERT INTO grants (twin_id, scope) VALUES (%s,%s)
+                   ON CONFLICT (twin_id, scope)
+                   DO UPDATE SET granted_at = now(), revoked_at = NULL""",
+                (twin_id, scope),
+            )
+        else:
+            self._x(
+                "UPDATE grants SET revoked_at = now() WHERE twin_id=%s AND scope=%s",
+                (twin_id, scope),
+            )
+
+    def list_grants(self, twin_id: str) -> list[Row]:
+        return self._q("SELECT * FROM grants WHERE twin_id = %s ORDER BY scope", (twin_id,))
+
+    # ontology
+    def put_ontology(self, row: Row) -> int:
+        res = self._q(
+            """INSERT INTO ontologies (twin_id, version, state, roles, rules, permissions, source)
+               SELECT %s,
+                      COALESCE((SELECT max(version) FROM ontologies WHERE twin_id=%s), 0) + 1,
+                      %s, %s::jsonb, %s::jsonb, %s::jsonb, %s
+               RETURNING version""",
+            (
+                row["twin_id"], row["twin_id"], row.get("state", "published"),
+                self._j(row["roles"]), self._j(row["rules"]), self._j(row["permissions"]),
+                row["source"],
+            ),
+        )
+        return int(res[0]["version"])
+
+    def get_ontology(self, twin_id: str, version: int | None = None) -> Row | None:
+        if version is None:
+            rows = self._q(
+                """SELECT * FROM ontologies WHERE twin_id=%s AND state='published'
+                   ORDER BY version DESC LIMIT 1""",
+                (twin_id,),
+            )
+        else:
+            rows = self._q(
+                "SELECT * FROM ontologies WHERE twin_id=%s AND version=%s", (twin_id, version)
+            )
+        return rows[0] if rows else None
+
+    # contexts
+    def add_context(self, row: Row) -> None:
+        self._x(
+            """INSERT INTO contexts (context_id, twin_id, state_text, features, trigger,
+                                     observed_at)
+               VALUES (%s,%s,%s,%s::jsonb,%s,%s)""",
+            (
+                row["context_id"], row["twin_id"], row["state_text"],
+                self._j(row.get("features", {})), row.get("trigger"), row["observed_at"],
+            ),
+        )
+
+    def get_context(self, context_id: str) -> Row | None:
+        rows = self._q("SELECT * FROM contexts WHERE context_id = %s", (context_id,))
+        return rows[0] if rows else None
+
+    # judgments
+    def add_judgment(self, row: Row) -> None:
+        self._x(
+            """INSERT INTO judgments (judgment_id, twin_id, context_id, ontology_version, domain,
+                                      questions, results, conclusion, confidence_raw, confidence,
+                                      confidence_state, baseline, spoke, tone, utterance_text,
+                                      seal_hash, seal_salt, due_at, verify_by, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,
+                       %s,%s,%s,%s,%s)""",
+            (
+                row["judgment_id"], row["twin_id"], row["context_id"], row["ontology_version"],
+                row["domain"], self._j(row["questions"]), self._j(row["results"]),
+                row["conclusion"], row["confidence_raw"], row["confidence"],
+                row["confidence_state"], self._j(row.get("baseline")), row["spoke"],
+                row.get("tone"), row.get("utterance_text"), row["seal_hash"], row["seal_salt"],
+                row.get("due_at"), row.get("verify_by"), row.get("created_at", _now()),
+            ),
+        )
+
+    def get_judgment(self, judgment_id: str) -> Row | None:
+        rows = self._q("SELECT * FROM judgments WHERE judgment_id = %s", (judgment_id,))
+        return rows[0] if rows else None
+
+    def list_judgments(
+        self, twin_id: str, *, since: datetime | None = None, spoke: bool | None = None
+    ) -> list[Row]:
+        sql = "SELECT * FROM judgments WHERE twin_id = %s"
+        params: list[Any] = [twin_id]
+        if since is not None:
+            sql += " AND created_at >= %s"
+            params.append(since)
+        if spoke is not None:
+            sql += " AND spoke = %s"
+            params.append(spoke)
+        return self._q(sql + " ORDER BY created_at DESC", tuple(params))
+
+    def count_spoken_since(self, twin_id: str, since: datetime) -> int:
+        rows = self._q(
+            "SELECT count(*) AS n FROM judgments WHERE twin_id=%s AND spoke AND created_at>=%s",
+            (twin_id, since),
+        )
+        return int(rows[0]["n"])
+
+    def due_judgments(self, now: datetime, twin_id: str | None = None) -> list[Row]:
+        sql = """SELECT j.* FROM judgments j
+                 LEFT JOIN settlements s USING (judgment_id)
+                 WHERE j.due_at IS NOT NULL AND j.due_at <= %s AND s.judgment_id IS NULL"""
+        params: list[Any] = [now]
+        if twin_id:
+            sql += " AND j.twin_id = %s"
+            params.append(twin_id)
+        return self._q(sql, tuple(params))
+
+    def overdue_unsettled(self, now: datetime, twin_id: str | None = None) -> int:
+        return len(self.due_judgments(now, twin_id))
+
+    # settlements
+    def add_settlement(self, row: Row) -> None:
+        self._x(
+            """INSERT INTO settlements (judgment_id, outcome, correct, evidence, settled_by)
+               VALUES (%s,%s,%s,%s,%s)""",
+            (
+                row["judgment_id"], row["outcome"], row.get("correct"), row.get("evidence"),
+                row.get("settled_by", "rule"),
+            ),
+        )
+
+    def get_settlement(self, judgment_id: str) -> Row | None:
+        rows = self._q("SELECT * FROM settlements WHERE judgment_id = %s", (judgment_id,))
+        return rows[0] if rows else None
+
+    def settled_pairs(self, twin_id: str, domain: str) -> list[tuple[float, bool]]:
+        rows = self._q(
+            """SELECT j.confidence_raw AS c, s.correct AS ok
+               FROM judgments j JOIN settlements s USING (judgment_id)
+               WHERE j.twin_id=%s AND j.domain=%s AND s.outcome='passed'
+               ORDER BY j.created_at""",
+            (twin_id, domain),
+        )
+        return [(float(r["c"]), bool(r["ok"])) for r in rows]
+
+    def domain_stats(self, twin_id: str) -> list[Row]:
+        return self._q(
+            """SELECT j.domain,
+                      count(*)                                            AS judged,
+                      count(*) FILTER (WHERE s.outcome='passed')          AS settled,
+                      count(*) FILTER (WHERE s.correct)                   AS correct
+               FROM judgments j LEFT JOIN settlements s USING (judgment_id)
+               WHERE j.twin_id = %s GROUP BY j.domain""",
+            (twin_id,),
+        )
+
+    # calibration
+    def put_calibration(self, row: Row) -> None:
+        self._x(
+            """INSERT INTO calibration (twin_id, domain, n_samples, curve, ece, fitted_at)
+               VALUES (%s,%s,%s,%s::jsonb,%s, now())
+               ON CONFLICT (twin_id, domain) DO UPDATE
+               SET n_samples=EXCLUDED.n_samples, curve=EXCLUDED.curve,
+                   ece=EXCLUDED.ece, fitted_at=now()""",
+            (row["twin_id"], row["domain"], row["n_samples"], self._j(row["curve"]),
+             row.get("ece")),
+        )
+
+    def get_calibration(self, twin_id: str, domain: str) -> Row | None:
+        rows = self._q(
+            "SELECT * FROM calibration WHERE twin_id=%s AND domain=%s", (twin_id, domain)
+        )
+        return rows[0] if rows else None
+
+    # emergent
+    def bump_emergent(self, twin_id: str, option_text: str) -> int:
+        rows = self._q(
+            """INSERT INTO emergent_options (twin_id, option_text, hit_count)
+               VALUES (%s,%s,1)
+               ON CONFLICT (twin_id, option_text) DO UPDATE
+               SET hit_count = emergent_options.hit_count + 1, last_seen = now()
+               RETURNING hit_count""",
+            (twin_id, option_text),
+        )
+        return int(rows[0]["hit_count"])
+
+    def pending_emergent(self, twin_id: str, threshold: int) -> list[Row]:
+        return self._q(
+            """SELECT * FROM emergent_options
+               WHERE twin_id=%s AND hit_count>=%s AND NOT declined AND promoted_to_role IS NULL
+               ORDER BY hit_count DESC""",
+            (twin_id, threshold),
+        )
+
+    def resolve_emergent(self, twin_id: str, option_text: str, role_id: str | None) -> None:
+        if role_id:
+            self._x(
+                """UPDATE emergent_options SET promoted_to_role=%s
+                   WHERE twin_id=%s AND option_text=%s""",
+                (role_id, twin_id, option_text),
+            )
+        else:
+            self._x(
+                "UPDATE emergent_options SET declined=TRUE WHERE twin_id=%s AND option_text=%s",
+                (twin_id, option_text),
+            )
+
+    # asks
+    def add_ask(self, row: Row) -> None:
+        self._x(
+            """INSERT INTO asks (ask_id, twin_id, judgment_id, question, options, reason)
+               VALUES (%s,%s,%s,%s,%s::jsonb,%s)""",
+            (
+                row["ask_id"], row["twin_id"], row.get("judgment_id"), row["question"],
+                self._j(row["options"]), row["reason"],
+            ),
+        )
+
+    def open_asks(self, twin_id: str) -> list[Row]:
+        return self._q(
+            "SELECT * FROM asks WHERE twin_id=%s AND answered_at IS NULL ORDER BY created_at",
+            (twin_id,),
+        )
+
+    def answer_ask(self, ask_id: str, answer: str) -> Row | None:
+        rows = self._q(
+            "UPDATE asks SET answer=%s, answered_at=now() WHERE ask_id=%s RETURNING *",
+            (answer, ask_id),
+        )
+        return rows[0] if rows else None
+
+    def asks_since(self, twin_id: str, since: datetime) -> int:
+        rows = self._q(
+            "SELECT count(*) AS n FROM asks WHERE twin_id=%s AND created_at>=%s",
+            (twin_id, since),
+        )
+        return int(rows[0]["n"])
+
+    # usage
+    def add_usage(self, row: Row) -> None:
+        self._x(
+            """INSERT INTO usage_ledger (entry_id, twin_id, ref_id, purpose, provider, model,
+                                         tokens_in, tokens_out, unit_price, amount, state)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (
+                row["entry_id"], row["twin_id"], row.get("ref_id"), row["purpose"],
+                row["provider"], row["model"], row.get("tokens_in", 0), row.get("tokens_out", 0),
+                row.get("unit_price", 0), row.get("amount", 0), row.get("state", "settled"),
+            ),
+        )
+
+    def usage_summary(self, twin_id: str) -> Row:
+        rows = self._q(
+            """SELECT count(*) AS calls, COALESCE(sum(tokens_in),0) AS tokens_in,
+                      COALESCE(sum(tokens_out),0) AS tokens_out, COALESCE(sum(amount),0) AS amount
+               FROM usage_ledger WHERE twin_id=%s""",
+            (twin_id,),
+        )
+        row = rows[0]
+        return {
+            "calls": int(row["calls"]),
+            "tokens_in": int(row["tokens_in"]),
+            "tokens_out": int(row["tokens_out"]),
+            "amount": float(row["amount"]),
+        }
+
+    # anchors
+    def set_anchor(self, row: Row) -> None:
+        self._x(
+            """INSERT INTO judgment_anchors (judgment_id, nostr_event_id, relays, onchain_tx)
+               VALUES (%s,%s,%s::jsonb,%s)
+               ON CONFLICT (judgment_id) DO UPDATE
+               SET nostr_event_id=EXCLUDED.nostr_event_id, relays=EXCLUDED.relays,
+                   onchain_tx=EXCLUDED.onchain_tx, anchored_at=now()""",
+            (
+                row["judgment_id"], row.get("nostr_event_id"), self._j(row.get("relays", [])),
+                row.get("onchain_tx"),
+            ),
+        )
+
+    def get_anchor(self, judgment_id: str) -> Row | None:
+        rows = self._q("SELECT * FROM judgment_anchors WHERE judgment_id=%s", (judgment_id,))
+        return rows[0] if rows else None
+
+
+def build_store() -> Store:
+    """Postgres when ``LOKA_TWIN_DSN`` is set, else in-memory.
+
+    No silent fallback on a failed connection: a service that was meant to be durable and
+    quietly started answering from a dict would lose a day of sealed judgments before anyone
+    noticed, and those are exactly the records that cannot be recreated.
+    """
+    dsn = os.getenv("LOKA_TWIN_DSN")
+    if not dsn:
+        return MemoryStore()
+    store = PostgresStore(dsn)
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    store.migrate(os.path.join(here, "migrations", "001_init.sql"))
+    return store
