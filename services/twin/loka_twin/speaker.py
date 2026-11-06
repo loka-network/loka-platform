@@ -32,6 +32,7 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 from .text import t
 
@@ -79,6 +80,47 @@ def verify_seal(payload: dict[str, Any], salt: str, digest: str) -> bool:
     return hashlib.sha256((salt + body).encode("utf-8")).hexdigest() == digest
 
 
+def in_quiet_hours(windows: list[dict[str, str]], zone: str, moment: datetime) -> bool:
+    """Whether now falls inside one of the user's do-not-disturb windows.
+
+    Compared as local wall-clock rather than as instants, because "do not wake me at night"
+    has to keep meaning that after the clocks change and after they fly somewhere. A window
+    whose end is at or before its start wraps past midnight, which is what almost every real
+    one does.
+
+    An unknown zone is treated as UTC rather than raising: the cost of a misread window is one
+    badly timed sentence, and the cost of raising here is a judgment lost entirely.
+    """
+    if not windows:
+        return False
+    try:
+        local = moment.astimezone(ZoneInfo(zone))
+    except Exception:
+        local = moment.astimezone(timezone.utc)
+    now = local.hour * 60 + local.minute
+
+    for window in windows:
+        try:
+            start = _minutes(window["from"])
+            end = _minutes(window["to"])
+        except (KeyError, ValueError):
+            continue              # a malformed window is ignored, not fatal
+        if start == end:
+            return True           # a zero-length window means the whole day
+        inside = start < now < end if start < end else (now > start or now < end)
+        if inside:
+            return True
+    return False
+
+
+def _minutes(hhmm: str) -> int:
+    hours, _, mins = hhmm.partition(":")
+    value = int(hours) * 60 + int(mins)
+    if not 0 <= value < 24 * 60:
+        raise ValueError(hhmm)
+    return value
+
+
 def decide_tone(
     confidence: float,
     *,
@@ -87,6 +129,7 @@ def decide_tone(
     daily_cap: int,
     calibrated: bool,
     worth_speaking: float,
+    quiet: bool = False,
 ) -> tuple[Tone, str]:
     """The tone, and the reason — which is shown to the user, not only logged.
 
@@ -94,11 +137,19 @@ def decide_tone(
     three times" is a sentence that makes the silence legible; a twin that simply goes quiet is
     indistinguishable from one that has crashed.
 
+    ``quiet`` is the user's own do-not-disturb window and comes first, before even the fuse:
+    it is the one gate here that is their decision rather than the twin's, and a twin that
+    talked through it because it was very sure would be the exact failure the restraint is
+    for. Held, not dropped — the judgment is sealed and settled like any other, and the main
+    screen shows it when they next open the app rather than pushing at the window's end.
+
     ``can_assert`` is false for a twin too new to have been right or wrong often enough for a
     claim to mean anything. It caps the tone at a question rather than silencing it: the old
     design held a new twin quiet for a fortnight, which left the user with an empty screen and
     threw away the period when asking teaches it the most.
     """
+    if quiet:
+        return "silent", t("tone.quiet_hours")
     if spoken_today >= daily_cap:
         # A cap of zero is a setting, not an edge case: "record everything, say nothing" is a
         # thing people ask for, and it should read back as their own choice rather than as the

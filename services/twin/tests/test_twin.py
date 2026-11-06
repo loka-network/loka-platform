@@ -713,3 +713,106 @@ def test_health_reports_which_backend_answered() -> None:
     assert body["status"] == "ok"
     assert body["judge_backend"] in {"stub", "chat"}
     assert "overdue_unsettled" in body
+
+
+# ════════════════════════════════════ quiet hours ════════════════════════════════════════
+
+QUIET_NIGHT = [{"from": "22:00", "to": "09:00"}]
+
+
+@pytest.mark.parametrize(
+    "hour, minute, quiet",
+    [
+        (22, 0, False),   # the boundary itself: both endpoints are exclusive
+        (22, 30, True),
+        (23, 0, True),
+        (2, 0, True),
+        (8, 59, True),
+        (9, 0, False),    # the other boundary
+        (9, 1, False),
+        (14, 0, False),
+        (21, 59, False),
+    ],
+)
+def test_a_window_that_wraps_past_midnight(hour: int, minute: int, quiet: bool) -> None:
+    """Almost every real do-not-disturb window wraps, so this is the normal case and not an
+    edge one."""
+    moment = datetime(2026, 11, 6, hour, minute, tzinfo=timezone.utc)
+    assert speaker.in_quiet_hours(QUIET_NIGHT, "UTC", moment) is quiet
+
+
+def test_the_window_is_read_in_the_users_clock_not_the_servers() -> None:
+    """02:00 UTC is 10:00 in Shanghai — awake — and 21:00 in Los Angeles — not yet night.
+    Reading these as server time would shift everyone's night by their offset, which shows up
+    only as users quietly turning the thing off."""
+    moment = datetime(2026, 11, 6, 2, 0, tzinfo=timezone.utc)
+    assert speaker.in_quiet_hours(QUIET_NIGHT, "UTC", moment) is True
+    assert speaker.in_quiet_hours(QUIET_NIGHT, "Asia/Shanghai", moment) is False
+    assert speaker.in_quiet_hours(QUIET_NIGHT, "America/Los_Angeles", moment) is False
+
+
+def test_a_daytime_window_does_not_wrap() -> None:
+    meeting = [{"from": "09:00", "to": "12:00"}]
+    at = lambda h: datetime(2026, 11, 6, h, 30, tzinfo=timezone.utc)  # noqa: E731
+    assert speaker.in_quiet_hours(meeting, "UTC", at(10)) is True
+    assert speaker.in_quiet_hours(meeting, "UTC", at(13)) is False
+    assert speaker.in_quiet_hours(meeting, "UTC", at(3)) is False
+
+
+def test_a_broken_window_is_ignored_rather_than_fatal() -> None:
+    """A bad value in one window must not silence the twin for ever, nor crash a judgment."""
+    moment = datetime(2026, 11, 6, 23, 0, tzinfo=timezone.utc)
+    assert speaker.in_quiet_hours([{"from": "oops", "to": "09:00"}], "UTC", moment) is False
+    assert speaker.in_quiet_hours([{"from": "25:00", "to": "09:00"}], "UTC", moment) is False
+    assert speaker.in_quiet_hours([{"nope": "x"}], "UTC", moment) is False
+    assert speaker.in_quiet_hours([], "UTC", moment) is False
+    # ...and an unknown zone falls back rather than raising: a misread window costs one badly
+    # timed sentence, raising costs the judgment entirely.
+    assert speaker.in_quiet_hours(QUIET_NIGHT, "Mars/Olympus", moment) is True
+
+
+def test_quiet_hours_beat_even_a_certain_judgment() -> None:
+    """The one gate here that is the user's decision rather than the twin's."""
+    tone, reason = speaker.decide_tone(
+        0.99, can_assert=True, spoken_today=0, daily_cap=3, calibrated=True,
+        worth_speaking=1.0, quiet=True,
+    )
+    assert tone == "silent" and reason == t("tone.quiet_hours")
+
+
+def test_what_it_swallowed_overnight_waits_on_the_screen() -> None:
+    """Held, not dropped, and not pushed at the window's end either: someone who set quiet
+    hours and is then woken at nine has not been given quiet hours."""
+    twin_id = _make_twin(quiet_hours=[{"from": "00:00", "to": "23:59"}], timezone="UTC")
+    for _ in range(2):
+        body = client.post(
+            "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
+        ).json()
+        assert body["spoke"] is False
+        assert body["silence_reason"] == t("tone.quiet_hours")
+        assert len(body["seal_hash"]) == 64      # sealed all the same
+
+    today = client.get(f"/v1/twins/{twin_id}/today").json()
+    assert today["said"] == []
+    away = today["while_you_were_away"]
+    assert away and away["count"] == 2
+    assert away["judgment_id"] and away["conclusion"]
+
+
+def test_registration_grants_nothing() -> None:
+    """The whitepaper's line, asserted: logging in, granting data and signing are three acts,
+    and finishing the first opens neither of the others."""
+    body = client.post("/v1/twins", json=REGISTRATION).json()
+    onto = client.get(f"/v1/twins/{body['twin_id']}/ontology").json()
+    assert onto["permissions"]["granted"] == []
+    assert onto["permissions"]["may_request"]        # it can ask, later, one at a time
+    assert onto["permissions"]["never"]
+    assert client.get(f"/v1/twins/{body['twin_id']}/grants").json()["grants"] == []
+
+
+def test_a_red_line_of_their_own_is_kept_verbatim() -> None:
+    twin = client.post(
+        "/v1/twins", json={**REGISTRATION, "off_limits_note": "别碰我交易所的 API key"}
+    ).json()
+    onto = client.get(f"/v1/twins/{twin['twin_id']}/ontology").json()
+    assert onto["permissions"]["user_notes"] == ["别碰我交易所的 API key"]

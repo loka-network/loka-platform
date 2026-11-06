@@ -197,7 +197,9 @@ class MemoryStore(Store):
     def add_judgment(self, row: Row) -> None:
         if row["judgment_id"] in self._judgments:
             raise SealViolation(f"judgment {row['judgment_id']} already sealed")
-        self._judgments[row["judgment_id"]] = dict(row)
+        # Defaults mirror the nullable columns in the schema, so a caller that omits one gets
+        # the same answer from either backend.
+        self._judgments[row["judgment_id"]] = {"silence_reason": None, **row}
 
     def get_judgment(self, judgment_id: str) -> Row | None:
         row = self._judgments.get(judgment_id)
@@ -430,14 +432,15 @@ class PostgresStore(Store):
         self._x(
             """INSERT INTO twins (twin_id, display_name, nostr_pubkey, npub, eth_address,
                                   chain_id, key_custody, wallet_state, profile,
-                                  resident_context, cold_start_until,
-                                  daily_speak_cap, created_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s)""",
+                                  resident_context, quiet_hours, timezone,
+                                  cold_start_until, daily_speak_cap, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb,%s,%s,%s,%s)""",
             (
                 row["twin_id"], row["display_name"], row["nostr_pubkey"], row["npub"],
                 row["eth_address"], row.get("chain_id"), row.get("key_custody", "managed"),
                 row.get("wallet_state", "created"), self._j(row.get("profile") or {}),
-                row.get("resident_context", ""), row["cold_start_until"],
+                row.get("resident_context", ""), self._j(row.get("quiet_hours") or []),
+                row.get("timezone", "UTC"), row["cold_start_until"],
                 row.get("daily_speak_cap", 3), row.get("created_at", _now()),
             ),
         )
@@ -519,16 +522,18 @@ class PostgresStore(Store):
         self._x(
             """INSERT INTO judgments (judgment_id, twin_id, context_id, ontology_version, domain,
                                       questions, results, conclusion, confidence_raw, confidence,
-                                      confidence_state, baseline, spoke, tone, utterance_text,
+                                      confidence_state, baseline, spoke, tone, silence_reason,
+                                      utterance_text,
                                       seal_hash, seal_salt, due_at, verify_by, created_at)
-               VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,
+               VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,
                        %s,%s,%s,%s,%s)""",
             (
                 row["judgment_id"], row["twin_id"], row["context_id"], row["ontology_version"],
                 row["domain"], self._j(row["questions"]), self._j(row["results"]),
                 row["conclusion"], row["confidence_raw"], row["confidence"],
                 row["confidence_state"], self._j(row.get("baseline")), row["spoke"],
-                row.get("tone"), row.get("utterance_text"), row["seal_hash"], row["seal_salt"],
+                row.get("tone"), row.get("silence_reason"), row.get("utterance_text"),
+                row["seal_hash"], row["seal_salt"],
                 row.get("due_at"), row.get("verify_by"), row.get("created_at", _now()),
             ),
         )

@@ -219,9 +219,7 @@ def _public_question(question: dict[str, Any]) -> dict[str, Any]:
 #: given itself away on the first screen.
 DEFAULT_ONTOLOGY: dict[str, Any] = {
     "permissions": {
-        "can_read": ["~/work/**", "git", "calendar"],
-        "cannot_do": profiling.OFF_LIMITS_DEFAULTS,
-        "must_ask": t("permissions.must_ask"),
+        **profiling.default_permissions(),
     },
     "default_domain": composer.DEFAULT_CORE["domain"],
 }
@@ -259,7 +257,14 @@ class CreateTwin(BaseModel):
     current_thing: str | None = None
 
     # Screen 4 — what it may never do. Enforced in code, never left to the model.
-    off_limits: list[str] | None = None
+    #: One free-text red line of their own. Not a list of ours to tick: a fixed set cannot
+    #: cover what people actually guard, and a ticked box reading "forbidden" is a checkbox
+    #: whose meaning is inverted from every other checkbox they have ever seen.
+    off_limits_note: str | None = None
+    #: Local wall-clock windows, e.g. [{"from": "22:00", "to": "09:00"}].
+    quiet_hours: list[dict[str, str]] = Field(default_factory=list)
+    #: IANA zone those windows are read in. The front end reads it off the device.
+    timezone: str = "UTC"
 
     #: Deterministic identity for demos and fixtures. Omitted in production, where a key is
     #: generated and never returned.
@@ -374,12 +379,7 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
         roles = profiling.roles_from_dilemmas(profile)
         source = "rules_from_registration" if body.dilemmas else "default"
     rules = profiling.rules_for(roles)
-    permissions = {
-        **DEFAULT_ONTOLOGY["permissions"],
-        "cannot_do": body.off_limits
-        if body.off_limits is not None
-        else DEFAULT_ONTOLOGY["permissions"]["cannot_do"],
-    }
+    permissions = profiling.default_permissions(body.off_limits_note)
 
     _store.create_twin(
         {
@@ -391,6 +391,8 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
             "wallet_state": "created",
             "profile": profile,
             "resident_context": profiling.resident_context(profile),
+            "quiet_hours": body.quiet_hours,
+            "timezone": body.timezone,
             "cold_start_until": _now() + timedelta(days=body.review_after_days),
             "daily_speak_cap": body.daily_speak_cap,
             "created_at": _now(),
@@ -450,9 +452,9 @@ def registration_form() -> dict[str, Any]:
         "years_bands": profiling.YEARS_BANDS,
         "age_bands": profiling.AGE_BANDS,
         "dilemmas": profiling.DILEMMAS,
-        "off_limits_options": [*profiling.OFF_LIMITS_DEFAULTS,
-                               t("permissions.extra_off_limits")],
-        "off_limits_default": profiling.OFF_LIMITS_DEFAULTS,
+        "may_request": profiling.MAY_REQUEST,
+        "never": profiling.NEVER,
+        "quiet_hours_default": t("registration.quiet_default"),
         "copy": t("registration.copy"),
     }
 
@@ -639,6 +641,9 @@ def post_context(body: PostContext) -> dict[str, Any]:
     tone, reason = speaker.decide_tone(
         confidence,
         can_assert=stage.can_assert,
+        quiet=speaker.in_quiet_hours(
+            twin.get("quiet_hours") or [], twin.get("timezone") or "UTC", now
+        ),
         spoken_today=_store.count_spoken_since(body.twin_id, _day_start(now)),
         daily_cap=twin["daily_speak_cap"],
         calibrated=calibrated,
@@ -694,6 +699,10 @@ def post_context(body: PostContext) -> dict[str, Any]:
             },
             "spoke": tone != "silent",
             "tone": tone,
+            # Kept as decided, not recomputed on read: held because they were asleep, because
+            # the fuse had blown, and because it was not worth it are three different facts
+            # and only this one distinguishes them afterwards.
+            "silence_reason": reason if tone == "silent" else None,
             "utterance_text": text,
             "seal_hash": seal_hash,
             "seal_salt": seal_salt,
@@ -769,6 +778,23 @@ def today(twin_id: str) -> dict[str, Any]:
     since = _day_start(now)
     spoken = _store.list_judgments(twin_id, since=since, spoke=True)
     held = _held_only(_store.list_judgments(twin_id, since=since, spoke=False))
+
+    # What it swallowed because the user had asked not to be disturbed. Surfaced here, on the
+    # screen they open, rather than pushed when the window ends: someone who set quiet hours
+    # and then gets woken at nine has not been given quiet hours. One item, the best of them,
+    # because a backlog of four is the notification pile this product exists not to be.
+    muted = [j for j in held if j.get("silence_reason") == t("tone.quiet_hours")]
+    while_away = None
+    if muted:
+        best = max(muted, key=lambda j: j["confidence"])
+        while_away = {
+            "count": len(muted),
+            "lead": t("today.while_you_were_away", count=len(muted)),
+            "judgment_id": best["judgment_id"],
+            "conclusion": best["conclusion"],
+            "confidence": best["confidence"],
+            "at": best["created_at"],
+        }
     return {
         "twin_id": twin_id,
         "date": since.date().isoformat(),
@@ -786,6 +812,7 @@ def today(twin_id: str) -> dict[str, Any]:
             for j in spoken
         ],
         "thought_but_held": len(held),
+        "while_you_were_away": while_away,
         "open_asks": _store.open_asks(twin_id),
         "pending_roles": settler.promotions(_store, twin_id),
     }
@@ -827,6 +854,10 @@ def _held_only(judgments: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _held_reason(judgment: dict[str, Any]) -> str:
+    """What it was told at the time, falling back for rows sealed before that was recorded."""
+    stored = judgment.get("silence_reason")
+    if stored:
+        return str(stored)
     if judgment["confidence"] < speaker.SPEAK_AS_QUESTION:
         return t("held_because.low_confidence", percent=f"{judgment['confidence']:.0%}")
     return t("held_because.not_worth")

@@ -44,7 +44,8 @@
     "confident": "有把握",
     "too_new": "还太新，再有把握也先问着",
     "unsure": "有点把握，但不够直接说",
-    "below_bar": "把握不够"
+    "below_bar": "把握不够",
+    "quiet_hours": "你设了这个点不打扰，先记下了"
   },
   "utterance": {
     "by_your_own_rule": "按你自己定的规矩——{rule}。",
@@ -113,15 +114,42 @@
     "question": "我发现你身上还有一个我之前没数到的劲儿：「{option}」。要记下来吗？"
   },
   "permissions": {
-    "cannot_do": [
-      "替我回消息",
-      "对外接单",
-      "动钱"
+    "may_request": [
+      {
+        "id": "work_dir",
+        "label": "工作目录的文件",
+        "why": "它要看你在改什么"
+      },
+      {
+        "id": "git",
+        "label": "git 提交记录",
+        "why": "它要看你做过哪些决定"
+      },
+      {
+        "id": "calendar",
+        "label": "日历",
+        "why": "它要知道你什么时候忙"
+      },
+      {
+        "id": "reading",
+        "label": "浏览 / 阅读记录",
+        "why": "它要知道你在关注什么"
+      }
     ],
-    "must_ask": [
-      "读 ~/work 之外的目录"
-    ],
-    "extra_off_limits": "读我工作目录以外的"
+    "never": [
+      {
+        "id": "reply_messages",
+        "label": "替你回消息"
+      },
+      {
+        "id": "take_orders",
+        "label": "对外接单"
+      },
+      {
+        "id": "move_money",
+        "label": "动钱 / 签名"
+      }
+    ]
   },
   "registration": {
     "field_suggestions": [
@@ -154,8 +182,16 @@
       "dilemmas": "几个二选一，没有标准答案",
       "current_thing": "手头有什么事是悬着的吗？",
       "current_thing_hint": "没有就跳过，我自己看两周也知道",
-      "off_limits": "有什么是它绝对不能碰的？",
-      "off_limits_hint": "以后随时能改"
+      "permissions": "说清楚它能碰什么",
+      "may_request_lead": "它可能会来问你要的",
+      "may_request_hint": "现在一个都没开。要用到的时候它会单独问你一次。",
+      "never_lead": "它永远不会做的",
+      "never_hint": "第一版的分身只说话，不动手。",
+      "note": "还有什么是它绝对不能碰的？（选填）",
+      "note_hint": "先记下来，等它以后能动手了，动之前拿这条来对",
+      "quiet": "什么时候别烦你？",
+      "quiet_hint": "这段时间它照样在想、照样记账，只是不出声。你下次打开的时候一起告诉你。",
+      "quiet_add": "再加一段"
     },
     "dilemmas": [
       {
@@ -317,7 +353,13 @@
       "none_answered": "（没答）",
       "current_for_model": "他说手头悬着的事是：{thing}"
     },
-    "promise": "这是我现在听到的。接下来我一边看一边学，到攒够数据会回来跟你对一次。"
+    "promise": "这是我现在听到的。接下来我一边看一边学，到攒够数据会回来跟你对一次。",
+    "quiet_default": [
+      {
+        "from": "22:00",
+        "to": "09:00"
+      }
+    ]
   },
   "prompts": {
     "extract": {
@@ -378,5 +420,8 @@
     "age_band": "年龄段，建议取值 {bands}",
     "background": "学历 / 专业，选填"
   },
-  "anchor_note": "v1 不广播：等到战绩需要被不信任我们的人核验时才发"
+  "anchor_note": "v1 不广播：等到战绩需要被不信任我们的人核验时才发",
+  "today": {
+    "while_you_were_away": "你不在的时候我想了 {count} 次，最值得说的是这条"
+  }
 }

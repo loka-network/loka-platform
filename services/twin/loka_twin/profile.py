@@ -55,9 +55,30 @@ YEARS_BANDS: list[str] = t("registration.years_bands")
 #: twin that files its user under the wrong heading on screen one has already lost them.
 FIELD_SUGGESTIONS: list[str] = t("registration.field_suggestions")
 
-#: What a twin is forbidden to do, offered pre-ticked. Shown at registration rather than buried
-#: in settings because the first thing worth telling someone about a twin is what it cannot do.
-OFF_LIMITS_DEFAULTS: list[str] = t("permissions.cannot_do")
+#: The scopes a twin may one day ask for, and the things it will never do. Shown at
+#: registration as a statement rather than as a form: the first thing worth telling someone
+#: about a twin is what it cannot do, and none of it is theirs to decide here — granting a
+#: scope is a separate act, at the moment the twin needs it, one at a time.
+MAY_REQUEST: list[dict[str, str]] = t("permissions.may_request")
+NEVER: list[dict[str, str]] = t("permissions.never")
+
+
+def default_permissions(note: str | None = None) -> dict[str, Any]:
+    """The permission block a new twin starts with.
+
+    ``granted`` is empty and this is the only place that fact is asserted. The whitepaper is
+    explicit that registering opens no data, so a registration that granted anything — even
+    something harmless, even by default — would break the one promise made on that screen.
+    """
+    return {
+        "may_request": [item["id"] for item in MAY_REQUEST],
+        "granted": [],
+        "never": [item["id"] for item in NEVER],
+        # Free text, kept and never parsed. It cannot be enforced — code cannot tell whether
+        # an action counts as "touching my API keys" — so it is stored for a human to read
+        # before the execution system is ever switched on, and labelled that way to the user.
+        "user_notes": [note.strip()] if note and note.strip() else [],
+    }
 
 
 #: How each answer reads as a habit rather than as an option echoed back. The model is given
