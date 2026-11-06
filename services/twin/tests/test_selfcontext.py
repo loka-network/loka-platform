@@ -217,13 +217,22 @@ def test_telling_it_something_answers_the_request_and_changes_what_it_sees() -> 
     told = client.post(f"/v1/twins/{twin_id}/tell",
                        json={"text": "有个仓位浮亏 40%，不知道该割还是该扛"})
     assert told.status_code == 200
-    assert "浮亏 40%" in told.json()["resident_context"]
-    assert client.get(f"/v1/twins/{twin_id}/asks").json()["asks"] == [], "the request is answered"
+    body = told.json()
+    assert "浮亏 40%" in body["resident_context"]
+
+    open_kinds = [(a.get("meta") or {}).get("kind")
+                  for a in client.get(f"/v1/twins/{twin_id}/asks").json()["asks"]]
+    assert "material" not in open_kinds, "the request for material is answered"
+
+    # It answered rather than acknowledging. Being told something and replying "noted" is a
+    # receipt, not a conversation, and the gates that keep it from interrupting are about
+    # starting one — they do not apply when the person spoke first.
+    assert body["spoke"] is True
+    assert body["conclusion"]
 
     # And now it has something concrete to judge instead of something to ask for.
     after = client.post(f"/v1/twins/{twin_id}/tick").json()
     assert after.get("material_ask") is None
-    assert after["spoke"] is not None
 
 
 def test_telling_it_nothing_is_rejected() -> None:
@@ -265,3 +274,80 @@ def test_telling_it_late_leaves_the_record_alone() -> None:
     assert after["version"] == before["version"]
     # ...but it did take in what they said.
     assert "新合约" in told.json()["resident_context"]
+
+
+# ════════════════════════════════════ the thread ═════════════════════════════════════════
+
+
+def test_being_spoken_to_always_gets_an_answer() -> None:
+    """Every gate is about *starting* a conversation. Being asked something and going quiet
+    is not restraint, it is rudeness, and a twin that does it once is not asked again."""
+    twin_id = client.post("/v1/twins", json={**REGISTRATION, "daily_speak_cap": 0}).json()[
+        "twin_id"
+    ]
+    # Unprompted, with the cap at zero, it says nothing.
+    unprompted = client.post(
+        "/v1/contexts", json={"twin_id": twin_id, "state_text": "他又在看盘", "features": {}}
+    ).json()
+    assert unprompted["spoke"] is False
+
+    # Spoken to, it answers anyway.
+    answered = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "又跌了 5 个点"}).json()
+    assert answered["spoke"] is True
+    assert answered["utterance"]
+
+
+def test_the_thread_has_both_sides_in_order() -> None:
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    client.post(f"/v1/twins/{twin_id}/tick")
+    client.post(f"/v1/twins/{twin_id}/tell", json={"text": "又跌了 5 个点，我有点慌"})
+
+    body = client.get(f"/v1/twins/{twin_id}/messages").json()
+    kinds = [m["kind"] for m in body["messages"]]
+    assert "said_by_user" in kinds
+    assert "said_by_twin" in kinds or "asked_by_twin" in kinds
+
+    at = [str(m["at"]) for m in body["messages"]]
+    assert at == sorted(at), "oldest first"
+
+    mine = next(m for m in body["messages"] if m["kind"] == "said_by_user")
+    assert mine["text"] == "又跌了 5 个点，我有点慌"
+
+    # Every claim in the thread carries what makes it a record rather than a chat log.
+    for message in body["messages"]:
+        if message["kind"] == "said_by_twin":
+            assert len(message["seal_hash"]) == 64
+            assert message["due_at"] and message["confidence"] is not None
+
+
+def test_it_does_not_ask_the_same_question_twice() -> None:
+    """Two identical questions minutes apart is a twin that is not listening, and in a thread
+    the repetition is right there on the screen."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    for _ in range(3):
+        client.post(f"/v1/twins/{twin_id}/tell", json={"text": "又跌了点"})
+
+    questions = [a["question"] for a in client.get(f"/v1/twins/{twin_id}/asks").json()["asks"]]
+    assert len(questions) == len(set(questions))
+
+
+def test_the_held_count_sits_under_the_thread() -> None:
+    twin_id = client.post("/v1/twins", json={**REGISTRATION, "daily_speak_cap": 0}).json()[
+        "twin_id"
+    ]
+    for _ in range(3):
+        client.post("/v1/contexts",
+                    json={"twin_id": twin_id, "state_text": "他又在看盘", "features": {}})
+    assert client.get(f"/v1/twins/{twin_id}/messages").json()["held_today"] == 3
+
+
+def test_it_does_not_say_the_same_sentence_twice() -> None:
+    """A twin tracks one question, so its claim is the same claim every time — which is the
+    point, and is also why repeating the whole sentence reads as not having listened."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    first = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "又跌了 5 个点"}).json()
+    second = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "要不要再补一次仓"}).json()
+
+    assert first["conclusion"] == second["conclusion"], "the claim has not changed"
+    assert first["utterance"] != second["utterance"], "but it does not say it the same way"
+    assert "没变" in second["utterance"]

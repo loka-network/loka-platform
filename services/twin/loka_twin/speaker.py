@@ -146,6 +146,7 @@ def decide_tone(
     calibrated: bool,
     worth_speaking: float,
     quiet: bool = False,
+    invited: bool = False,
 ) -> tuple[Tone, str]:
     """The tone, and the reason — which is shown to the user, not only logged.
 
@@ -164,17 +165,21 @@ def decide_tone(
     design held a new twin quiet for a fortnight, which left the user with an empty screen and
     threw away the period when asking teaches it the most.
     """
-    if quiet:
-        return "silent", t("tone.quiet_hours")
-    if spoken_today >= daily_cap:
-        # A cap of zero is a setting, not an edge case: "record everything, say nothing" is a
-        # thing people ask for, and it should read back as their own choice rather than as the
-        # twin having run out of turns.
-        if daily_cap <= 0:
-            return "silent", t("tone.cap_zero")
-        return "silent", t("tone.cap_reached", spoken=spoken_today)
-    if worth_speaking < 0.5:
-        return "silent", t("tone.not_worth")
+    # Every gate below is about *starting* a conversation. When the person has just said
+    # something to it, none of them applies: being asked a question and going quiet is not
+    # restraint, it is rudeness, and a twin that does it once will not be asked again.
+    if not invited:
+        if quiet:
+            return "silent", t("tone.quiet_hours")
+        if spoken_today >= daily_cap:
+            # A cap of zero is a setting, not an edge case: "record everything, say nothing"
+            # is a thing people ask for, and it should read back as their own choice rather
+            # than as the twin having run out of turns.
+            if daily_cap <= 0:
+                return "silent", t("tone.cap_zero")
+            return "silent", t("tone.cap_reached", spoken=spoken_today)
+        if worth_speaking < 0.5:
+            return "silent", t("tone.not_worth")
 
     margin = 0.0 if calibrated else LOCALE_MARGIN
     if confidence >= SPEAK_DIRECT + margin:
@@ -182,7 +187,9 @@ def decide_tone(
                 else ("ask", t("tone.too_new")))
     if confidence >= SPEAK_AS_QUESTION + margin:
         return "ask", t("tone.unsure")
-    return "silent", t("tone.below_bar")
+    # Below the bar and unprompted, it says nothing. Below the bar but asked, it answers and
+    # says how little it has — which is a reply, and an honest one.
+    return ("ask", t("tone.answering_unsure")) if invited else ("silent", t("tone.below_bar"))
 
 
 def utterance(
@@ -194,6 +201,7 @@ def utterance(
     basis: str | None,
     due_at: datetime,
     calibrated: bool,
+    repeating: bool = False,
 ) -> str:
     """The sentence itself.
 
@@ -202,6 +210,15 @@ def utterance(
     is checkable rather than asserted; and the date, because a guess with a settlement day on it
     is the only kind that can ever be wrong out loud.
     """
+    # A twin tracks one question, so its claim is the same claim every time — which is the
+    # point, and is also why saying the whole sentence twice in an hour reads as a fault. When
+    # it has just said this and nothing has moved, it says that instead: shorter, and true.
+    if repeating:
+        tenths = int(round(confidence * 10))
+        digits = t("utterance.tenths_digits")
+        stake = t("utterance.stake", tenths=digits[10 - tenths] if 1 <= tenths <= 10 else "")
+        return t("utterance.unchanged", conclusion=conclusion, stake=stake)
+
     parts: list[str] = []
     if rule_text:
         parts.append(t("utterance.by_your_own_rule", rule=rule_text))

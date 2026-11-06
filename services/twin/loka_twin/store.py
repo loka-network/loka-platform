@@ -59,6 +59,9 @@ class Store(ABC):
     def add_context(self, row: Row) -> None: ...
     @abstractmethod
     def get_context(self, context_id: str) -> Row | None: ...
+    @abstractmethod
+    def list_contexts(self, twin_id: str, *, trigger: str | None = None,
+                      limit: int = 200) -> list[Row]: ...
 
     # judgments ───────────────────────────────────────────────────────────────────────────
     @abstractmethod
@@ -109,6 +112,8 @@ class Store(ABC):
     def answer_ask(self, ask_id: str, answer: str) -> Row | None: ...
     @abstractmethod
     def asks_since(self, twin_id: str, since: datetime) -> int: ...
+    @abstractmethod
+    def list_asks(self, twin_id: str, *, limit: int = 200) -> list[Row]: ...
 
     # usage ───────────────────────────────────────────────────────────────────────────────
     @abstractmethod
@@ -201,6 +206,13 @@ class MemoryStore(Store):
     def get_context(self, context_id: str) -> Row | None:
         row = self._contexts.get(context_id)
         return dict(row) if row else None
+
+    def list_contexts(self, twin_id: str, *, trigger: str | None = None,
+                      limit: int = 200) -> list[Row]:
+        rows = [dict(r) for r in self._contexts.values()
+                if r["twin_id"] == twin_id and (trigger is None or r.get("trigger") == trigger)]
+        rows.sort(key=lambda r: r["observed_at"])
+        return rows[-limit:]
 
     # judgments
     def add_judgment(self, row: Row) -> None:
@@ -354,6 +366,11 @@ class MemoryStore(Store):
         row["answer"] = answer
         row["answered_at"] = _now()
         return dict(row)
+
+    def list_asks(self, twin_id: str, *, limit: int = 200) -> list[Row]:
+        rows = [dict(r) for r in self._asks.values() if r["twin_id"] == twin_id]
+        rows.sort(key=lambda r: r["created_at"])
+        return rows[-limit:]
 
     def asks_since(self, twin_id: str, since: datetime) -> int:
         return len(
@@ -538,6 +555,22 @@ class PostgresStore(Store):
         rows = self._q("SELECT * FROM contexts WHERE context_id = %s", (context_id,))
         return rows[0] if rows else None
 
+    def list_contexts(self, twin_id: str, *, trigger: str | None = None,
+                      limit: int = 200) -> list[Row]:
+        if trigger is None:
+            return self._q(
+                """SELECT * FROM (SELECT * FROM contexts WHERE twin_id=%s
+                                  ORDER BY observed_at DESC LIMIT %s) t
+                   ORDER BY observed_at""",
+                (twin_id, limit),
+            )
+        return self._q(
+            """SELECT * FROM (SELECT * FROM contexts WHERE twin_id=%s AND trigger=%s
+                              ORDER BY observed_at DESC LIMIT %s) t
+               ORDER BY observed_at""",
+            (twin_id, trigger, limit),
+        )
+
     # judgments
     def add_judgment(self, row: Row) -> None:
         self._x(
@@ -710,6 +743,13 @@ class PostgresStore(Store):
             (answer, ask_id),
         )
         return rows[0] if rows else None
+
+    def list_asks(self, twin_id: str, *, limit: int = 200) -> list[Row]:
+        return self._q(
+            """SELECT * FROM (SELECT * FROM asks WHERE twin_id=%s
+                              ORDER BY created_at DESC LIMIT %s) a ORDER BY created_at""",
+            (twin_id, limit),
+        )
 
     def asks_since(self, twin_id: str, since: datetime) -> int:
         rows = self._q(

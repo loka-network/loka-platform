@@ -45,7 +45,8 @@
     "too_new": "还太新，再有把握也先问着",
     "unsure": "有点把握，但不够直接说",
     "below_bar": "把握不够",
-    "quiet_hours": "你设了这个点不打扰，先记下了"
+    "quiet_hours": "你设了这个点不打扰，先记下了",
+    "answering_unsure": "你问了，我就说，但我真没多少把握"
   },
   "utterance": {
     "by_your_own_rule": "按你自己定的规矩——{rule}。",
@@ -56,7 +57,8 @@
     "due": "{date}到期，到时候你打我脸。",
     "date_format": "%m 月 %d 日",
     "uncalibrated": "（我还在学怎么估自己的把握，这个数先别太当真。）",
-    "tenths_digits": "十九八七六五四三二一"
+    "tenths_digits": "十九八七六五四三二一",
+    "unchanged": "我的看法还是那句：{conclusion}。{stake}，跟刚才比没变。"
   },
   "held_because": {
     "low_confidence": "把握只有 {percent}，不够说出口",
@@ -484,6 +486,8 @@
     "asked_for_material": "问他要点能了解他的东西"
   },
   "tell": {
-    "thanks": "记下了。我先拿这个琢磨着。"
+    "thanks": "记下了。我先拿这个琢磨着。",
+    "basis": "你刚跟我说的",
+    "no_intervention": "他说完我要是不接话，他下次就不说了"
   }
 }

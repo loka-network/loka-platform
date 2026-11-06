@@ -50,6 +50,10 @@ REVIEW_AFTER_DAYS = 14
 #: it would otherwise have waited a month for, not that asking is free.
 LEARNING_ASKS_PER_DAY = 2
 
+#: How long the same claim stays "already said". Long enough that a conversation in one
+#: sitting does not repeat itself, short enough that tomorrow it is worth saying again.
+REPEAT_WINDOW_HOURS = 12
+
 #: Where a learning ask's guess is recorded. Separate from the prediction domains on purpose:
 #: reading someone's motive correctly today and predicting whether their work gets used in a
 #: month are different skills, and one calibration curve across both describes neither.
@@ -125,6 +129,12 @@ def _learning_ask(
     """
     role_q = next((q for q in questions if q.get("source") == "roles"), None)
     if role_q is None:
+        return None
+
+    # Not twice. The daily cap allows two, but two *identical* questions minutes apart is a
+    # twin that is not listening — and in a thread the repetition is right there on screen.
+    asked = str(role_q.get("asked_as") or role_q["text"])
+    if any(a["question"] == asked for a in _store.open_asks(twin_id)):
         return None
     picked = (results.get(role_q["id"]) or {}).get("selected")
     probs = (results.get(role_q["id"]) or {}).get("probabilities") or {}
@@ -602,6 +612,8 @@ def _run_pipeline(
     features: dict[str, Any],
     trigger: str | None,
     observed_at: datetime | None = None,
+    *,
+    invited: bool = False,
 ) -> dict[str, Any]:
     """Everything after a situation exists, whoever noticed it.
 
@@ -675,6 +687,7 @@ def _run_pipeline(
     tone, reason = speaker.decide_tone(
         confidence,
         can_assert=stage.can_assert,
+        invited=invited,
         quiet=speaker.in_quiet_hours(
             twin.get("quiet_hours") or [], twin.get("timezone") or "UTC", now
         ),
@@ -692,10 +705,17 @@ def _run_pipeline(
         )
     basis = body.features.get("basis")
 
+    # Whether it already said this, recently enough that repeating it in full would read as
+    # not having listened. Checked against what it actually said rather than against the
+    # ontology, because what matters is what is on the person's screen.
+    recent = _store.list_judgments(body.twin_id, since=now - timedelta(hours=REPEAT_WINDOW_HOURS),
+                                   spoke=True)
+    repeating = any(j["conclusion"] == conclusion for j in recent)
+
     text = (
         speaker.utterance(
             tone=tone, conclusion=conclusion, confidence=confidence, rule_text=rule_text,
-            basis=basis, due_at=due_at, calibrated=calibrated,
+            basis=basis, due_at=due_at, calibrated=calibrated, repeating=repeating,
         )
         if tone != "silent"
         else None
@@ -851,13 +871,20 @@ def tell(twin_id: str, body: Tell) -> dict[str, Any]:
             )
             rewrote = True
 
+    # Then answer. This is a turn in a conversation, not a form submission, so what comes
+    # back is what the twin has to say about what they just told it — sealed and settled like
+    # anything else it says, because a reply that is not on the record is just chat.
+    judged = _run_pipeline(
+        twin_id, text,
+        {"basis": t("tell.basis"), "no_intervention": t("tell.no_intervention")},
+        "told", invited=True,
+    )
     return {
-        "twin_id": twin_id,
+        **judged,
         "heard": profiling.heard(profile),
-        "reply": t("tell.thanks"),
         "resident_context": profiling.resident_context(profile),
         "ontology_version": version,
-        # True when what it is *for* changed because of this. The front end can show the new
+        # True when what it is *for* changed because of this. The front end shows the new
         # question back to them; silently changing what a twin judges would be worse.
         "rewrote_ontology": rewrote,
     }
@@ -977,6 +1004,75 @@ def _public_ask(ask: dict[str, Any]) -> dict[str, Any]:
         "why": ask.get("reason"),
         "options": [{"id": a, "label": label}
                     for a, label in zip(actions, labels, strict=False)],
+    }
+
+
+@app.get("/v1/twins/{twin_id}/messages")
+def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
+    """The conversation, oldest first. This is what the main screen renders.
+
+    A thread rather than a daily digest. The twin speaks first and often — most of what is
+    here it raised itself — and the person can answer in words at any point, so what they are
+    looking at is a conversation that has been going on rather than today's summary of one.
+
+    Assembled from the ledger rather than stored separately. Every line is already a row
+    somewhere: what it said is a judgment, what it asked is an ask, what the person told it is
+    a context they wrote. Keeping a second copy for display would let the two drift, and the
+    thing on screen has to be the thing on the record.
+    """
+    _twin_or_404(twin_id)
+
+    items: list[dict[str, Any]] = []
+
+    for context in _store.list_contexts(twin_id, trigger="told", limit=limit):
+        items.append({
+            "kind": "said_by_user",
+            "at": context["observed_at"],
+            "text": context["state_text"],
+        })
+
+    for judgment in _store.list_judgments(twin_id):
+        if not judgment.get("spoke") or not judgment.get("utterance_text"):
+            continue
+        settlement = _store.get_settlement(judgment["judgment_id"])
+        items.append({
+            "kind": "said_by_twin",
+            "at": judgment["created_at"],
+            "text": judgment["utterance_text"],
+            "judgment_id": judgment["judgment_id"],
+            "tone": judgment["tone"],
+            "confidence": judgment["confidence"],
+            "confidence_state": judgment["confidence_state"],
+            "due_at": judgment["due_at"],
+            "seal_hash": judgment["seal_hash"],
+            # Present once it has been marked. This is the line that makes the thread a
+            # record rather than a chat log: every claim in it eventually gets a verdict.
+            "settlement": {"correct": settlement["correct"], "at": settlement["settled_at"]}
+            if settlement and settlement["outcome"] == "passed" else None,
+        })
+
+    for ask in _store.list_asks(twin_id, limit=limit):
+        items.append({
+            "kind": "asked_by_twin",
+            "at": ask["created_at"],
+            "ask_id": ask["ask_id"],
+            "text": ask["question"],
+            "why": ask.get("reason"),
+            "options": ask.get("options") or [],
+            "answer": ask.get("answer"),
+            "answered_at": ask.get("answered_at"),
+            "actions": (ask.get("meta") or {}).get("actions"),
+        })
+
+    items.sort(key=lambda row: str(row["at"]))
+    held = _held_only(_store.list_judgments(twin_id, since=_day_start(_now()), spoke=False))
+    return {
+        "twin_id": twin_id,
+        "messages": items[-limit:],
+        # The line under the thread. Not a message: it is the shape of everything it decided
+        # not to say today, and it is the only way that restraint is visible at all.
+        "held_today": len(held),
+        "stage": _stage_for(twin_id).as_dict(),
     }
 
 
