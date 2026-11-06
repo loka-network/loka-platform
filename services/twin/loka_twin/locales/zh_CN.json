@@ -456,10 +456,34 @@
       "text": "我跟他认识 {days} 天了，他什么都还没告诉我。我连「{question}」都没法判断，因为我不知道他现在在忙什么。",
       "basis": "手上一条他的事都没有",
       "no_intervention": "我会一直这么空着，他会觉得这东西没用"
+    },
+    "material": {
+      "question_first": "我们刚认识，关于你我只知道「{about}」。能给我看点东西吗？",
+      "question_later": "我跟你认识 {days} 天了，手上还是一点你的事都没有。给我看点东西？",
+      "why": "你平时写代码的目录，或者一个仓库都行。我只看统计——改了哪些文件、哪个分支最后没合回来——代码本身不出你的电脑。",
+      "options": [
+        {
+          "id": "point_repo",
+          "label": "指个代码目录给它"
+        },
+        {
+          "id": "tell_me",
+          "label": "我自己说说最近在忙什么"
+        },
+        {
+          "id": "not_now",
+          "label": "先不用"
+        }
+      ]
     }
   },
   "tick": {
     "nothing_to_say": "没什么可说的",
-    "too_soon": "刚说过，先歇着"
+    "too_soon": "刚说过，先歇着",
+    "already_asked": "已经问过他要资料了，等他回",
+    "asked_for_material": "问他要点能了解他的东西"
+  },
+  "tell": {
+    "thanks": "记下了。我先拿这个琢磨着。"
   }
 }

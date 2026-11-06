@@ -66,13 +66,19 @@ def build(
     due: list[dict[str, Any]],
     unanswered: list[dict[str, Any]],
     last_contact: datetime | None,
+    has_material: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
-    """A situation written from the twin's own record, or None when there is nothing to raise.
+    """What the twin would raise now, or None when there is nothing.
 
-    Returning None is the common case and the important one. A twin that always finds something
-    to say is a twin nobody believes, so the caller treats None as "stay quiet" rather than as
-    a failure, and the scheduler simply tries again later.
+    Two shapes come back. Most are a situation to judge (``kind`` absent) and go through the
+    ordinary pipeline. One is a request for material (``kind: "material"``), which is not a
+    judgment at all and must not be sealed as one: there is no claim in "please show me
+    something", and recording one would put a guess in the ledger that can never be settled.
+
+    Returning None is the common case and the important one. A twin that always finds
+    something to say is a twin nobody believes, so the caller treats None as "stay quiet"
+    rather than as a failure, and the scheduler simply tries again later.
     """
     now = now or _now()
     profile = twin.get("profile") or {}
@@ -125,9 +131,23 @@ def build(
             no_intervention=t("self.current_thing.no_intervention"),
         )
 
-    # ④ They skipped it. Then the first useful thing is to find out what it is — a twin that
-    #    knows someone's trade but not what they are stuck on cannot be specific about
-    #    anything yet, and asking is how that stops being true.
+    # ④ They skipped it and have given it nothing to look at. Then the thing to do is ask for
+    #    material, not manufacture a judgment out of a profile — a twin whose first act is to
+    #    pronounce on someone it knows nothing about is guessing, and the person can tell.
+    #    Asking is also the only move here that changes the situation.
+    if not has_material:
+        return {
+            "kind": "material",
+            "question": (
+                t("self.material.question_first", about=_about(profile))
+                if since <= 1
+                else t("self.material.question_later", days=since)
+            ),
+            "why": t("self.material.why"),
+            "options": t("self.material.options"),
+        }
+
+    # ⑤ They gave it something and still nothing has come of it, or they have gone quiet.
     if last_contact is None or since >= QUIET_AFTER_DAYS:
         return _situation(
             resident,
@@ -137,6 +157,10 @@ def build(
             no_intervention=t("self.nothing_yet.no_intervention"),
         )
     return None
+
+
+def _about(profile: dict[str, Any]) -> str:
+    return str(profile.get("about") or "").strip()
 
 
 def _situation(

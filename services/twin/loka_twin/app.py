@@ -799,6 +799,70 @@ def _run_pipeline(
 # ════════════════════════════════════ reading the record ═════════════════════════════════
 
 
+class Tell(BaseModel):
+    """What the person wants the twin to know. One box, their words."""
+
+    text: str
+
+
+@app.post("/v1/twins/{twin_id}/tell")
+def tell(twin_id: str, body: Tell) -> dict[str, Any]:
+    """Tell the twin what you are working on, after registration.
+
+    This is what the "I will just tell you" option on a request for material does. Until now
+    the only chance to say it was the third registration screen, which is skippable and often
+    skipped — and a twin whose only route to knowing anything was a screen the person clicked
+    past is one that stays useless for as long as they do not reinstall.
+
+    Overwrites rather than accumulates. When someone says what they are working on now, the
+    thing they said last month is not additional context, it is a wrong answer.
+    """
+    twin = _twin_or_404(twin_id)
+    text = body.text.strip()
+    if not text:
+        raise HTTPException(422, "nothing to tell")
+
+    profile = {**(twin.get("profile") or {}), "current_thing": text}
+    _store.update_profile(twin_id, profile, profiling.resident_context(profile))
+
+    # Answer any open request for material: they just answered it, in the most direct way.
+    for ask in _store.open_asks(twin_id):
+        if (ask.get("meta") or {}).get("kind") == "material":
+            _store.answer_ask(ask["ask_id"], text)
+
+    # Re-read them, but only while nothing is riding on the old reading. Someone who tells a
+    # twin on day one what they are actually working on should get a twin that is about that;
+    # someone who says it after fifty settled judgments should not have their record
+    # retrospectively moved into a different domain to make the question fit better. The
+    # record outranks the question once there is a record.
+    onto = _store.get_ontology(twin_id)
+    version = onto["version"] if onto else 0
+    rewrote = False
+    if onto is not None and growth.settled_total(_store.domain_stats(twin_id)) == 0:
+        extracted = profiling.extract_ontology(_backend, profile)
+        if extracted:
+            version = _store.put_ontology(
+                {
+                    "twin_id": twin_id, "state": "published",
+                    "roles": extracted["roles"], "rules": profiling.rules_for(extracted["roles"]),
+                    "permissions": onto["permissions"], "core": extracted["core"],
+                    "source": "model_from_tell",
+                }
+            )
+            rewrote = True
+
+    return {
+        "twin_id": twin_id,
+        "heard": profiling.heard(profile),
+        "reply": t("tell.thanks"),
+        "resident_context": profiling.resident_context(profile),
+        "ontology_version": version,
+        # True when what it is *for* changed because of this. The front end can show the new
+        # question back to them; silently changing what a twin judges would be worse.
+        "rewrote_ontology": rewrote,
+    }
+
+
 @app.post("/v1/twins/{twin_id}/tick")
 def tick(twin_id: str) -> dict[str, Any]:
     """Give the twin a chance to notice something on its own. Safe to call on a schedule.
@@ -831,16 +895,89 @@ def tick(twin_id: str) -> dict[str, Any]:
         (j["created_at"] for j in recent), default=None
     )
 
+    # Whether it has anything of this person's to look at yet. Without it the twin has only
+    # a profile, and pronouncing on someone from a profile is guessing — which they can tell.
+    grants = [g for g in _store.list_grants(twin_id) if not g.get("revoked_at")]
+    has_material = bool(grants) or bool((twin.get("profile") or {}).get("current_thing"))
+
     situation = selfcontext.build(
-        twin, core, due=due, unanswered=unanswered, last_contact=last_contact, now=now
+        twin, core, due=due, unanswered=unanswered, last_contact=last_contact,
+        has_material=has_material, now=now,
     )
     if situation is None:
         return {"twin_id": twin_id, "spoke": None,
                 "reason": t("tick.nothing_to_say"),
                 "stage": _stage_for(twin_id).as_dict()}
 
+    if situation.get("kind") == "material":
+        return _material_ask(twin_id, situation, now)
+
     return _run_pipeline(twin_id, situation["state_text"], situation["features"],
                          situation["trigger"])
+
+
+def _material_ask(twin_id: str, situation: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Ask for something to look at. Not a judgment, and deliberately not sealed as one.
+
+    There is no claim in "please show me something", so there is nothing to be right or wrong
+    about and nothing that could ever be settled. Sealing it would put a permanently open
+    commitment in the ledger and break the one number the whole record rests on — that nothing
+    comes due without a mark against it.
+
+    Asked once and then left alone until it is answered. A twin that asks for your files every
+    morning is not eager, it is a nag, and the person has already said no.
+    """
+    options = situation["options"]
+    existing = next(
+        (a for a in _store.open_asks(twin_id) if (a.get("meta") or {}).get("kind") == "material"),
+        None,
+    )
+    if existing is not None:
+        return {"twin_id": twin_id, "spoke": None, "reason": t("tick.already_asked"),
+                "material_ask": _public_ask(existing),
+                "stage": _stage_for(twin_id).as_dict()}
+
+    ask_id = f"ask_{uuid.uuid4().hex[:10]}"
+    _store.add_ask(
+        {
+            "ask_id": ask_id,
+            "twin_id": twin_id,
+            "judgment_id": None,
+            "question": situation["question"],
+            "options": [o["label"] for o in options],
+            "reason": situation["why"],
+            # The ids the front end acts on: one opens a directory picker, one opens a text
+            # box, one is a refusal. Carried separately from the labels so the copy can change
+            # without the client's behaviour changing with it.
+            "meta": {"kind": "material", "actions": [o["id"] for o in options]},
+            "created_at": now,
+        }
+    )
+    return {
+        "twin_id": twin_id,
+        "spoke": None,
+        "reason": t("tick.asked_for_material"),
+        "material_ask": {
+            "ask_id": ask_id,
+            "question": situation["question"],
+            "why": situation["why"],
+            "options": options,
+        },
+        "stage": _stage_for(twin_id).as_dict(),
+    }
+
+
+def _public_ask(ask: dict[str, Any]) -> dict[str, Any]:
+    meta = ask.get("meta") or {}
+    labels = ask.get("options") or []
+    actions = meta.get("actions") or []
+    return {
+        "ask_id": ask["ask_id"],
+        "question": ask["question"],
+        "why": ask.get("reason"),
+        "options": [{"id": a, "label": label}
+                    for a, label in zip(actions, labels, strict=False)],
+    }
 
 
 @app.get("/v1/twins/{twin_id}/today")

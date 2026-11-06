@@ -39,6 +39,8 @@ class Store(ABC):
     def get_twin(self, twin_id: str) -> Row | None: ...
     @abstractmethod
     def list_twins(self) -> list[Row]: ...
+    @abstractmethod
+    def update_profile(self, twin_id: str, profile: Row, resident_context: str) -> None: ...
 
     # grants ──────────────────────────────────────────────────────────────────────────────
     @abstractmethod
@@ -150,6 +152,13 @@ class MemoryStore(Store):
 
     def list_twins(self) -> list[Row]:
         return [dict(r) for r in self._twins.values()]
+
+    def update_profile(self, twin_id: str, profile: Row, resident_context: str) -> None:
+        row = self._twins.get(twin_id)
+        if row is None:
+            return
+        row["profile"] = dict(profile)
+        row["resident_context"] = resident_context
 
     # grants
     def set_grant(self, twin_id: str, scope: str, granted: bool) -> None:
@@ -443,6 +452,18 @@ class PostgresStore(Store):
                 row.get("timezone", "UTC"), row["cold_start_until"],
                 row.get("daily_speak_cap", 3), row.get("created_at", _now()),
             ),
+        )
+
+    def update_profile(self, twin_id: str, profile: Row, resident_context: str) -> None:
+        """Overwrite, not append.
+
+        The profile is what the twin is told about someone, and when they say something new
+        about what they are doing the old answer is simply wrong — keeping both and leaving
+        the model to reconcile them is how a context turns into a pile.
+        """
+        self._x(
+            "UPDATE twins SET profile=%s::jsonb, resident_context=%s WHERE twin_id=%s",
+            (self._j(profile), resident_context, twin_id),
         )
 
     def get_twin(self, twin_id: str) -> Row | None:

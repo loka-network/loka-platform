@@ -17,7 +17,6 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import pytest
 from fastapi.testclient import TestClient
 from loka_twin import composer, selfcontext
 from loka_twin.app import app
@@ -80,13 +79,16 @@ def test_who_they_are_travels_with_it() -> None:
     assert "合约审计" in got["state_text"], "the resident paragraph goes in as it always does"
 
 
-def test_when_they_skipped_it_the_twin_asks_for_it() -> None:
-    """A twin that knows someone's trade but not what they are stuck on cannot be specific
-    about anything yet, and asking is how that stops being true."""
-    got = _build(_twin(profile={}))
+def test_when_they_skipped_it_the_twin_asks_for_something_to_look_at() -> None:
+    """It does not manufacture a judgment out of a profile. Pronouncing on someone it knows
+    nothing about is guessing, the person can tell, and asking is the only move here that
+    changes the situation."""
+    got = _build(_twin(profile={"about": "做链上合约审计"}), has_material=False)
     assert got is not None
-    assert got["trigger"] == "nothing_to_go_on"
-    assert CORE["question"] in got["state_text"]
+    assert got["kind"] == "material"
+    assert "做链上合约审计" in got["question"]
+    assert [o["id"] for o in got["options"]] == ["point_repo", "tell_me", "not_now"]
+    assert "不出你的电脑" in got["why"], "it says what leaves the machine, because that is the ask"
 
 
 # ═══════════════════════════════ once there is a record ══════════════════════════════════
@@ -144,6 +146,15 @@ def test_long_silence_is_itself_worth_naming() -> None:
     assert got["trigger"] == "nothing_to_go_on"
 
 
+def test_asking_again_later_is_worded_differently() -> None:
+    """"We have just met" stops being true, and a twin repeating it sounds like it is not
+    paying attention."""
+    first = _build(_twin(profile={"about": "x"}, created_at=NOW), has_material=False)
+    later = _build(_twin(profile={"about": "x"}, created_at=NOW - timedelta(days=9)),
+                   last_contact=NOW - timedelta(days=9), has_material=False)
+    assert first and later and first["question"] != later["question"]
+
+
 # ════════════════════════════════════ end to end ═════════════════════════════════════════
 
 
@@ -170,9 +181,87 @@ def test_tick_on_an_unknown_twin_is_a_404() -> None:
     assert client.post("/v1/twins/twin_nope/tick").status_code == 404
 
 
-@pytest.mark.parametrize("skipped", [True, False])
-def test_tick_works_whether_or_not_they_filled_the_third_screen(skipped: bool) -> None:
-    payload = {k: v for k, v in REGISTRATION.items()
-               if not (skipped and k == "current_thing")}
+def test_a_twin_told_nothing_asks_for_something_rather_than_guessing() -> None:
+    """Screen three is skippable and often skipped. This is what happens then."""
+    payload = {k: v for k, v in REGISTRATION.items() if k != "current_thing"}
     twin_id = client.post("/v1/twins", json=payload).json()["twin_id"]
-    assert client.post(f"/v1/twins/{twin_id}/tick").json()["spoke"] is not None
+
+    body = client.post(f"/v1/twins/{twin_id}/tick").json()
+    assert body["spoke"] is None, "there is no claim in asking to be shown something"
+    ask = body["material_ask"]
+    assert ask["question"] and ask["why"]
+    assert [o["id"] for o in ask["options"]] == ["point_repo", "tell_me", "not_now"]
+
+    # Nothing was sealed: a request is not a commitment, and an unsettleable row in the
+    # ledger would break the one number the whole record rests on.
+    assert client.get(f"/v1/twins/{twin_id}/record").json()["overdue_unsettled"] == 0
+    assert client.get(f"/v1/twins/{twin_id}/today").json()["thought_but_held"] == 0
+
+
+def test_it_asks_for_material_once_and_then_waits() -> None:
+    """A twin that asks for your files every morning is not eager, it is a nag."""
+    payload = {k: v for k, v in REGISTRATION.items() if k != "current_thing"}
+    twin_id = client.post("/v1/twins", json=payload).json()["twin_id"]
+
+    first = client.post(f"/v1/twins/{twin_id}/tick").json()
+    second = client.post(f"/v1/twins/{twin_id}/tick").json()
+    assert second["material_ask"]["ask_id"] == first["material_ask"]["ask_id"]
+    assert len(client.get(f"/v1/twins/{twin_id}/asks").json()["asks"]) == 1
+
+
+def test_telling_it_something_answers_the_request_and_changes_what_it_sees() -> None:
+    payload = {k: v for k, v in REGISTRATION.items() if k != "current_thing"}
+    twin_id = client.post("/v1/twins", json=payload).json()["twin_id"]
+    client.post(f"/v1/twins/{twin_id}/tick")
+
+    told = client.post(f"/v1/twins/{twin_id}/tell",
+                       json={"text": "有个仓位浮亏 40%，不知道该割还是该扛"})
+    assert told.status_code == 200
+    assert "浮亏 40%" in told.json()["resident_context"]
+    assert client.get(f"/v1/twins/{twin_id}/asks").json()["asks"] == [], "the request is answered"
+
+    # And now it has something concrete to judge instead of something to ask for.
+    after = client.post(f"/v1/twins/{twin_id}/tick").json()
+    assert after.get("material_ask") is None
+    assert after["spoke"] is not None
+
+
+def test_telling_it_nothing_is_rejected() -> None:
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    assert client.post(f"/v1/twins/{twin_id}/tell", json={"text": "   "}).status_code == 422
+
+
+def test_telling_it_early_changes_what_it_is_for() -> None:
+    """Day one, nothing riding on the old reading, so the question follows what they said."""
+    payload = {k: v for k, v in REGISTRATION.items() if k != "current_thing"}
+    twin_id = client.post("/v1/twins", json=payload).json()["twin_id"]
+    before = client.get(f"/v1/twins/{twin_id}/ontology").json()["core"]["question"]
+
+    told = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "仓位浮亏 40%，该割还是该扛"})
+    after = client.get(f"/v1/twins/{twin_id}/ontology").json()["core"]["question"]
+    # Under the stub no extraction happens, so this holds either way: the question may change,
+    # and if it does the caller is told so rather than it moving underneath them.
+    assert told.json()["rewrote_ontology"] is (after != before)
+
+
+def test_telling_it_late_leaves_the_record_alone() -> None:
+    """Once there are settled judgments the record outranks the question. Re-reading them
+    would move that record into a different domain to make a better-fitting question, which
+    is how a standing in something becomes a standing in nothing."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    judgment_id = client.post(
+        "/v1/contexts",
+        json={"twin_id": twin_id, "state_text": "他又在看盘", "features": {}},
+    ).json()["judgment_id"]
+    client.post(f"/v1/judgments/{judgment_id}/settle",
+                json={"correct": True, "evidence": "后来割了"})
+
+    before = client.get(f"/v1/twins/{twin_id}/ontology").json()
+    told = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "换了件事，在写一个新合约"})
+    after = client.get(f"/v1/twins/{twin_id}/ontology").json()
+
+    assert told.json()["rewrote_ontology"] is False
+    assert after["core"] == before["core"]
+    assert after["version"] == before["version"]
+    # ...but it did take in what they said.
+    assert "新合约" in told.json()["resident_context"]
