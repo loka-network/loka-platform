@@ -84,11 +84,16 @@ services:
       dockerfile: infra/Dockerfile.twin
     ports:
       - "8100:8100"
+    # The model endpoint and its key live in infra/twin.env, which is deliberately not in the
+    # repository: a key that reaches git history has to be treated as burned even after the
+    # file is deleted. Copy twin.env.example and fill it in. The service starts without the
+    # file — the judge backend stays the stub and /health says so — so a missing key is a
+    # visible, named condition rather than a crash on the first judgment.
+    env_file:
+      - path: twin.env
+        required: false
     environment:
       LOKA_TWIN_DSN: "postgresql://loka:loka@postgres:5432/loka"
-      # LOKA_LLM_BASE_URL:   "http://模型机:8000/v1"
-      # LOKA_LLM_MODEL_JUDGE: "Qwen3-4B"
-      # LOKA_LLM_API_KEY:    "EMPTY"
       # Carried on every judgment; nothing is broadcast in v1.
       LOKA_NOSTR_RELAYS: "wss://relay.damus.io,wss://nos.lol"
     depends_on:

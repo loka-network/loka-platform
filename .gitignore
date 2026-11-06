@@ -40,3 +40,6 @@ examples/olist_raw/
 # Step 1 output, ~31MB. What the repository carries is the step 2 cut,
 # examples/supply_sample, which is committed.
 examples/supply_full/
+
+# The twin backend's model endpoint and key. Copy infra/twin.env.example to create it.
+infra/twin.env
