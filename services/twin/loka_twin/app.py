@@ -939,6 +939,8 @@ def tick(twin_id: str) -> dict[str, Any]:
     if situation.get("kind") == "material":
         return _material_ask(twin_id, situation, now)
 
+    _promotion_ask(twin_id, now)
+
     return _run_pipeline(twin_id, situation["state_text"], situation["features"],
                          situation["trigger"])
 
@@ -992,6 +994,51 @@ def _material_ask(twin_id: str, situation: dict[str, Any], now: datetime) -> dic
         },
         "stage": _stage_for(twin_id).as_dict(),
     }
+
+
+def _promotion_ask(twin_id: str, now: datetime) -> None:
+    """Raise "shall I write this down?" as an ask, like everything else it wants from them.
+
+    It used to be a separate field on a separate screen with its own answer endpoint, which
+    made four different ways for the twin to want something and four places to look for them.
+    There is one: it goes in the thread, and the one answer endpoint resolves it.
+    """
+    open_now = {a["question"] for a in _store.open_asks(twin_id)}
+    for promotion in settler.promotions(_store, twin_id):
+        if promotion["question"] in open_now:
+            continue
+        _store.add_ask(
+            {
+                "ask_id": f"ask_{uuid.uuid4().hex[:10]}",
+                "twin_id": twin_id,
+                "judgment_id": None,
+                "question": promotion["question"],
+                "options": t("emergent.options"),
+                "reason": t("emergent.reason", count=promotion["hit_count"]),
+                "meta": {"kind": "promotion", "option_text": promotion["option_text"]},
+                "created_at": now,
+            }
+        )
+        return          # one at a time; a queue of them is a settings screen in disguise
+
+
+def _accept_role(twin_id: str, option_text: str) -> int | None:
+    """Write the new role into a new ontology version. The only path by which one grows."""
+    row = _store.get_ontology(twin_id)
+    if row is None:
+        return None
+    role_id = f"user_{uuid.uuid4().hex[:6]}"
+    roles = [*row["roles"], {"id": role_id, "label": option_text, "stance": option_text,
+                             "loud_when": "", "user_edited": True}]
+    version = _store.put_ontology(
+        {
+            "twin_id": twin_id, "state": "published", "roles": roles, "rules": row["rules"],
+            "permissions": row["permissions"], "core": row.get("core"),
+            "source": "user_edited",
+        }
+    )
+    _store.resolve_emergent(twin_id, option_text, role_id)
+    return version
 
 
 def _public_ask(ask: dict[str, Any]) -> dict[str, Any]:
@@ -1066,34 +1113,11 @@ def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
 
     items.sort(key=lambda row: str(row["at"]))
     held = _held_only(_store.list_judgments(twin_id, since=_day_start(_now()), spoke=False))
-    return {
-        "twin_id": twin_id,
-        "messages": items[-limit:],
-        # The line under the thread. Not a message: it is the shape of everything it decided
-        # not to say today, and it is the only way that restraint is visible at all.
-        "held_today": len(held),
-        "stage": _stage_for(twin_id).as_dict(),
-    }
 
-
-@app.get("/v1/twins/{twin_id}/today")
-def today(twin_id: str) -> dict[str, Any]:
-    """The main screen: what it said, and how much it held back.
-
-    The held-back count is not a debug statistic. A twin that said one thing looks like a
-    notification; a twin that thought forty-eight times and said one looks like someone with
-    judgment, and the difference between those two products is this number being visible.
-    """
-    _twin_or_404(twin_id)
-    now = _now()
-    since = _day_start(now)
-    spoken = _store.list_judgments(twin_id, since=since, spoke=True)
-    held = _held_only(_store.list_judgments(twin_id, since=since, spoke=False))
-
-    # What it swallowed because the user had asked not to be disturbed. Surfaced here, on the
-    # screen they open, rather than pushed when the window ends: someone who set quiet hours
-    # and then gets woken at nine has not been given quiet hours. One item, the best of them,
-    # because a backlog of four is the notification pile this product exists not to be.
+    # What it swallowed because they had asked not to be disturbed. Shown at the top of the
+    # thread when they next open it rather than pushed when the window ends: someone who set
+    # quiet hours and is then woken at nine has not been given quiet hours. One line, naming
+    # the best of it, because a backlog of four is the notification pile this is not.
     muted = [j for j in held if j.get("silence_reason") == t("tone.quiet_hours")]
     while_away = None
     if muted:
@@ -1104,29 +1128,18 @@ def today(twin_id: str) -> dict[str, Any]:
             "judgment_id": best["judgment_id"],
             "conclusion": best["conclusion"],
             "confidence": best["confidence"],
-            "at": best["created_at"],
         }
+
     return {
         "twin_id": twin_id,
-        "date": since.date().isoformat(),
-        "said": [
-            {
-                "judgment_id": j["judgment_id"],
-                "at": j["created_at"],
-                "tone": j["tone"],
-                "text": j["utterance_text"],
-                "confidence": j["confidence"],
-                "confidence_state": j["confidence_state"],
-                "due_at": j["due_at"],
-                "seal_hash": j["seal_hash"],
-            }
-            for j in spoken
-        ],
-        "thought_but_held": len(held),
+        "messages": items[-limit:],
         "while_you_were_away": while_away,
-        "open_asks": _store.open_asks(twin_id),
-        "pending_roles": settler.promotions(_store, twin_id),
+        # The line under the thread. Not a message: it is the shape of everything it decided
+        # not to say today, and it is the only way that restraint is visible at all.
+        "held_today": len(held),
+        "stage": _stage_for(twin_id).as_dict(),
     }
+
 
 
 @app.get("/v1/twins/{twin_id}/thoughts")
@@ -1317,11 +1330,6 @@ def settle_run(twin_id: str) -> dict[str, Any]:
 # ═══════════════════════════════════════ asks ════════════════════════════════════════════
 
 
-@app.get("/v1/twins/{twin_id}/asks")
-def asks(twin_id: str) -> dict[str, Any]:
-    _twin_or_404(twin_id)
-    return {"twin_id": twin_id, "asks": _store.open_asks(twin_id)}
-
 
 @app.post("/v1/asks/{ask_id}/answer")
 def answer_ask(ask_id: str, body: AnswerAsk) -> dict[str, Any]:
@@ -1358,36 +1366,22 @@ def answer_ask(ask_id: str, body: AnswerAsk) -> dict[str, Any]:
                            guess=meta["model_choice"]),
                 settled_by="user",
             )
-    return {"ask": row, "settlement": settlement, "stage": _stage_for(row["twin_id"]).as_dict()}
+    # An ask about writing a new role down resolves the ontology rather than the ledger.
+    ontology_version = None
+    if meta.get("kind") == "promotion":
+        if body.answer == t("emergent.accept"):
+            ontology_version = _accept_role(row["twin_id"], meta["option_text"])
+        else:
+            _store.resolve_emergent(row["twin_id"], meta["option_text"], None)
+
+    return {
+        "ask": row,
+        "settlement": settlement,
+        "ontology_version": ontology_version,
+        "stage": _stage_for(row["twin_id"]).as_dict(),
+    }
 
 
-@app.post("/v1/twins/{twin_id}/roles/resolve")
-def resolve_role(twin_id: str, body: ResolveRole) -> dict[str, Any]:
-    """Accept or decline a role the twin noticed it kept needing.
-
-    Accepting writes a new ontology version, so the next question composed for this person has
-    one more option in it. This is the only path by which an ontology grows, and the user
-    experienced it as agreeing with a sentence.
-    """
-    _twin_or_404(twin_id)
-    if body.role_id is None:
-        _store.resolve_emergent(twin_id, body.option_text, None)
-        return {"twin_id": twin_id, "declined": body.option_text}
-
-    row = _store.get_ontology(twin_id)
-    if row is None:
-        raise HTTPException(409, "twin has no published ontology")
-    roles = [*row["roles"], {"id": body.role_id, "label": body.option_text,
-                             "stance": body.option_text, "loud_when": "", "user_edited": True}]
-    version = _store.put_ontology(
-        {
-            "twin_id": twin_id, "state": "published", "roles": roles, "rules": row["rules"],
-            "permissions": row["permissions"], "core": row.get("core"),
-            "source": "user_edited",
-        }
-    )
-    _store.resolve_emergent(twin_id, body.option_text, body.role_id)
-    return {"twin_id": twin_id, "ontology_version": version, "added_role": body.role_id}
 
 
 # ═══════════════════════════════════════ usage ═══════════════════════════════════════════

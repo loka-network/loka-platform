@@ -323,6 +323,26 @@ def _capture_context_text() -> Iterator[list[str]]:
         backend.judge = original  # type: ignore[method-assign]
 
 
+def _store_for_tests() -> Any:
+    """The service's own store. Used only to plant the counts a promotion needs, which would
+    otherwise take five judgments the model happened to answer the same way."""
+    import importlib
+
+    return importlib.import_module("loka_twin.app")._store
+
+
+def _open_asks(twin_id: str) -> list[dict[str, Any]]:
+    """Everything the twin is waiting on an answer for, read off the thread.
+
+    There is no separate endpoint for this any more and that is the point: anything it wants
+    from the person is an ask, asks live in the conversation, and one endpoint answers them.
+    """
+    return [
+        m for m in client.get(f"/v1/twins/{twin_id}/messages").json()["messages"]
+        if m["kind"] == "asked_by_twin" and not m["answer"]
+    ]
+
+
 @contextmanager
 def _quiet_all_day() -> Iterator[None]:
     """A model that reads the sentence as "never, at any hour"."""
@@ -465,15 +485,15 @@ def test_questions_carry_the_ontology_row_that_produced_them() -> None:
     assert "bank" in sources
 
 
-def test_today_shows_what_was_held_back() -> None:
+def test_the_thread_shows_what_was_held_back() -> None:
     twin_id = _make_twin(daily_speak_cap=0)
     for _ in range(3):
         client.post(
             "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
         )
-    body = client.get(f"/v1/twins/{twin_id}/today").json()
-    assert body["said"] == []
-    assert body["thought_but_held"] == 3
+    body = client.get(f"/v1/twins/{twin_id}/messages").json()
+    assert [m for m in body["messages"] if m["kind"] == "said_by_twin"] == []
+    assert body["held_today"] == 3
 
     thoughts = client.get(f"/v1/twins/{twin_id}/thoughts").json()
     assert thoughts["count"] == 3
@@ -523,12 +543,13 @@ def test_a_new_twin_asks_on_day_one_and_grows_out_of_it() -> None:
     assert ask["question"] == t("roles_question.asked_as")
     assert ask["question"] != t("roles_question.text")
 
-    # One context, one row on the main screen. Two judgments were sealed — the prediction and
-    # the guess behind the ask — and the learning one must not also appear as a thought it
+    # One context, one row in the thread. Two judgments were sealed — the prediction and the
+    # guess behind the ask — and the learning one must not also be counted as something it
     # held back, or "today I thought 47 times" counts the same moment twice.
-    today = client.get(f"/v1/twins/{twin_id}/today").json()
-    assert len(today["open_asks"]) == 1
-    assert len(today["said"]) + today["thought_but_held"] == 1
+    thread = client.get(f"/v1/twins/{twin_id}/messages").json()
+    assert len(_open_asks(twin_id)) == 1
+    said = [m for m in thread["messages"] if m["kind"] == "said_by_twin"]
+    assert len(said) + thread["held_today"] == 1
 
     answered = client.post(f"/v1/asks/{ask['ask_id']}/answer", json={"answer": ask["options"][0]})
     body = answered.json()
@@ -671,24 +692,46 @@ def test_granting_is_separate_from_registering() -> None:
 
 
 def test_a_role_the_model_keeps_inventing_can_be_written_into_the_ontology() -> None:
+    """The only interaction in this product that edits an ontology, and the person experiences
+    it as agreeing with a sentence. It arrives as an ask in the thread like everything else the
+    twin wants, and the one answer endpoint resolves it."""
     twin_id = _make_twin()
     before = len(client.get(f"/v1/twins/{twin_id}/ontology").json()["roles"])
-    body = client.post(
-        f"/v1/twins/{twin_id}/roles/resolve",
-        json={"option_text": "怕承认自己错了", "role_id": "afraid"},
-    ).json()
-    after = client.get(f"/v1/twins/{twin_id}/ontology").json()
-    assert after["version"] == body["ontology_version"]
-    assert len(after["roles"]) == before + 1
-    assert after["source"] == "user_edited"
 
-    # ...and the next question composed for this person now offers it.
+    option = "怕承认自己错了"
+    for _ in range(settler.PROMOTE_AFTER):
+        _store_for_tests().bump_emergent(twin_id, option)
+    client.post(f"/v1/twins/{twin_id}/tick")
+
+    ask = next(a for a in _open_asks(twin_id) if option in a["text"])
+    answered = client.post(f"/v1/asks/{ask['ask_id']}/answer",
+                           json={"answer": "记下来吧"}).json()
+
+    after = client.get(f"/v1/twins/{twin_id}/ontology").json()
+    assert answered["ontology_version"] == after["version"]
+    assert len(after["roles"]) == before + 1
+    assert any(r["label"] == option for r in after["roles"])
+
+    # ...and the next question composed for this person has it in.
     judged = client.post(
         "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
     ).json()
     why = next(q for q in judged["questions"] if q["id"] == "why")
-    assert "怕承认自己错了" in why["options"]
+    assert option in why["options"]
 
+
+def test_declining_a_role_stops_it_being_offered_again() -> None:
+    twin_id = _make_twin()
+    option = "怕承认自己错了"
+    for _ in range(settler.PROMOTE_AFTER):
+        _store_for_tests().bump_emergent(twin_id, option)
+    client.post(f"/v1/twins/{twin_id}/tick")
+
+    ask = next(a for a in _open_asks(twin_id) if option in a["text"])
+    client.post(f"/v1/asks/{ask['ask_id']}/answer", json={"answer": "不是我"})
+
+    assert client.post(f"/v1/twins/{twin_id}/tick") is not None
+    assert not any(option in a["text"] for a in _open_asks(twin_id))
 
 def test_every_call_is_metered() -> None:
     twin_id = _make_twin()
@@ -818,9 +861,9 @@ def test_what_it_swallowed_overnight_waits_on_the_screen() -> None:
         assert body["silence_reason"] == t("tone.quiet_hours")
         assert len(body["seal_hash"]) == 64      # sealed all the same
 
-    today = client.get(f"/v1/twins/{twin_id}/today").json()
-    assert today["said"] == []
-    away = today["while_you_were_away"]
+    thread = client.get(f"/v1/twins/{twin_id}/messages").json()
+    assert [m for m in thread["messages"] if m["kind"] == "said_by_twin"] == []
+    away = thread["while_you_were_away"]
     assert away and away["count"] == 2
     assert away["judgment_id"] and away["conclusion"]
 

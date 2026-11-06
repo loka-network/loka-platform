@@ -20,6 +20,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 from loka_twin import composer, selfcontext
 from loka_twin.app import app
+from test_twin import _open_asks
 
 client = TestClient(app)
 
@@ -195,7 +196,7 @@ def test_a_twin_told_nothing_asks_for_something_rather_than_guessing() -> None:
     # Nothing was sealed: a request is not a commitment, and an unsettleable row in the
     # ledger would break the one number the whole record rests on.
     assert client.get(f"/v1/twins/{twin_id}/record").json()["overdue_unsettled"] == 0
-    assert client.get(f"/v1/twins/{twin_id}/today").json()["thought_but_held"] == 0
+    assert client.get(f"/v1/twins/{twin_id}/messages").json()["held_today"] == 0
 
 
 def test_it_asks_for_material_once_and_then_waits() -> None:
@@ -206,7 +207,7 @@ def test_it_asks_for_material_once_and_then_waits() -> None:
     first = client.post(f"/v1/twins/{twin_id}/tick").json()
     second = client.post(f"/v1/twins/{twin_id}/tick").json()
     assert second["material_ask"]["ask_id"] == first["material_ask"]["ask_id"]
-    assert len(client.get(f"/v1/twins/{twin_id}/asks").json()["asks"]) == 1
+    assert len(_open_asks(twin_id)) == 1
 
 
 def test_telling_it_something_answers_the_request_and_changes_what_it_sees() -> None:
@@ -220,9 +221,8 @@ def test_telling_it_something_answers_the_request_and_changes_what_it_sees() -> 
     body = told.json()
     assert "浮亏 40%" in body["resident_context"]
 
-    open_kinds = [(a.get("meta") or {}).get("kind")
-                  for a in client.get(f"/v1/twins/{twin_id}/asks").json()["asks"]]
-    assert "material" not in open_kinds, "the request for material is answered"
+    open_texts = [a["text"] for a in _open_asks(twin_id)]
+    assert not any("能给我看点东西吗" in q for q in open_texts), "the request is answered"
 
     # It answered rather than acknowledging. Being told something and replying "noted" is a
     # receipt, not a conversation, and the gates that keep it from interrupting are about
@@ -327,7 +327,7 @@ def test_it_does_not_ask_the_same_question_twice() -> None:
     for _ in range(3):
         client.post(f"/v1/twins/{twin_id}/tell", json={"text": "又跌了点"})
 
-    questions = [a["question"] for a in client.get(f"/v1/twins/{twin_id}/asks").json()["asks"]]
+    questions = [a["text"] for a in _open_asks(twin_id)]
     assert len(questions) == len(set(questions))
 
 

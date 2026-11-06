@@ -113,7 +113,14 @@
     "held_back_note": "它憋着没说、但后来证明说对了的次数。这个数一直涨，说明门槛调高了。"
   },
   "emergent": {
-    "question": "我发现你身上还有一个我之前没数到的劲儿：「{option}」。要记下来吗？"
+    "question": "我发现你身上还有一个我之前没数到的劲儿：「{option}」。要记下来吗？",
+    "options": [
+      "记下来吧",
+      "不是我",
+      "说不清"
+    ],
+    "accept": "记下来吧",
+    "reason": "这个说法你已经认了 {count} 次了"
   },
   "permissions": {
     "may_request": [
