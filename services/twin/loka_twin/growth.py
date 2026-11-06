@@ -7,10 +7,10 @@ the period when a twin has the most to learn and the cheapest way to learn it �
 Growth is therefore continuous and never finishes. There is no graduation day and no flag that
 flips. What changes with the stage is *how the twin talks*, never whether it talks:
 
-    0  刚认识   fewer than ENOUGH_TO_SPEAK settlements   asks; does not assert
-    1  有点谱   up to ENOUGH_TO_TRUST                    speaks, every sentence hedged
-    2  站得住   enough settlements and a usable curve    speaks plainly
-    3  够格     the advising threshold                   can be quoted to someone else
+    0  fewer than ENOUGH_TO_SPEAK settlements   asks; does not assert
+    1  up to ENOUGH_TO_TRUST                    speaks, every sentence hedged
+    2  enough settlements and a usable curve    speaks plainly
+    3  the advising threshold                   can be quoted to someone else
 
 The stage comes from evidence, not from the calendar. Days elapsed would be the wrong measure
 in both directions: someone who feeds it fifty situations a day has taught it more in three days
@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from .judge import MIN_CALIBRATION_SAMPLES
+from .text import t
 
 #: Below this it has not been right or wrong often enough for a claim to mean anything, so it
 #: asks instead of claiming. Deliberately low: five settled guesses is a few days, not a phase.
@@ -58,6 +59,19 @@ class Stage:
         return asdict(self)
 
 
+def _stage(level: int, *, can_assert: bool, can_advise_others: bool, **fields: Any) -> Stage:
+    """A stage, with its wording taken from the locale bundle rather than written here."""
+    copy = t(f"stage.{level}")
+    return Stage(
+        level=level,
+        name=copy["name"],
+        can_assert=can_assert,
+        can_advise_others=can_advise_others,
+        says=copy["says"],
+        next_step=copy["next_step"].format(**fields) if fields else copy["next_step"],
+    )
+
+
 def stage_of(settled: int, ece: float | None) -> Stage:
     """The stage, from settled count and calibration error alone.
 
@@ -66,41 +80,15 @@ def stage_of(settled: int, ece: float | None) -> Stage:
     otherwise would hold it silent for the wrong reason.
     """
     if settled >= ENOUGH_TO_ADVISE and ece is not None and ece <= MAX_ECE_TO_ADVISE:
-        return Stage(
-            level=3,
-            name="够格",
-            can_assert=True,
-            can_advise_others=True,
-            says="正常说，而且它的战绩可以给别人看",
-            next_step="保持住——准确率掉下来会退回上一级",
-        )
+        return _stage(3, can_assert=True, can_advise_others=True)
     if settled >= ENOUGH_TO_TRUST and ece is not None and ece <= MAX_ECE_TO_STAND:
-        return Stage(
-            level=2,
-            name="站得住",
-            can_assert=True,
-            can_advise_others=False,
-            says="正常说话，不再每句都提醒你它在学",
-            next_step=f"再对账 {max(0, ENOUGH_TO_ADVISE - settled)} 条，"
-                      f"把误差压到 {MAX_ECE_TO_ADVISE}，就能给别人当参考",
-        )
+        return _stage(2, can_assert=True, can_advise_others=False,
+                      n=max(0, ENOUGH_TO_ADVISE - settled), ece=MAX_ECE_TO_ADVISE)
     if settled >= ENOUGH_TO_SPEAK:
-        return Stage(
-            level=1,
-            name="有点谱",
-            can_assert=True,
-            can_advise_others=False,
-            says="敢下判断了，但每句都会说明它还在学",
-            next_step=f"再对账 {max(0, ENOUGH_TO_TRUST - settled)} 条，它就不用每次都提醒你了",
-        )
-    return Stage(
-        level=0,
-        name="刚认识",
-        can_assert=False,
-        can_advise_others=False,
-        says="它只问，不下判断——你回答一次，它就学一次",
-        next_step=f"再对账 {max(0, ENOUGH_TO_SPEAK - settled)} 条，它就敢开口下判断了",
-    )
+        return _stage(1, can_assert=True, can_advise_others=False,
+                      n=max(0, ENOUGH_TO_TRUST - settled))
+    return _stage(0, can_assert=False, can_advise_others=False,
+                  n=max(0, ENOUGH_TO_SPEAK - settled))
 
 
 def settled_total(stats: list[dict[str, Any]]) -> int:

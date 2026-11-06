@@ -33,6 +33,8 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from .text import t
+
 Tone = Literal["assert", "ask", "silent"]
 
 #: Say it outright only above this. Set where it is because an assertion that turns out wrong
@@ -102,17 +104,18 @@ def decide_tone(
         # thing people ask for, and it should read back as their own choice rather than as the
         # twin having run out of turns.
         if daily_cap <= 0:
-            return "silent", "你把它设成了只记录、不出声"
-        return "silent", f"今天已经打扰你 {spoken_today} 次了，这条留着"
+            return "silent", t("tone.cap_zero")
+        return "silent", t("tone.cap_reached", spoken=spoken_today)
     if worth_speaking < 0.5:
-        return "silent", "就算说对了，也不值得打断你"
+        return "silent", t("tone.not_worth")
 
     margin = 0.0 if calibrated else LOCALE_MARGIN
     if confidence >= SPEAK_DIRECT + margin:
-        return ("assert", "有把握") if can_assert else ("ask", "还太新，再有把握也先问着")
+        return (("assert", t("tone.confident")) if can_assert
+                else ("ask", t("tone.too_new")))
     if confidence >= SPEAK_AS_QUESTION + margin:
-        return "ask", "有点把握，但不够直接说"
-    return "silent", "把握不够"
+        return "ask", t("tone.unsure")
+    return "silent", t("tone.below_bar")
 
 
 def utterance(
@@ -134,35 +137,39 @@ def utterance(
     """
     parts: list[str] = []
     if rule_text:
-        parts.append(f"按你自己定的规矩——{rule_text}。")
+        parts.append(t("utterance.by_your_own_rule", rule=rule_text))
 
     tenths = int(round(confidence * 10))
-    stake = f"我押{'十九八七六五四三二一'[10 - tenths] if 1 <= tenths <= 10 else ''}成"
-    if tone == "assert":
-        parts.append(f"{conclusion}。{stake}。")
-    else:
-        parts.append(f"{conclusion}，是吗？{stake}。")
+    digits = t("utterance.tenths_digits")
+    stake = t("utterance.stake", tenths=digits[10 - tenths] if 1 <= tenths <= 10 else "")
+    parts.append(t(f"utterance.{tone}", conclusion=conclusion, stake=stake))
 
     if basis:
-        parts.append(f"依据是{basis}。")
-    parts.append(f"{due_at.strftime('%m 月 %d 日')}到期，到时候你打我脸。")
+        parts.append(t("utterance.basis", basis=basis))
+    parts.append(t("utterance.due", date=due_at.strftime(t("utterance.date_format"))))
     if not calibrated:
-        parts.append("（我还在学怎么估自己的把握，这个数先别太当真。）")
+        parts.append(t("utterance.uncalibrated"))
     return "".join(parts)
 
 
 def horizon(results: dict[str, Any], default_days: int = DEFAULT_HORIZON_DAYS) -> datetime:
     """When this guess comes due, taken from the model's own answer about how long it needs."""
     answer = (results.get("horizon") or {}).get("selected")
-    days = {"今天": 1, "本周": 7, "这个月": 30, "更久": 90}.get(str(answer), default_days)
+    # Positional: the option list and the spans it stands for are the same four, in order, so
+    # a translated bundle does not also have to restate the arithmetic.
+    spans = dict(zip(t("bank.horizon.options"), (1, 7, 30, 90), strict=True))
+    days = spans.get(str(answer), default_days)
     return _now() + timedelta(days=days)
 
 
 def worth_score(results: dict[str, Any]) -> float:
     """Expected value of interrupting, from the ordered ``worth`` question.
 
-    Read as the mass above "一般" rather than as an argmax: a judgment split evenly between
-    "值" and "非常值" is worth acting on, and an argmax over four levels would call it a tie.
+    Read as the mass in the top two levels rather than as an argmax: a judgment split evenly
+    between "worth it" and "very much worth it" is worth acting on, and an argmax over four
+    levels would call that a tie and pick one of them at random.
     """
     probs = (results.get("worth") or {}).get("probabilities") or {}
-    return float(probs.get("值", 0.0)) + float(probs.get("非常值", 0.0))
+    # The top two levels of the ordered scale, taken by position for the same reason.
+    top_two = t("bank.worth.levels")[-2:]
+    return sum(float(probs.get(level, 0.0)) for level in top_two)

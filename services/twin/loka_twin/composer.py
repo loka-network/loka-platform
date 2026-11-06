@@ -26,11 +26,20 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from .text import t
+
 Source = Literal["roles", "rule", "bank", "model"]
 
-#: The option every closed question ends with. Named in the person's own register rather than
-#: as "abstain", because this string is shown to the user when the twin explains its reasoning.
-ABSTAIN = "说不清"
+#: The option every closed question ends with. Worded in the person's own register rather than
+#: as "abstain", because this string is shown to the user when the twin explains its reasoning,
+#: which is also why it lives in the locale bundle and not here.
+ABSTAIN: str = t("abstain")
+
+#: The two sides of a rule's own yes/no question. Also content: a rule asks "has this been
+#: going on for more than a fortnight", and the answer has to be worded in the language the
+#: question was.
+YES: str = t("yes_no.yes")
+NO: str = t("yes_no.no")
 
 #: Source ② — the product's own questions. The same for every user and deliberately not in the
 #: ontology: these are how the system decides whether to speak at all, and a user who could
@@ -41,13 +50,7 @@ ABSTAIN = "说不清"
 #: record filed under someone else's domain cannot be read back as a standing in anything.
 #: ``conclusion`` is the sentence for the ``no`` answer, because the uncomfortable half is the
 #: half worth interrupting someone over.
-DEFAULT_CORE: dict[str, str] = {
-    "domain": "判断一件事会不会白做",
-    "question": "这件事做完会被用上吗？",
-    "yes": "会",
-    "no": "不会",
-    "conclusion": "这件事做完不会被用上",
-}
+DEFAULT_CORE: dict[str, str] = dict(t("core"))
 
 
 def core_of(ontology: dict[str, Any]) -> dict[str, str]:
@@ -56,29 +59,17 @@ def core_of(ontology: dict[str, Any]) -> dict[str, str]:
 
 
 BANK: dict[str, dict[str, Any]] = {
-    "worth": {
-        "type": "score",
-        "text": "现在打断他，值不值得？",
-        # An ordered scale run through the Choice decoder, which is what the model will have
-        # first. The order is carried here so that a later ordinal head can use it without the
-        # stored questions changing shape.
-        "levels": ["不值", "一般", "值", "非常值"],
-    },
-    "horizon": {
-        "type": "choice",
-        "text": "多久能看出结果？",
-        "options": ["今天", "本周", "这个月", "更久"],
-    },
+    # An ordered scale run through the Choice decoder, which is what the model will have
+    # first. The order is carried so that a later ordinal head can use it without the stored
+    # questions changing shape.
+    "worth": {"type": "score", **t("bank.worth")},
+    "horizon": {"type": "choice", **t("bank.horizon")},
 }
 
 #: Source ③ — questions with no enumerable options, answered in two passes: the model proposes
 #: candidates, then chooses among its own. The Hybrid mode of the model design.
 OPEN: dict[str, dict[str, Any]] = {
-    "avoiding": {
-        "type": "open_choice",
-        "text": "他在躲什么？",
-        "propose": "列出 3 到 5 个他可能在回避的事，每个不超过十个字。",
-    },
+    "avoiding": {"type": "open_choice", **t("open.avoiding")},
 }
 
 
@@ -90,8 +81,8 @@ def _role_options(roles: list[dict[str, Any]]) -> list[str]:
     """One option per role, worded as that role's position rather than as its name.
 
     A model asked to choose between "explorer" and "skeptic" is choosing between two labels it
-    has to interpret; asked to choose between "还有希望" and "觉得白费了" it is choosing between
-    two positions stated in the same terms as the context. The second is the question we mean.
+    has to interpret; asked to choose between two positions stated in the same terms as the
+    context it is choosing between things it can read. The second is the question we mean.
     """
     return [str(r.get("stance") or r.get("label") or r["id"]) for r in roles]
 
@@ -125,7 +116,7 @@ def compose(
                 id=f"rule_{rule['id']}",
                 type="choice",
                 text=text,
-                options=["是", "否", ABSTAIN],
+                options=[YES, NO, ABSTAIN],
                 source="rule",
                 from_=f"rule:{rule['id']}",
                 then=rule.get("then"),
@@ -140,12 +131,12 @@ def compose(
             Question(
                 id="why",
                 type="choice",
-                text="他为什么还在做这件事？",
+                text=t("roles_question.text"),
                 # The same question addressed to the person rather than about them. The model
                 # is told about someone in the third person because that is how the context
-                # reads; a learning ask puts this on screen, and "他为什么还在做这件事" shown
+                # reads; a learning ask puts this on screen, and the third-person wording shown
                 # to the person it is about is the system talking past them.
-                asked_as="你为什么还在做这件事？",
+                asked_as=t("roles_question.asked_as"),
                 options=[*_role_options(roles), ABSTAIN],
                 option_role_ids=[r["id"] for r in roles],
                 source="roles",
@@ -207,7 +198,7 @@ def domain_of(questions: list[Question], ontology: dict[str, Any]) -> str:
     for q in questions:
         if q["id"] == "useful":
             return core_of(ontology)["domain"]
-    return str(ontology.get("default_domain") or "一般判断")
+    return str(ontology.get("default_domain") or t("fallback_domain"))
 
 
 def conclusion_from(
@@ -230,7 +221,7 @@ def conclusion_from(
         if q.get("source") != "rule":
             continue
         rule_probs = (results.get(q["id"]) or {}).get("probabilities") or {}
-        if float(rule_probs.get("是", 0.0)) >= 0.75:
+        if float(rule_probs.get(YES, 0.0)) >= 0.75:
             triggered = str(q.get("from_", "")).removeprefix("rule:")
             break
 

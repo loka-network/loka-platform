@@ -30,8 +30,12 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from . import composer, growth, identity, judge as judging, profile as profiling, settler, speaker
+from . import composer, growth, identity, settler, speaker
+from . import judge as judging
+from . import profile as profiling
+from . import text as text_module
 from .store import Store, build_store
+from .text import t
 
 VERSION = "0.2.0"
 
@@ -49,7 +53,7 @@ LEARNING_ASKS_PER_DAY = 2
 #: Where a learning ask's guess is recorded. Separate from the prediction domains on purpose:
 #: reading someone's motive correctly today and predicting whether their work gets used in a
 #: month are different skills, and one calibration curve across both describes neither.
-LEARNING_DOMAIN = "读懂他当下的状态"
+LEARNING_DOMAIN: str = t("learning_ask.domain")
 
 app = FastAPI(
     title="Loka Twin Backend",
@@ -136,7 +140,7 @@ def _learning_ask(
             "conclusion": str(picked),
             "confidence": round(float(probs.get(picked, 0.0)), 4),
             "due_at": due_at.isoformat(),
-            "verify_by": "本人当场确认",
+            "verify_by": t("learning_ask.verify_by"),
             "created_at": now.isoformat(),
         }
         seal_hash, seal_salt = speaker.seal(sealed_payload)
@@ -170,7 +174,7 @@ def _learning_ask(
 
     ask_id = f"ask_{uuid.uuid4().hex[:10]}"
     asked = str(role_q.get("asked_as") or role_q["text"])
-    reason = "我还在学你，答一下我就记住了" if committed else "这次我真没看出来，你告诉我"
+    reason = t("learning_ask.reason_committed" if committed else "learning_ask.reason_abstained")
     _store.add_ask(
         {
             "ask_id": ask_id,
@@ -193,7 +197,7 @@ def _learning_ask(
         "question": asked,
         "options": list(role_q["options"]),
         "reason": reason,
-        # True when the model had a guess to be marked against. False means it said 说不清,
+        # True when the model had a guess to be marked against. False means it abstained,
         # so the answer teaches it something but settles nothing.
         "settles": committed,
     }
@@ -217,9 +221,9 @@ DEFAULT_ONTOLOGY: dict[str, Any] = {
     "permissions": {
         "can_read": ["~/work/**", "git", "calendar"],
         "cannot_do": profiling.OFF_LIMITS_DEFAULTS,
-        "must_ask": ["读 ~/work 之外的目录"],
+        "must_ask": t("permissions.must_ask"),
     },
-    "default_domain": "判断一件事会不会白做",
+    "default_domain": composer.DEFAULT_CORE["domain"],
 }
 
 
@@ -234,25 +238,27 @@ class CreateTwin(BaseModel):
     a smaller context, not a broken one.
     """
 
-    display_name: str = Field(..., description="用户给分身起的名字")
+    display_name: str = Field(..., description=t("api.display_name"))
 
-    # 屏 1 — who they are. Free text with chips, never a closed list: "ML researcher" covers
+    # Screen 1 — who they are. Free text with chips, never a closed list: "ML researcher" covers
     # LLM work, protein folding and neither, and the wrong box on screen one loses the user.
-    about: str | None = Field(None, description="在做什么，自由输入")
+    about: str | None = Field(None, description=t("api.about"))
     years_in_field: str | None = Field(
-        None, description=f"从业年限，建议取值 {profiling.YEARS_BANDS}"
+        None, description=t("api.years_in_field", bands=profiling.YEARS_BANDS)
     )
-    age_band: str | None = Field(None, description=f"年龄段，建议取值 {profiling.AGE_BANDS}")
-    background: str | None = Field(None, description="学历 / 专业，选填")
+    age_band: str | None = Field(
+        None, description=t("api.age_band", bands=profiling.AGE_BANDS)
+    )
+    background: str | None = Field(None, description=t("api.background"))
 
-    # 屏 2 — the four either/ors. ``{dilemma_id: option_id}``; see GET /v1/registration/form.
+    # Screen 2 — the four either/ors. ``{dilemma_id: option_id}``; see GET /v1/registration/form.
     dilemmas: dict[str, str] = Field(default_factory=dict)
 
-    # 屏 3 — what is hanging over them right now. Skippable, and skipping is the normal path:
+    # Screen 3 — what is hanging over them right now. Skippable, and skipping is the normal path:
     # the twin finds this out by watching, and asking twice would be worse than not asking.
     current_thing: str | None = None
 
-    # 屏 4 — what it may never do. Enforced in code, never left to the model.
+    # Screen 4 — what it may never do. Enforced in code, never left to the model.
     off_limits: list[str] | None = None
 
     #: Deterministic identity for demos and fixtures. Omitted in production, where a key is
@@ -317,6 +323,11 @@ def health() -> dict[str, Any]:
         "store": type(_store).__name__,
         "judge_backend": _backend.name,
         "judge_model": _backend.model,
+        # Which language this twin speaks, and which are installed. Reported because a
+        # misconfigured locale otherwise shows up as the service failing to start, with the
+        # cause three frames into an import.
+        "locale": text_module.locale(),
+        "locales_available": text_module.available(),
         # The one number grade.py asks for. Non-zero means commitments have come due with
         # nothing said about them, which is the failure this whole ledger exists to prevent.
         "overdue_unsettled": _store.overdue_unsettled(now),
@@ -349,7 +360,7 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
     }
     # Read what they wrote, and fall back to the rules if anything about that fails. The model
     # path is the real one: the dilemmas are our questions with our options, so mapping them is
-    # arithmetic, but "搞大模型推理优化" is a sentence only a model can turn into this person's
+    # arithmetic, but a sentence about their work is something only a model can turn into
     # domain and this person's words. The fallback exists so registration never fails for want
     # of an endpoint, and `source` records which path ran rather than leaving them to look the
     # same.
@@ -439,17 +450,10 @@ def registration_form() -> dict[str, Any]:
         "years_bands": profiling.YEARS_BANDS,
         "age_bands": profiling.AGE_BANDS,
         "dilemmas": profiling.DILEMMAS,
-        "off_limits_options": profiling.OFF_LIMITS_DEFAULTS + ["读我工作目录以外的"],
+        "off_limits_options": [*profiling.OFF_LIMITS_DEFAULTS,
+                               t("permissions.extra_off_limits")],
         "off_limits_default": profiling.OFF_LIMITS_DEFAULTS,
-        "copy": {
-            "about": "你平时是干什么的？",
-            "about_hint": "不知道怎么写就点一个，再改",
-            "dilemmas": "几个二选一，没有标准答案",
-            "current_thing": "手头有什么事是悬着的吗？",
-            "current_thing_hint": "没有就跳过，我自己看两周也知道",
-            "off_limits": "有什么是它绝对不能碰的？",
-            "off_limits_hint": "以后随时能改",
-        },
+        "copy": t("registration.copy"),
     }
 
 
@@ -665,7 +669,7 @@ def post_context(body: PostContext) -> dict[str, Any]:
         "conclusion": conclusion,
         "confidence": round(confidence, 4),
         "due_at": due_at.isoformat(),
-        "verify_by": "30 天内是否被用于论文、下一步实验或汇报",
+        "verify_by": t("judgment.verify_by_default"),
         "created_at": now.isoformat(),
     }
     seal_hash, seal_salt = speaker.seal(sealed_payload)
@@ -789,7 +793,7 @@ def today(twin_id: str) -> dict[str, Any]:
 
 @app.get("/v1/twins/{twin_id}/thoughts")
 def thoughts(twin_id: str, days: int = 1) -> dict[str, Any]:
-    """The ones it held back, with why. This is what the "今天还想了 47 次" row opens into."""
+    """The ones it held back, with why: what the "thought 47 times today" row opens into."""
     _twin_or_404(twin_id)
     since = _day_start(_now()) - timedelta(days=max(0, days - 1))
     held = _held_only(_store.list_judgments(twin_id, since=since, spoke=False))
@@ -824,8 +828,8 @@ def _held_only(judgments: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _held_reason(judgment: dict[str, Any]) -> str:
     if judgment["confidence"] < speaker.SPEAK_AS_QUESTION:
-        return f"把握只有 {judgment['confidence']:.0%}，不够说出口"
-    return "值不值得打断你，我拿不准"
+        return t("held_because.low_confidence", percent=f"{judgment['confidence']:.0%}")
+    return t("held_because.not_worth")
 
 
 @app.get("/v1/judgments/{judgment_id}")
@@ -918,7 +922,7 @@ def record(twin_id: str) -> dict[str, Any]:
                 "held_back": {
                     "count": held,
                     "right_anyway": held_and_right,
-                    "note": "它憋着没说、但后来证明说对了的次数。这个数一直涨，说明门槛调高了。",
+                    "note": t("record.held_back_note"),
                 },
                 "ece": calibration.get("ece"),
                 "calibration_state": "calibrated"
@@ -991,13 +995,15 @@ def answer_ask(ask_id: str, body: AnswerAsk) -> dict[str, Any]:
     judgment_id = row.get("judgment_id")
     meta = row.get("meta") or {}
     if judgment_id and _store.get_settlement(judgment_id) is None:
-        if body.answer == "你猜对了":
+        if body.answer == t("settlement.answer_right"):
             settlement = settler.settle_from_evidence(
-                _store, judgment_id, correct=True, evidence="本人确认", settled_by="user"
+                _store, judgment_id, correct=True,
+                evidence=t("settlement.user_confirmed"), settled_by="user",
             )
-        elif body.answer == "你猜错了":
+        elif body.answer == t("settlement.answer_wrong"):
             settlement = settler.settle_from_evidence(
-                _store, judgment_id, correct=False, evidence="本人确认", settled_by="user"
+                _store, judgment_id, correct=False,
+                evidence=t("settlement.user_confirmed"), settled_by="user",
             )
         elif meta.get("kind") == "learning" and meta.get("model_choice"):
             # A learning ask offered this person's own positions back to them. The reply is
@@ -1006,7 +1012,8 @@ def answer_ask(ask_id: str, body: AnswerAsk) -> dict[str, Any]:
             matched = body.answer == meta["model_choice"]
             settlement = settler.settle_from_evidence(
                 _store, judgment_id, correct=matched,
-                evidence=f"本人当场选了「{body.answer}」，它猜的是「{meta['model_choice']}」",
+                evidence=t("learning_ask.evidence", answer=body.answer,
+                           guess=meta["model_choice"]),
                 settled_by="user",
             )
     return {"ask": row, "settlement": settlement, "stage": _stage_for(row["twin_id"]).as_dict()}
@@ -1071,5 +1078,5 @@ def anchor(judgment_id: str) -> dict[str, Any]:
         "judgment_id": judgment_id,
         "published": False,
         "relays": relays,
-        "note": "v1 不广播：等到战绩需要被不信任我们的人核验时才发",
+        "note": t("anchor_note"),
     }

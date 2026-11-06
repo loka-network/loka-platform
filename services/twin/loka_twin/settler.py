@@ -28,6 +28,7 @@ from typing import Any
 
 from . import judge as judging
 from .store import Store
+from .text import t
 
 #: How long a due judgment waits on the person before it is marked as waiting on the person.
 #: Not "forever": an unanswered question is a real state and recording it as one is the whole
@@ -97,9 +98,11 @@ def run(store: Store, *, twin_id: str | None = None, now: datetime | None = None
                         "ask_id": f"ask_{uuid.uuid4().hex[:10]}",
                         "twin_id": judgment["twin_id"],
                         "judgment_id": judgment["judgment_id"],
-                        "question": f"{judgment['conclusion']}——我猜对了吗？",
-                        "options": ["你猜对了", "你猜错了", "还说不好"],
-                        "reason": judgment.get("verify_by") or "到期对账",
+                        "question": t("settlement.ask_question",
+                                      conclusion=judgment["conclusion"]),
+                        "options": t("settlement.ask_options"),
+                        "reason": (judgment.get("verify_by")
+                                   or t("settlement.ask_reason_default")),
                         "created_at": now,
                     }
                 )
@@ -113,7 +116,7 @@ def run(store: Store, *, twin_id: str | None = None, now: datetime | None = None
                 "judgment_id": judgment["judgment_id"],
                 "outcome": "needs_evidence",
                 "correct": None,
-                "evidence": f"到期 {GRACE_DAYS} 天内没有拿到证据",
+                "evidence": t("settlement.no_evidence", days=GRACE_DAYS),
                 "settled_by": "rule",
             }
         )
@@ -161,7 +164,7 @@ def promotions(store: Store, twin_id: str) -> list[dict[str, Any]]:
         {
             "option_text": row["option_text"],
             "hit_count": row["hit_count"],
-            "question": f"我发现你身上还有一个我之前没数到的劲儿：「{row['option_text']}」。要记下来吗？",
+            "question": t("emergent.question", option=row["option_text"]),
         }
         for row in pending
     ]

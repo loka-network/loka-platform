@@ -24,7 +24,7 @@ include = ["loka_twin*"]
 # The schema is not documentation, it is what the service runs on startup. Without this it is
 # left behind by `pip install` and the container dies on its first line with FileNotFoundError.
 [tool.setuptools.package-data]
-loka_twin = ["migrations/*.sql"]
+loka_twin = ["migrations/*.sql", "locales/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

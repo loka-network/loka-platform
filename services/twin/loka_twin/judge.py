@@ -30,6 +30,12 @@ import os
 import re
 from typing import Any
 
+from .text import t
+
+#: The abstain option, read here rather than imported from the composer: this module is the
+#: boundary with the model and should not depend on the one that builds questions.
+ABSTAIN: str = t("abstain")
+
 #: Below this many settled judgments in a domain, a fitted curve would be noise wearing the
 #: costume of a correction. The raw number is passed through and flagged provisional instead.
 MIN_CALIBRATION_SAMPLES = 30
@@ -124,8 +130,10 @@ class JudgeResult(dict[str, Any]):
 #: Surface cues the stub leans on. Not features, not a model, not judgment — two regexes over
 #: the state text, so that an obviously sunk-cost situation produces an obviously skewed answer
 #: and the product's main path can actually be walked before a model exists.
-_DAYS = re.compile(r"投入\s*(\d+)\s*天")
-_EDITS = re.compile(r"改了\s*(\d+)\s*次")
+# The two surface cues the stub reads. Patterns, not prose, but still language-specific —
+# a span of days is only written that way in one locale — so they come from the bundle.
+_DAYS = re.compile(t("stub.days_pattern"))
+_EDITS = re.compile(t("stub.edits_pattern"))
 
 
 class StubBackend:
@@ -138,9 +146,9 @@ class StubBackend:
 
     It leans on two surface cues so that a clear-cut situation comes out clear-cut. That is a
     demo affordance and nothing more: a stub that could never reach the speaking path would
-    fail at its only job, but reading "21 天" out of a sentence is not judgement and no number
-    it returns means anything. Everything it produces is marked ``provisional`` downstream and
-    is never the basis of a settled claim.
+    fail at its only job, but reading a span of days out of a sentence is not judgement and no
+    number it returns means anything. Everything it produces is marked ``provisional``
+    downstream and is never the basis of a settled claim.
     """
 
     name = "stub"
@@ -164,8 +172,10 @@ class StubBackend:
                 (state_text + "|" + question["id"]).encode("utf-8")
             ).digest()
             weights = [1.0 + seed[i % len(seed)] for i in range(len(options))]
-            for index, option in enumerate(options):
-                weights[index] *= 1.0 + skew * self._lean(question["id"], option)
+            for index in range(len(options)):
+                weights[index] *= 1.0 + skew * self._lean(
+                    question["id"], index, len(options)
+                )
             total = float(sum(weights))
             probs = {opt: round(w / total, 4) for opt, w in zip(options, weights, strict=True)}
             results[question["id"]] = {
@@ -192,24 +202,32 @@ class StubBackend:
         return strength
 
     @staticmethod
-    def _lean(question_id: str, option: str) -> float:
-        """Which option a strong cue should push towards, per question."""
-        leanings = {
-            "useful": {"不会": 1.0},
-            "worth": {"值": 0.8, "非常值": 1.0},
-            "why": {"不想承认白费": 1.0, "早该停了": 0.4},
-            "horizon": {"这个月": 1.0},
-        }
-        for key, options in leanings.items():
-            if question_id == key or question_id.startswith(f"{key}_"):
-                return options.get(option, 0.0)
+    def _lean(question_id: str, index: int, count: int) -> float:
+        """Which option a strong cue should push towards, by position rather than by wording.
+
+        Positional because the options are no longer ours to recognise. A twin's core question
+        is extracted from what its owner wrote, so its two sides may be any pair of words at
+        all — a table keyed on them would match none and the stub would answer uniformly,
+        which is the one thing a demo backend must not do silently.
+
+        Every closed question the composer builds puts the uncomfortable side last before the
+        abstain option, so that position is where a strong cue points.
+        """
         if question_id.startswith("rule_"):
-            return 1.0 if option == "是" else 0.0
+            return 1.0 if index == 0 else 0.0           # yes, this rule has triggered
+        last_real = count - 2                            # the option before abstain
+        if question_id.startswith(("useful", "why")):
+            return 1.0 if index == last_real else 0.0
+        if question_id.startswith("worth"):              # top two of an ordered scale
+            return {last_real: 1.0, last_real - 1: 0.8}.get(index, 0.0)
+        if question_id.startswith("horizon"):
+            return 1.0 if index == last_real - 1 else 0.0
         return 0.0
 
     @staticmethod
     def _proposed(state_text: str, question: dict[str, Any]) -> list[str]:
-        return ["改假设这件事", "承认前三周白费", "跟导师说进度", "说不清"]
+        """Placeholders for an open question: shaped like answers, worth nothing as answers."""
+        return [*t("stub.proposed"), ABSTAIN]
 
 
 class ChatBackend:
@@ -278,26 +296,29 @@ class ChatBackend:
         for question in open_questions:
             text, t_in, t_out = self._call(
                 [
-                    {"role": "system", "content": "你在观察一个人。只输出 JSON 数组，不要解释。"},
+                    {"role": "system", "content": t("prompts.propose.system")},
                     {
                         "role": "user",
-                        "content": (
-                            f"情境：\n{state_text}\n\n问题：{question['text']}\n"
-                            f"{question.get('propose', '列出 3 到 5 个候选答案。')}\n"
-                            '输出格式：["候选一", "候选二", "候选三"]'
+                        "content": t(
+                            "prompts.propose.user",
+                            state=state_text,
+                            question=question["text"],
+                            propose=question.get(
+                                "propose", t("prompts.propose.fallback_instruction")
+                            ),
                         ),
                     },
                 ]
             )
             tokens_in += t_in
             tokens_out += t_out
-            proposals[question["id"]] = [*_parse_list(text)[:5], "说不清"]
+            proposals[question["id"]] = [*_parse_list(text)[:5], ABSTAIN]
 
         payload = [
             {
                 "id": q["id"],
                 "question": q["text"],
-                "options": q.get("options") or proposals.get(q["id"], ["说不清"]),
+                "options": q.get("options") or proposals.get(q["id"], [ABSTAIN]),
             }
             for q in questions
         ]
@@ -305,17 +326,14 @@ class ChatBackend:
             [
                 {
                     "role": "system",
-                    "content": (
-                        "你在判断一个人的处境。对每道题，给每个选项一个 0 到 1 的概率，"
-                        "同一题的概率加起来等于 1。只输出 JSON，不要解释。"
-                    ),
+                    "content": t("prompts.judge.system"),
                 },
                 {
                     "role": "user",
-                    "content": (
-                        f"情境：\n{state_text}\n\n题目：\n"
-                        f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
-                        '输出格式：{"题目id": {"选项": 概率, ...}, ...}'
+                    "content": t(
+                        "prompts.judge.user",
+                        state=state_text,
+                        questions=json.dumps(payload, ensure_ascii=False, indent=2),
                     ),
                 },
             ]
@@ -326,7 +344,7 @@ class ChatBackend:
         raw = _parse_object(text)
         results: dict[str, Any] = {}
         for question in questions:
-            options = question.get("options") or proposals.get(question["id"], ["说不清"])
+            options = question.get("options") or proposals.get(question["id"], [ABSTAIN])
             probs = _normalise(raw.get(question["id"]) or {}, options)
             results[question["id"]] = {
                 "type": question["type"],

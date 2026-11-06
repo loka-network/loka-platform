@@ -22,7 +22,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-
 from loka_twin import identity, settler
 from loka_twin import store as store_module
 from loka_twin.store import PostgresStore
@@ -180,7 +179,7 @@ def test_the_full_cycle(store: PostgresStore, twin_id: str) -> None:
     now = datetime.now(timezone.utc)
 
     sealed = []
-    for index in range(5):
+    for _index in range(5):
         row = _judgment(
             twin_id, context_id,
             confidence_raw=0.9, confidence=0.9,

@@ -18,10 +18,10 @@ from typing import Any, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
-
-from loka_twin import composer, growth, identity, judge, profile, speaker, settler
+from loka_twin import composer, growth, identity, judge, profile, settler, speaker
 from loka_twin.app import app
 from loka_twin.store import MemoryStore, SealViolation
+from loka_twin.text import t
 
 client = TestClient(app)
 
@@ -83,7 +83,7 @@ ONTOLOGY = {
 def test_role_options_come_from_the_ontology() -> None:
     questions = composer.compose(ONTOLOGY, {})
     why = next(q for q in questions if q["id"] == "why")
-    assert why["options"][:2] == ["还有希望", "不想承认白费"]
+    assert why["options"][:2] == [r["stance"] for r in ONTOLOGY["roles"][:2]]
     assert why["from_"] == "roles:explorer,executor"
 
 
@@ -108,7 +108,7 @@ def test_every_closed_question_can_abstain() -> None:
 def test_a_rule_becomes_a_question_carrying_its_own_id() -> None:
     questions = composer.compose(ONTOLOGY, {})
     rule_q = next(q for q in questions if q["source"] == "rule")
-    assert rule_q["text"] == "这件事投入超过两周了吗？"
+    assert rule_q["text"] == t("registration.rule_bank")[0]["check"]["question"]
     assert rule_q["from_"] == "rule:r1"
 
 
@@ -182,7 +182,7 @@ def test_a_twin_too_new_to_assert_still_speaks() -> None:
         0.99, can_assert=False, spoken_today=0, daily_cap=3, calibrated=True,
         worth_speaking=1.0,
     )
-    assert tone == "ask" and "还太新" in reason
+    assert tone == "ask" and reason == t("tone.too_new")
 
 
 def test_the_daily_cap_is_a_threshold_not_a_timer() -> None:
@@ -190,7 +190,7 @@ def test_the_daily_cap_is_a_threshold_not_a_timer() -> None:
         0.99, can_assert=True, spoken_today=3, daily_cap=3, calibrated=True,
         worth_speaking=1.0,
     )
-    assert tone == "silent" and "打扰" in reason
+    assert tone == "silent" and reason == t("tone.cap_reached", spoken=3)
 
 
 def test_a_cap_of_zero_reads_back_as_the_users_own_setting() -> None:
@@ -198,7 +198,7 @@ def test_a_cap_of_zero_reads_back_as_the_users_own_setting() -> None:
         0.99, can_assert=True, spoken_today=0, daily_cap=0, calibrated=True,
         worth_speaking=1.0,
     )
-    assert tone == "silent" and "只记录" in reason
+    assert tone == "silent" and reason == t("tone.cap_zero")
 
 
 def test_tone_tiers() -> None:
@@ -246,16 +246,25 @@ def test_the_worst_domain_sets_the_pace() -> None:
     assert growth.settled_total(stats) == 60
 
 
+#: Sample content for the sentence tests. Chinese because the twin under test speaks it; the
+#: assertions compare against the locale bundle, so they hold for whatever locale is loaded.
+CONCLUSION = "这组实验你跑完不会用"
+BASIS = "前 40 组里这样开头的 9 组，8 组没进论文"
+
+
 def test_an_utterance_names_the_rule_and_the_date() -> None:
+    """Three things earn their place in the sentence: the user's own rule, so they hear
+    themselves and not the system; the basis, so the claim is checkable; and the date, because
+    a guess without a settlement day cannot ever be wrong out loud."""
     due = datetime(2026, 12, 4, tzinfo=timezone.utc)
-    text = speaker.utterance(
-        tone="ask", conclusion="这组实验你跑完不会用", confidence=0.7,
-        rule_text="投入超过两周，怀疑者的声音必须被放大",
-        basis="前 40 组里这样开头的 9 组，8 组没进论文", due_at=due, calibrated=True,
+    rule = ONTOLOGY["rules"][0]["text"]
+    spoken = speaker.utterance(
+        tone="ask", conclusion=CONCLUSION, confidence=0.7, rule_text=rule,
+        basis=BASIS, due_at=due, calibrated=True,
     )
-    assert "按你自己定的规矩" in text
-    assert "七成" in text
-    assert "12 月 04 日" in text
+    assert t("utterance.by_your_own_rule", rule=rule) in spoken
+    assert t("utterance.basis", basis=BASIS) in spoken
+    assert due.strftime(t("utterance.date_format")) in spoken
 
 
 # ═══════════════════════════════════ the whole pipeline ══════════════════════════════════
@@ -490,7 +499,8 @@ def test_a_new_twin_asks_on_day_one_and_grows_out_of_it() -> None:
     assert ask["options"], "it offers this person their own positions back"
     # Addressed to them, not about them. The model is told about someone in the third person;
     # putting that same sentence on screen is the system talking past the person it is about.
-    assert ask["question"].startswith("你")
+    assert ask["question"] == t("roles_question.asked_as")
+    assert ask["question"] != t("roles_question.text")
 
     # One context, one row on the main screen. Two judgments were sealed — the prediction and
     # the guess behind the ask — and the learning one must not also appear as a thought it
@@ -523,7 +533,7 @@ def test_it_still_asks_when_it_has_no_guess_at_all() -> None:
     assert ask, "abstaining is not a reason to say nothing"
     assert ask["settles"] is False
     assert ask["judgment_id"] is None, "no sealed guess was made, so none may be recorded"
-    assert "没看出来" in ask["reason"]
+    assert ask["reason"] == t("learning_ask.reason_abstained")
 
     answered = client.post(
         f"/v1/asks/{ask['ask_id']}/answer", json={"answer": ask["options"][0]}
@@ -610,7 +620,7 @@ def test_a_due_judgment_inside_grace_asks_the_person() -> None:
     report = settler.run(store, now=now)
     assert report["asked"] == 1
     asks = store.open_asks("t1")
-    assert asks[0]["options"] == ["你猜对了", "你猜错了", "还说不好"]
+    assert asks[0]["options"] == t("settlement.ask_options")
     assert settler.run(store, now=now)["asked"] == 0   # idempotent: it does not nag
 
 
@@ -695,7 +705,7 @@ def test_the_schema_ships_with_the_package() -> None:
                              "pyproject.toml")
     if os.path.exists(pyproject):  # absent when the tests run against an installed wheel
         with open(pyproject, encoding="utf-8") as fh:
-            assert 'loka_twin = ["migrations/*.sql"]' in fh.read()
+            assert "migrations/*.sql" in fh.read()
 
 
 def test_health_reports_which_backend_answered() -> None:

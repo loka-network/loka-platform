@@ -1,0 +1,382 @@
+{
+  "abstain": "说不清",
+  "core": {
+    "domain": "判断一件事会不会白做",
+    "question": "这件事做完会被用上吗？",
+    "yes": "会",
+    "no": "不会",
+    "conclusion": "这件事做完不会被用上"
+  },
+  "bank": {
+    "worth": {
+      "text": "现在打断他，值不值得？",
+      "levels": [
+        "不值",
+        "一般",
+        "值",
+        "非常值"
+      ]
+    },
+    "horizon": {
+      "text": "多久能看出结果？",
+      "options": [
+        "今天",
+        "本周",
+        "这个月",
+        "更久"
+      ]
+    }
+  },
+  "open": {
+    "avoiding": {
+      "text": "他在躲什么？",
+      "propose": "列出 3 到 5 个他可能在回避的事，每个不超过十个字。"
+    }
+  },
+  "roles_question": {
+    "text": "他为什么还在做这件事？",
+    "asked_as": "你为什么还在做这件事？"
+  },
+  "tone": {
+    "cap_zero": "你把它设成了只记录、不出声",
+    "cap_reached": "今天已经打扰你 {spoken} 次了，这条留着",
+    "not_worth": "就算说对了，也不值得打断你",
+    "confident": "有把握",
+    "too_new": "还太新，再有把握也先问着",
+    "unsure": "有点把握，但不够直接说",
+    "below_bar": "把握不够"
+  },
+  "utterance": {
+    "by_your_own_rule": "按你自己定的规矩——{rule}。",
+    "stake": "我押{tenths}成",
+    "assert": "{conclusion}。{stake}。",
+    "ask": "{conclusion}，是吗？{stake}。",
+    "basis": "依据是{basis}。",
+    "due": "{date}到期，到时候你打我脸。",
+    "date_format": "%m 月 %d 日",
+    "uncalibrated": "（我还在学怎么估自己的把握，这个数先别太当真。）",
+    "tenths_digits": "十九八七六五四三二一"
+  },
+  "held_because": {
+    "low_confidence": "把握只有 {percent}，不够说出口",
+    "not_worth": "值不值得打断你，我拿不准"
+  },
+  "stage": {
+    "0": {
+      "name": "刚认识",
+      "says": "它只问，不下判断——你回答一次，它就学一次",
+      "next_step": "再对账 {n} 条，它就敢开口下判断了"
+    },
+    "1": {
+      "name": "有点谱",
+      "says": "敢下判断了，但每句都会说明它还在学",
+      "next_step": "再对账 {n} 条，它就不用每次都提醒你了"
+    },
+    "2": {
+      "name": "站得住",
+      "says": "正常说话，不再每句都提醒你它在学",
+      "next_step": "再对账 {n} 条，把误差压到 {ece}，就能给别人当参考"
+    },
+    "3": {
+      "name": "够格",
+      "says": "正常说，而且它的战绩可以给别人看",
+      "next_step": "保持住——准确率掉下来会退回上一级"
+    }
+  },
+  "learning_ask": {
+    "reason_committed": "我还在学你，答一下我就记住了",
+    "reason_abstained": "这次我真没看出来，你告诉我",
+    "verify_by": "本人当场确认",
+    "evidence": "本人当场选了「{answer}」，它猜的是「{guess}」",
+    "domain": "读懂他当下的状态"
+  },
+  "settlement": {
+    "ask_question": "{conclusion}——我猜对了吗？",
+    "ask_options": [
+      "你猜对了",
+      "你猜错了",
+      "还说不好"
+    ],
+    "ask_reason_default": "到期对账",
+    "no_evidence": "到期 {days} 天内没有拿到证据",
+    "user_confirmed": "本人确认",
+    "answer_right": "你猜对了",
+    "answer_wrong": "你猜错了"
+  },
+  "judgment": {
+    "verify_by_default": "30 天内是否被用于论文、下一步实验或汇报"
+  },
+  "record": {
+    "held_back_note": "它憋着没说、但后来证明说对了的次数。这个数一直涨，说明门槛调高了。"
+  },
+  "emergent": {
+    "question": "我发现你身上还有一个我之前没数到的劲儿：「{option}」。要记下来吗？"
+  },
+  "permissions": {
+    "cannot_do": [
+      "替我回消息",
+      "对外接单",
+      "动钱"
+    ],
+    "must_ask": [
+      "读 ~/work 之外的目录"
+    ],
+    "extra_off_limits": "读我工作目录以外的"
+  },
+  "registration": {
+    "field_suggestions": [
+      "做研究",
+      "写代码",
+      "做产品",
+      "创业",
+      "投资交易",
+      "做药 / 做科学",
+      "Web3",
+      "读博 / 读书",
+      "运营 / 销售"
+    ],
+    "years_bands": [
+      "<1年",
+      "1-3年",
+      "3-8年",
+      "8-15年",
+      "15年+"
+    ],
+    "age_bands": [
+      "20s",
+      "30s",
+      "40s",
+      "50+"
+    ],
+    "copy": {
+      "about": "你平时是干什么的？",
+      "about_hint": "不知道怎么写就点一个，再改",
+      "dilemmas": "几个二选一，没有标准答案",
+      "current_thing": "手头有什么事是悬着的吗？",
+      "current_thing_hint": "没有就跳过，我自己看两周也知道",
+      "off_limits": "有什么是它绝对不能碰的？",
+      "off_limits_hint": "以后随时能改"
+    },
+    "dilemmas": [
+      {
+        "id": "ship_vs_polish",
+        "text": "一个东西做到 70 分能上，做到 90 分还要一个月",
+        "options": [
+          {
+            "id": "ship",
+            "label": "先上"
+          },
+          {
+            "id": "polish",
+            "label": "再打磨"
+          }
+        ]
+      },
+      {
+        "id": "finish_vs_stop",
+        "text": "做了三个月，发现方向可能错了",
+        "options": [
+          {
+            "id": "finish",
+            "label": "先做完再说"
+          },
+          {
+            "id": "stop",
+            "label": "立刻停"
+          }
+        ]
+      },
+      {
+        "id": "hold_vs_explore",
+        "text": "手头的事没做完，来了个更有意思的",
+        "options": [
+          {
+            "id": "hold",
+            "label": "先做完手头的"
+          },
+          {
+            "id": "explore",
+            "label": "去试新的"
+          }
+        ]
+      },
+      {
+        "id": "self_vs_others",
+        "text": "你觉得对，但没人认同",
+        "options": [
+          {
+            "id": "self",
+            "label": "按自己的来"
+          },
+          {
+            "id": "others",
+            "label": "再想想"
+          }
+        ]
+      }
+    ],
+    "role_by_choice": {
+      "ship": {
+        "id": "shipper",
+        "label": "想赶紧弄出来的",
+        "stance": "不交付等于零",
+        "loud_when": "看到别人先发了"
+      },
+      "polish": {
+        "id": "perfecter",
+        "label": "受不了将就的",
+        "stance": "这样交出去会丢人",
+        "loud_when": "快要收尾的时候"
+      },
+      "finish": {
+        "id": "executor",
+        "label": "想把手上的做完的",
+        "stance": "不想承认白费",
+        "loud_when": "已经投进去之后"
+      },
+      "stop": {
+        "id": "skeptic",
+        "label": "觉得这事该停了",
+        "stance": "早该停了",
+        "loud_when": "投得越多声音越小"
+      },
+      "hold": {
+        "id": "keeper",
+        "label": "守着手头事的",
+        "stance": "开的坑得自己填",
+        "loud_when": "新机会出现的时候"
+      },
+      "explore": {
+        "id": "explorer",
+        "label": "想试新东西的",
+        "stance": "还有更好的路",
+        "loud_when": "刚看到一个好点子"
+      },
+      "self": {
+        "id": "independent",
+        "label": "只信自己判断的",
+        "stance": "我看得比他们准",
+        "loud_when": "被质疑的时候"
+      },
+      "others": {
+        "id": "approval",
+        "label": "要别人点头的",
+        "stance": "没人认的东西没用",
+        "loud_when": "要对外交代的时候"
+      }
+    },
+    "suppressed_loud_when": "你已经投进去很多之后——这个声音你平时听不太见",
+    "leaning_phrase": {
+      "ship": "先交付再打磨",
+      "polish": "宁可慢也要做干净",
+      "finish": "投进去的东西不太舍得停",
+      "stop": "发现不对就敢立刻停",
+      "hold": "自己开的坑填完才开新的",
+      "explore": "看到更对的路会掉头",
+      "self": "以自己的判断为准",
+      "others": "要有人点头才踏实"
+    },
+    "rule_bank": [
+      {
+        "id": "r1",
+        "text": "投入超过两周，怀疑的声音必须被放大",
+        "check": {
+          "question": "这件事投入超过两周了吗？"
+        },
+        "then": "raise_role:skeptic"
+      },
+      {
+        "id": "r2",
+        "text": "临近 deadline 时，要交代的那个声音说了算",
+        "check": {
+          "question": "距离 deadline 不到七天了吗？"
+        },
+        "then": "raise_role:approval"
+      },
+      {
+        "id": "r3",
+        "text": "手头还有没填完的坑时，别开新坑",
+        "check": {
+          "question": "他手上还有没做完的事吗？"
+        },
+        "then": "raise_role:keeper"
+      }
+    ],
+    "heard": {
+      "years": "干这行 {years}",
+      "doing": "做事上：{phrases}。",
+      "current": "手头悬着：{thing}",
+      "join": "，"
+    },
+    "resident": {
+      "leaning": "在「{question}」上选了{answer}",
+      "leaning_lead": "平时的倾向：",
+      "leaning_join": "；",
+      "current": "手头悬着的事：{thing}。",
+      "none_said": "（没说）",
+      "none_answered": "（没答）",
+      "current_for_model": "他说手头悬着的事是：{thing}"
+    },
+    "promise": "这是我现在听到的。接下来我一边看一边学，到攒够数据会回来跟你对一次。"
+  },
+  "prompts": {
+    "extract": {
+      "system": "你在读一个人对自己的描述，要把它整理成一个结构。只输出 JSON，不要任何解释文字。",
+      "user": "这个人说：\n{who}\n\n他在几个两难上的选择：\n{leanings}\n\n{current}\n\n请整理成这样的 JSON：\n\n{{\n  \"domain\": \"他最需要别人帮他判断的那类问题，一句话，不超过十五个字\",\n  \"question\": \"能把那类问题问成是非题的一句话，不超过二十个字，必须能在事后查证\",\n  \"yes\": \"直接回答上面那个问题的肯定答案，两到四个字\",\n  \"no\": \"直接回答上面那个问题的否定答案，两到四个字\",\n  \"conclusion\": \"当答案是否定的时候，一句直说的话，不超过二十个字\",\n  \"roles\": [\n    {{\"label\": \"给这股劲儿起个名字，像在说一个人，不超过八个字，例如「该割就得割」\",\n      \"stance\": \"这股劲儿会对他说的一句话，和 label 不能一样，例如「浮亏40%别硬扛」\",\n      \"loud_when\": \"什么时候这股劲儿最响，不超过十二个字\",\n      \"stop\": false}}\n  ]\n}}\n\n要求：\n- yes 和 no 必须是对 question 的正面和反面回答。比如问「这版架构还值得接着改吗」，\n  就答「值得 / 不值得」，不要答成「继续改 / 推倒重来」这种动作\n- roles 正好四个\n- 其中**正好一个** \"stop\" 填 true：那是劝他停下、劝他别再投的那个声音。\n  哪怕他自己很少这么想，也必须有这一个\n- **不要把上面那几个两难的选项原样抄成 label**。那些是我出的通用词，\n  你要写的是这个人在他自己那行里会怎么说这股劲儿。\n  比如一个做交易的，\"去试新的\"要写成\"手痒想换个币\"；\n  一个做药的，\"先做完手头的\"要写成\"这个靶点不能半途扔\"\n- stance 和 loud_when 里要带上他自己提到的东西（他的行当、他手头那件事）\n- question 必须是能查证的，不要问\"他开心吗\"这种"
+    },
+    "propose": {
+      "system": "你在观察一个人。只输出 JSON 数组，不要解释。",
+      "user": "情境：\n{state}\n\n问题：{question}\n{propose}\n输出格式：[\"候选一\", \"候选二\", \"候选三\"]",
+      "fallback_instruction": "列出 3 到 5 个候选答案。"
+    },
+    "judge": {
+      "system": "你在判断一个人的处境。对每道题，给每个选项一个 0 到 1 的概率，同一题的概率加起来等于 1。只输出 JSON，不要解释。",
+      "user": "情境：\n{state}\n\n题目：\n{questions}\n\n输出格式：{{\"题目id\": {{\"选项\": 概率, ...}}, ...}}"
+    }
+  },
+  "stub": {
+    "days_pattern": "投入\\s*(\\d+)\\s*天",
+    "edits_pattern": "改了\\s*(\\d+)\\s*次",
+    "proposed": [
+      "改假设这件事",
+      "承认前三周白费",
+      "跟导师说进度"
+    ]
+  },
+  "git_observer": {
+    "commits": "近 {days} 天 {commits} 个提交。",
+    "branches": "分支 {total} 个：{merged} 个合进来了，{abandoned} 个开了之后 {after} 天以上没再动过。",
+    "where": "改动集中在：{where}。",
+    "where_named": "{name}/ 占 {percent}",
+    "where_blind": "第 {rank} 多的目录占 {percent}",
+    "stale": "最久没动过的：{items}。",
+    "stale_blind": "有 {count} 个文件最早只改到 {date}。",
+    "basis": "这个仓库里开过的 {total} 个分支，{abandoned} 个最后没合回来",
+    "no_intervention": "他会按现在的节奏继续改下去",
+    "join": "，",
+    "join_items": "、",
+    "stale_item": "{path}（{date}）",
+    "cli": {
+      "repo": "本地仓库路径，内容不会上传",
+      "twin": "twin_id；配合 --dry-run 时可省略",
+      "no_paths": "连文件名和目录名也不上传，只留比例",
+      "dry_run": "只打印将要上传的内容，不发送。第一次请先跑这个。",
+      "unreadable": "读不了这个仓库：{error}",
+      "no_twin": "没给 --twin，只打印不上传。",
+      "send_failed": "发不出去：{error}"
+    }
+  },
+  "yes_no": {
+    "yes": "是",
+    "no": "否"
+  },
+  "fallback_domain": "一般判断",
+  "api": {
+    "display_name": "用户给分身起的名字",
+    "about": "在做什么，自由输入",
+    "years_in_field": "从业年限，建议取值 {bands}",
+    "age_band": "年龄段，建议取值 {bands}",
+    "background": "学历 / 专业，选填"
+  },
+  "anchor_note": "v1 不广播：等到战绩需要被不信任我们的人核验时才发"
+}

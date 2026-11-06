@@ -35,6 +35,8 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ..text import t
+
 #: A branch untouched for longer than this, and never merged, is treated as abandoned. Set long
 #: enough that a fortnight's holiday does not retire someone's work, short enough that a quarter
 #: of drift is visible.
@@ -127,22 +129,31 @@ def summarise(
     top = dirs.most_common(3)
     stale = sorted(touched_at.items(), key=lambda kv: kv[1])[:3]
 
+    join = t("git_observer.join")
     lines: list[str] = [
-        f"近 {since_days} 天 {len(commits)} 个提交。",
-        f"分支 {len(branches)} 个：{len(merged)} 个合进来了，"
-        f"{len(abandoned)} 个开了之后 {ABANDONED_AFTER_DAYS} 天以上没再动过。",
+        t("git_observer.commits", days=since_days, commits=len(commits)),
+        t("git_observer.branches", total=len(branches), merged=len(merged),
+          abandoned=len(abandoned), after=ABANDONED_AFTER_DAYS),
     ]
     if top and total_paths:
         if include_paths:
-            where = "，".join(f"{name}/ 占 {count / total_paths:.0%}" for name, count in top)
+            where = join.join(
+                t("git_observer.where_named", name=name, percent=f"{count / total_paths:.0%}")
+                for name, count in top
+            )
         else:
-            where = "，".join(f"第 {i} 多的目录占 {c / total_paths:.0%}"
-                             for i, (_, c) in enumerate(top, 1))
-        lines.append(f"改动集中在：{where}。")
+            where = join.join(
+                t("git_observer.where_blind", rank=i, percent=f"{c / total_paths:.0%}")
+                for i, (_, c) in enumerate(top, 1)
+            )
+        lines.append(t("git_observer.where", where=where))
     if stale and include_paths:
-        lines.append("最久没动过的：" + "、".join(f"{p}（{d}）" for p, d in stale) + "。")
+        items = t("git_observer.join_items").join(
+            t("git_observer.stale_item", path=path, date=date) for path, date in stale
+        )
+        lines.append(t("git_observer.stale", items=items))
     elif stale:
-        lines.append(f"有 {len(stale)} 个文件最早只改到 {stale[0][1]}。")
+        lines.append(t("git_observer.stale_blind", count=len(stale), date=stale[0][1]))
 
     return {
         "state_text": "".join(lines),
@@ -155,8 +166,9 @@ def summarise(
             # number that lets a twin start calibrated instead of starting blind.
             "settled_decisions_available": len(abandoned) + len(merged),
             "window_days": since_days,
-            "basis": f"这个仓库里开过的 {len(branches)} 个分支，{len(abandoned)} 个最后没合回来",
-            "no_intervention": "他会按现在的节奏继续改下去",
+            "basis": t("git_observer.basis", total=len(branches),
+                       abandoned=len(abandoned)),
+            "no_intervention": t("git_observer.no_intervention"),
         },
         "trigger": "git_scan",
     }
@@ -174,20 +186,20 @@ def post(api: str, twin_id: str, payload: dict[str, Any], timeout: float = 30.0)
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo", required=True, help="本地仓库路径，内容不会上传")
-    parser.add_argument("--twin", help="twin_id；配合 --dry-run 时可省略")
+    parser.add_argument("--repo", required=True, help=t("git_observer.cli.repo"))
+    parser.add_argument("--twin", help=t("git_observer.cli.twin"))
     parser.add_argument("--api", default="http://localhost:8100")
     parser.add_argument("--since-days", type=int, default=DEFAULT_SINCE_DAYS)
     parser.add_argument("--no-paths", action="store_true",
-                        help="连文件名和目录名也不上传，只留比例")
+                        help=t("git_observer.cli.no_paths"))
     parser.add_argument("--dry-run", action="store_true",
-                        help="只打印将要上传的内容，不发送。第一次请先跑这个。")
+                        help=t("git_observer.cli.dry_run"))
     args = parser.parse_args(argv)
 
     try:
         payload = summarise(args.repo, args.since_days, include_paths=not args.no_paths)
     except RuntimeError as error:
-        print(f"读不了这个仓库：{error}", file=sys.stderr)
+        print(t("git_observer.cli.unreadable", error=error), file=sys.stderr)
         return 2
 
     if args.dry_run or not args.twin:
@@ -195,13 +207,13 @@ def main(argv: list[str] | None = None) -> int:
         # machine" is only a real offer if this is the same object that gets posted.
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         if not args.twin and not args.dry_run:
-            print("\n没给 --twin，只打印不上传。", file=sys.stderr)
+            print("\n" + t("git_observer.cli.no_twin"), file=sys.stderr)
         return 0
 
     try:
         result = post(args.api, args.twin, payload)
     except urllib.error.URLError as error:
-        print(f"发不出去：{error}", file=sys.stderr)
+        print(t("git_observer.cli.send_failed", error=error), file=sys.stderr)
         return 1
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
