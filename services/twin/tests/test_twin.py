@@ -324,6 +324,27 @@ def _capture_context_text() -> Iterator[list[str]]:
 
 
 @contextmanager
+def _quiet_all_day() -> Iterator[None]:
+    """A model that reads the sentence as "never, at any hour"."""
+    import importlib
+
+    app_module = importlib.import_module("loka_twin.app")
+    backend = app_module._backend
+    original = backend.complete
+
+    def complete(system: str, user: str) -> tuple[str, int, int] | None:
+        if "22:00" in user:          # the quiet-hours prompt carries this example
+            return ('[{"from": "00:01", "to": "00:00", "days": [1,2,3,4,5,6,7]}]', 10, 10)
+        return original(system, user)
+
+    backend.complete = complete     # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        backend.complete = original  # type: ignore[method-assign]
+
+
+@contextmanager
 def _abstaining_backend() -> Iterator[None]:
     """A model that answers 说不清 to the roles question, as a real one sometimes does."""
     import importlib
@@ -723,7 +744,8 @@ QUIET_NIGHT = [{"from": "22:00", "to": "09:00"}]
 @pytest.mark.parametrize(
     "hour, minute, quiet",
     [
-        (22, 0, False),   # the boundary itself: both endpoints are exclusive
+        (21, 59, False),
+        (22, 0, True),    # "from ten at night" includes ten o'clock
         (22, 30, True),
         (23, 0, True),
         (2, 0, True),
@@ -731,7 +753,6 @@ QUIET_NIGHT = [{"from": "22:00", "to": "09:00"}]
         (9, 0, False),    # the other boundary
         (9, 1, False),
         (14, 0, False),
-        (21, 59, False),
     ],
 )
 def test_a_window_that_wraps_past_midnight(hour: int, minute: int, quiet: bool) -> None:
@@ -755,6 +776,10 @@ def test_a_daytime_window_does_not_wrap() -> None:
     meeting = [{"from": "09:00", "to": "12:00"}]
     at = lambda h: datetime(2026, 11, 6, h, 30, tzinfo=timezone.utc)  # noqa: E731
     assert speaker.in_quiet_hours(meeting, "UTC", at(10)) is True
+    assert speaker.in_quiet_hours(meeting, "UTC", datetime(
+        2026, 11, 6, 9, 0, tzinfo=timezone.utc)) is True       # start inclusive
+    assert speaker.in_quiet_hours(meeting, "UTC", datetime(
+        2026, 11, 6, 12, 0, tzinfo=timezone.utc)) is False     # end exclusive
     assert speaker.in_quiet_hours(meeting, "UTC", at(13)) is False
     assert speaker.in_quiet_hours(meeting, "UTC", at(3)) is False
 
@@ -783,7 +808,8 @@ def test_quiet_hours_beat_even_a_certain_judgment() -> None:
 def test_what_it_swallowed_overnight_waits_on_the_screen() -> None:
     """Held, not dropped, and not pushed at the window's end either: someone who set quiet
     hours and is then woken at nine has not been given quiet hours."""
-    twin_id = _make_twin(quiet_hours=[{"from": "00:00", "to": "23:59"}], timezone="UTC")
+    with _quiet_all_day():
+        twin_id = _make_twin(quiet_text="随时都别烦我", timezone="UTC")
     for _ in range(2):
         body = client.post(
             "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
@@ -810,9 +836,22 @@ def test_registration_grants_nothing() -> None:
     assert client.get(f"/v1/twins/{body['twin_id']}/grants").json()["grants"] == []
 
 
-def test_a_red_line_of_their_own_is_kept_verbatim() -> None:
-    twin = client.post(
-        "/v1/twins", json={**REGISTRATION, "off_limits_note": "别碰我交易所的 API key"}
-    ).json()
-    onto = client.get(f"/v1/twins/{twin['twin_id']}/ontology").json()
-    assert onto["permissions"]["user_notes"] == ["别碰我交易所的 API key"]
+
+
+def test_a_window_limited_to_certain_weekdays() -> None:
+    """2026-11-04 is a Wednesday."""
+    wednesday_pm = [{"from": "14:00", "to": "18:00", "days": [3]}]
+    at = lambda day, hour: datetime(2026, 11, day, hour, tzinfo=timezone.utc)  # noqa: E731
+    assert speaker.in_quiet_hours(wednesday_pm, "UTC", at(4, 15)) is True
+    assert speaker.in_quiet_hours(wednesday_pm, "UTC", at(5, 15)) is False  # Thursday
+    assert speaker.in_quiet_hours(wednesday_pm, "UTC", at(4, 10)) is False  # morning
+
+
+def test_a_wrapping_window_belongs_to_the_day_it_started() -> None:
+    """01:00 on Thursday is still Wednesday's night. Reading it as Thursday would let the
+    twin talk at one in the morning to someone who said "not on Wednesday nights"."""
+    wednesday_night = [{"from": "22:00", "to": "09:00", "days": [3]}]
+    at = lambda day, hour: datetime(2026, 11, day, hour, tzinfo=timezone.utc)  # noqa: E731
+    assert speaker.in_quiet_hours(wednesday_night, "UTC", at(4, 23)) is True   # Wed 23:00
+    assert speaker.in_quiet_hours(wednesday_night, "UTC", at(5, 1)) is True    # Thu 01:00
+    assert speaker.in_quiet_hours(wednesday_night, "UTC", at(6, 1)) is False   # Fri 01:00

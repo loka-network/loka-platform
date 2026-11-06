@@ -148,3 +148,60 @@ def test_registration_still_works_with_no_model_at_all() -> None:
     onto = client.get(f"/v1/twins/{body['twin_id']}/ontology").json()
     assert onto["source"] == "rules_from_registration"   # named, not disguised
     assert onto["core"] == composer.DEFAULT_CORE         # and the question falls back too
+
+
+# ══════════════════════════════ when not to disturb ══════════════════════════════════════
+
+
+def _quiet(reply: str | None) -> list[dict[str, object]]:
+    return profile.parse_quiet_hours(FakeBackend(reply), "晚上十点以后别烦我")
+
+
+def test_a_sentence_becomes_windows() -> None:
+    got = _quiet('[{"from": "22:00", "to": "09:00", "days": [1,2,3,4,5,6,7]}]')
+    assert got == [{"from": "22:00", "to": "09:00", "days": [1, 2, 3, 4, 5, 6, 7]}]
+
+
+def test_a_window_without_days_means_every_day() -> None:
+    got = _quiet('[{"from": "22:00", "to": "09:00"}]')
+    assert got[0]["days"] == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_the_readable_windows_survive_an_unreadable_one() -> None:
+    """Per window rather than all-or-nothing: two working windows beat none, and the dropped
+    one shows up as missing from what we tell the user we understood."""
+    got = _quiet('[{"from": "22:00", "to": "09:00"}, {"from": "nope", "to": "14:00"}]')
+    assert len(got) == 1
+
+
+@pytest.mark.parametrize(
+    "reply, why",
+    [
+        (None, "模型不可用"),
+        ("", "空回复"),
+        ("我觉得他晚上不想被打扰。", "答了散文"),
+        ("[]", "读不出时间"),
+        ('[{"from": "25:00", "to": "09:00"}]', "不是合法时间"),
+        ('[{"from": "22:00", "to": "22:00"}]', "零长度"),
+        ('[{"to": "09:00"}]', "缺一头"),
+    ],
+)
+def test_unreadable_means_no_restriction_not_silence(reply: str | None, why: str) -> None:
+    """A twin that fell silent because it could not read a sentence would look broken."""
+    assert _quiet(reply) == [], why
+
+
+def test_nothing_written_costs_nothing() -> None:
+    backend = FakeBackend("[]")
+    assert profile.parse_quiet_hours(backend, None) == []
+    assert profile.parse_quiet_hours(backend, "   ") == []
+    assert backend.prompts == [], "an empty box must not cost a model call"
+
+
+def test_what_was_understood_is_said_back() -> None:
+    assert profile.describe_quiet([]) == "随时都能说"
+    everyday = profile.describe_quiet([{"from": "22:00", "to": "09:00",
+                                        "days": [1, 2, 3, 4, 5, 6, 7]}])
+    assert "每天" in everyday and "22:00" in everyday and "09:00" in everyday
+    wednesday = profile.describe_quiet([{"from": "14:00", "to": "18:00", "days": [3]}])
+    assert "周三" in wednesday

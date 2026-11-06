@@ -257,13 +257,13 @@ class CreateTwin(BaseModel):
     current_thing: str | None = None
 
     # Screen 4 — what it may never do. Enforced in code, never left to the model.
-    #: One free-text red line of their own. Not a list of ours to tick: a fixed set cannot
-    #: cover what people actually guard, and a ticked box reading "forbidden" is a checkbox
-    #: whose meaning is inverted from every other checkbox they have ever seen.
-    off_limits_note: str | None = None
-    #: Local wall-clock windows, e.g. [{"from": "22:00", "to": "09:00"}].
-    quiet_hours: list[dict[str, str]] = Field(default_factory=list)
-    #: IANA zone those windows are read in. The front end reads it off the device.
+    # Screen 4 — when not to disturb them, in a sentence. Read into windows rather than
+    # collected as two time pickers: what people mean is rarely one range, and a picker makes
+    # them express a night plus a standing meeting as three widgets or give up on both.
+    # Left empty means no restriction.
+    quiet_text: str | None = None
+    #: IANA zone the windows are read in. The front end reads it off the device; the user is
+    #: never asked. Without it the server's UTC would shift everyone's night by their offset.
     timezone: str = "UTC"
 
     #: Deterministic identity for demos and fixtures. Omitted in production, where a key is
@@ -379,7 +379,8 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
         roles = profiling.roles_from_dilemmas(profile)
         source = "rules_from_registration" if body.dilemmas else "default"
     rules = profiling.rules_for(roles)
-    permissions = profiling.default_permissions(body.off_limits_note)
+    permissions = profiling.default_permissions()
+    quiet_hours = profiling.parse_quiet_hours(_backend, body.quiet_text)
 
     _store.create_twin(
         {
@@ -391,7 +392,7 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
             "wallet_state": "created",
             "profile": profile,
             "resident_context": profiling.resident_context(profile),
-            "quiet_hours": body.quiet_hours,
+            "quiet_hours": quiet_hours,
             "timezone": body.timezone,
             "cold_start_until": _now() + timedelta(days=body.review_after_days),
             "daily_speak_cap": body.daily_speak_cap,
@@ -436,6 +437,15 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
         # The last registration screen, already assembled: facts repeated back first, the four
         # roles after. The front end renders this; it does not compose it.
         "retelling": profiling.retelling(profile, roles),
+        # What we made of their sentence, returned so a misreading is caught on the spot
+        # rather than as weeks of unexplained quiet.
+        "quiet_hours": quiet_hours,
+        "quiet_understood": (
+            t("registration.quiet_understood", windows=profiling.describe_quiet(quiet_hours))
+            if quiet_hours
+            else (t("registration.quiet_not_understood") if body.quiet_text
+                  else t("registration.quiet_none"))
+        ),
     }
 
 
@@ -452,9 +462,7 @@ def registration_form() -> dict[str, Any]:
         "years_bands": profiling.YEARS_BANDS,
         "age_bands": profiling.AGE_BANDS,
         "dilemmas": profiling.DILEMMAS,
-        "may_request": profiling.MAY_REQUEST,
-        "never": profiling.NEVER,
-        "quiet_hours_default": t("registration.quiet_default"),
+
         "copy": t("registration.copy"),
     }
 

@@ -351,6 +351,92 @@ def _validate_extraction(parsed: dict[str, Any]) -> dict[str, Any] | None:
     return {"core": core, "roles": roles}
 
 
+# ═══════════════════════════════ when not to disturb ════════════════════════════════════
+
+
+def parse_quiet_hours(backend: Any, text: str | None) -> list[dict[str, Any]]:
+    """Turn a sentence into windows: "no evenings, Wednesday afternoons I am in a meeting".
+
+    Asked as a sentence rather than as two time pickers because what people mean is rarely one
+    range: it is a night, plus a standing meeting, plus lunch. A picker makes them express that
+    as three widgets or give up and express none of it.
+
+    Nothing parseable means no windows, which means no restriction. That is the honest failure:
+    a twin that fell silent because it could not read a sentence would look broken, and the
+    caller shows the user what was understood so a wrong reading is visible immediately rather
+    than as weeks of unexplained quiet.
+    """
+    if not text or not text.strip():
+        return []
+    reply = backend.complete(t("prompts.quiet.system"),
+                             t("prompts.quiet.user", text=text.strip()))
+    if reply is None:
+        return []
+    raw, _, _ = reply
+    return _validate_windows(_parse_json_array(raw))
+
+
+def _parse_json_array(text: str) -> list[Any]:
+    import json
+
+    start, end = text.find("["), text.rfind("]")
+    if start == -1 or end == -1:
+        return []
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def _validate_windows(raw: list[Any]) -> list[dict[str, Any]]:
+    """Keep the windows that are real times; drop the rest rather than the lot.
+
+    Per-window rather than all-or-nothing: someone who wrote three sentences and had two read
+    correctly is better served by two working windows than by none, and the one that was
+    dropped shows up as missing from what we tell them we understood.
+    """
+    out: list[dict[str, Any]] = []
+    for item in raw[:8]:
+        if not isinstance(item, dict):
+            continue
+        start, end = item.get("from"), item.get("to")
+        if not (_is_hhmm(start) and _is_hhmm(end)) or start == end:
+            continue
+        days = item.get("days")
+        if isinstance(days, list):
+            days = sorted({int(d) for d in days if isinstance(d, int) and 1 <= d <= 7})
+        if not days:
+            days = [1, 2, 3, 4, 5, 6, 7]
+        out.append({"from": start, "to": end, "days": days})
+    return out
+
+
+def _is_hhmm(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 5 or value[2] != ":":
+        return False
+    try:
+        hours, minutes = int(value[:2]), int(value[3:])
+    except ValueError:
+        return False
+    return 0 <= hours < 24 and 0 <= minutes < 60
+
+
+def describe_quiet(windows: list[dict[str, Any]]) -> str:
+    """What we understood, in their words, so a misreading is caught on the spot."""
+    if not windows:
+        return t("registration.quiet_none")
+    names = t("registration.weekdays")
+    parts = []
+    for window in windows:
+        days = window.get("days") or []
+        label = (t("registration.quiet_everyday") if len(days) == 7
+                 else "".join(names[d - 1] for d in days) + " ")
+        parts.append(t("registration.quiet_window", days=label,
+                       start=window["from"], end=window["to"]))
+    return t("registration.quiet_join").join(parts)
+
+
 def retelling(profile: dict[str, Any], roles: list[dict[str, Any]]) -> dict[str, Any]:
     """The last registration screen, as data.
 

@@ -103,13 +103,29 @@ def in_quiet_hours(windows: list[dict[str, str]], zone: str, moment: datetime) -
         try:
             start = _minutes(window["from"])
             end = _minutes(window["to"])
-        except (KeyError, ValueError):
+        except (KeyError, TypeError, ValueError):
             continue              # a malformed window is ignored, not fatal
         if start == end:
-            return True           # a zero-length window means the whole day
-        inside = start < now < end if start < end else (now > start or now < end)
-        if inside:
-            return True
+            continue              # a zero-length window silences nothing
+
+        # Which day a wrapping window belongs to is the day it *started*: "Wednesday
+        # afternoon" running to 18:00 is Wednesday, and 01:00 inside a 22:00-09:00 Tuesday
+        # window is still Tuesday's night.
+        days = window.get("days")
+        # Start inclusive, end exclusive. "From ten at night" includes ten o'clock, and
+        # "until nine" means nine is when it may speak again.
+        if start < end:
+            inside, day = start <= now < end, local.isoweekday()
+        else:
+            after_midnight = now < end
+            inside = now >= start or after_midnight
+            day = (local - timedelta(days=1)).isoweekday() if after_midnight \
+                else local.isoweekday()
+        if not inside:
+            continue
+        if isinstance(days, list) and days and day not in days:
+            continue
+        return True
     return False
 
 
