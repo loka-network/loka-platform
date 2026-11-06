@@ -35,13 +35,27 @@ ABSTAIN = "说不清"
 #: Source ② — the product's own questions. The same for every user and deliberately not in the
 #: ontology: these are how the system decides whether to speak at all, and a user who could
 #: delete them could delete the twin's restraint without being told that is what they did.
+#: The one question a twin exists to answer, when nothing better is known about the person.
+#: Extracted from what they wrote at registration where a model is configured — a founder
+#: deciding whether to ship and a trader deciding whether to add are not asking this, and a
+#: record filed under someone else's domain cannot be read back as a standing in anything.
+#: ``conclusion`` is the sentence for the ``no`` answer, because the uncomfortable half is the
+#: half worth interrupting someone over.
+DEFAULT_CORE: dict[str, str] = {
+    "domain": "判断一件事会不会白做",
+    "question": "这件事做完会被用上吗？",
+    "yes": "会",
+    "no": "不会",
+    "conclusion": "这件事做完不会被用上",
+}
+
+
+def core_of(ontology: dict[str, Any]) -> dict[str, str]:
+    """This person's core question, falling back field by field rather than all or nothing."""
+    return {**DEFAULT_CORE, **{k: v for k, v in (ontology.get("core") or {}).items() if v}}
+
+
 BANK: dict[str, dict[str, Any]] = {
-    "useful": {
-        "type": "choice",
-        "text": "这件事做完会被用上吗？",
-        "options": ["会", "不会"],
-        "domain": "判断一件事会不会白做",
-    },
     "worth": {
         "type": "score",
         "text": "现在打断他，值不值得？",
@@ -139,32 +153,31 @@ def compose(
             )
         )
 
-    # ③ The product's own bank.
-    for qid in ("useful", "worth"):
+    # ③ The question this twin is for, then the product's own.
+    core = core_of(ontology)
+    questions.append(
+        Question(
+            id="useful",
+            type="choice",
+            text=core["question"],
+            options=[core["yes"], core["no"], ABSTAIN],
+            source="core",
+            from_="core",
+        )
+    )
+    for qid in ("worth",):
         spec = BANK[qid]
-        if spec["type"] == "score":
-            questions.append(
-                Question(
-                    id=qid,
-                    type="score",
-                    text=spec["text"],
-                    options=[*spec["levels"], ABSTAIN],
-                    ordered=len(spec["levels"]),
-                    source="bank",
-                    from_="bank",
-                )
+        questions.append(
+            Question(
+                id=qid,
+                type="score",
+                text=spec["text"],
+                options=[*spec["levels"], ABSTAIN],
+                ordered=len(spec["levels"]),
+                source="bank",
+                from_="bank",
             )
-        else:
-            questions.append(
-                Question(
-                    id=qid,
-                    type="choice",
-                    text=spec["text"],
-                    options=[*spec["options"], ABSTAIN],
-                    source="bank",
-                    from_="bank",
-                )
-            )
+        )
 
     # ④ One open question, only when there is enough going on to be worth two passes.
     if include_open and features.get("edits_today", 0) >= 3:
@@ -193,7 +206,7 @@ def domain_of(questions: list[Question], ontology: dict[str, Any]) -> str:
     """
     for q in questions:
         if q["id"] == "useful":
-            return str(BANK["useful"]["domain"])
+            return core_of(ontology)["domain"]
     return str(ontology.get("default_domain") or "一般判断")
 
 
@@ -207,9 +220,10 @@ def conclusion_from(
     something and it has been three weeks and it is probably not worth interrupting" cannot be
     settled; "this will not be used" can.
     """
+    core = core_of(ontology)
     useful = results.get("useful") or {}
     probs: dict[str, float] = useful.get("probabilities") or {}
-    p_not_used = float(probs.get("不会", 0.0))
+    p_not_used = float(probs.get(core["no"], 0.0))
 
     triggered: str | None = None
     for q in questions:
@@ -220,4 +234,4 @@ def conclusion_from(
             triggered = str(q.get("from_", "")).removeprefix("rule:")
             break
 
-    return "这件事做完不会被用上", p_not_used, triggered
+    return core["conclusion"], p_not_used, triggered

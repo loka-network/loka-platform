@@ -257,6 +257,171 @@ def rules_for(roles: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+# ════════════════════════════════ reading what they wrote ═══════════════════════════════
+
+_EXTRACT_SYSTEM = (
+    "你在读一个人对自己的描述，要把它整理成一个结构。只输出 JSON，不要任何解释文字。"
+)
+
+_EXTRACT_USER = """这个人说：
+{who}
+
+他在几个两难上的选择：
+{leanings}
+
+{current}
+
+请整理成这样的 JSON：
+
+{{
+  "domain": "他最需要别人帮他判断的那类问题，一句话，不超过十五个字",
+  "question": "能把那类问题问成是非题的一句话，不超过二十个字，必须能在事后查证",
+  "yes": "直接回答上面那个问题的肯定答案，两到四个字",
+  "no": "直接回答上面那个问题的否定答案，两到四个字",
+  "conclusion": "当答案是否定的时候，一句直说的话，不超过二十个字",
+  "roles": [
+    {{"label": "给这股劲儿起个名字，像在说一个人，不超过八个字，例如「该割就得割」",
+      "stance": "这股劲儿会对他说的一句话，和 label 不能一样，例如「浮亏40%别硬扛」",
+      "loud_when": "什么时候这股劲儿最响，不超过十二个字",
+      "stop": false}}
+  ]
+}}
+
+要求：
+- yes 和 no 必须是对 question 的正面和反面回答。比如问「这版架构还值得接着改吗」，
+  就答「值得 / 不值得」，不要答成「继续改 / 推倒重来」这种动作
+- roles 正好四个
+- 其中**正好一个** "stop" 填 true：那是劝他停下、劝他别再投的那个声音。
+  哪怕他自己很少这么想，也必须有这一个
+- **不要把上面那几个两难的选项原样抄成 label**。那些是我出的通用词，
+  你要写的是这个人在他自己那行里会怎么说这股劲儿。
+  比如一个做交易的，"去试新的"要写成"手痒想换个币"；
+  一个做药的，"先做完手头的"要写成"这个靶点不能半途扔"
+- stance 和 loud_when 里要带上他自己提到的东西（他的行当、他手头那件事）
+- question 必须是能查证的，不要问"他开心吗"这种"""
+
+
+def extract_ontology(backend: Any, profile: dict[str, Any]) -> dict[str, Any] | None:
+    """Read what they wrote into a domain, a core question and four roles.
+
+    This is the model's job and not a rule's. The dilemmas are our own questions with our own
+    options, so mapping them is arithmetic; the sentence someone writes about their work is
+    not, and the rule-based path below can only ever answer it with our vocabulary. A twin that
+    tells a founder which of their drives wants to finish the paper has given itself away.
+
+    Returns None whenever anything is off — no model, a timeout, unparseable output, a missing
+    field, the wrong number of roles. The caller falls back to the rules and records which path
+    it took, because a registration that fails because an API was slow is worse than a
+    registration answered in our words.
+    """
+    who = _who(profile).strip()
+    leanings = "\n".join(
+        f"- 「{d['text']}」→ {_label(d['id'], profile)}"
+        for d in DILEMMAS
+        if _choice(d["id"], profile)
+    )
+    if not who and not leanings:
+        return None
+
+    current = ""
+    if profile.get("current_thing"):
+        current = f"他说手头悬着的事是：{str(profile['current_thing']).strip()}"
+
+    reply = backend.complete(
+        _EXTRACT_SYSTEM,
+        _EXTRACT_USER.format(who=who or "（没说）", leanings=leanings or "（没答）",
+                             current=current),
+    )
+    if reply is None:
+        return None
+    text, tokens_in, tokens_out = reply
+
+    parsed = _parse_json_object(text)
+    validated = _validate_extraction(parsed)
+    if validated is None:
+        return None
+    validated["tokens_in"] = tokens_in
+    validated["tokens_out"] = tokens_out
+    return validated
+
+
+def _parse_json_object(text: str) -> dict[str, Any]:
+    """The outermost ``{...}``, because models wrap JSON in prose however firmly asked not to."""
+    import json
+
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        return {}
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+#: Longest a field may be before it stops being a label and starts being a paragraph. Generous
+#: against the prompt's own limits, because the point is to catch a model that answered with an
+#: essay, not to police it by a character.
+_MAX_FIELD = 40
+
+
+def _validate_extraction(parsed: dict[str, Any]) -> dict[str, Any] | None:
+    """Everything present, of the right shape, and short enough to be a label.
+
+    Strict on purpose. A half-filled extraction is worse than none: the rule-based path at
+    least produces four coherent roles in one voice, whereas three good roles and an empty one
+    is what the user sees on the last screen of registration.
+    """
+    core: dict[str, str] = {}
+    for key in ("domain", "question", "yes", "no", "conclusion"):
+        value = parsed.get(key)
+        if not isinstance(value, str) or not value.strip() or len(value) > _MAX_FIELD:
+            return None
+        core[key] = value.strip()
+    if core["yes"] == core["no"]:
+        return None
+
+    raw_roles = parsed.get("roles")
+    if not isinstance(raw_roles, list) or len(raw_roles) != 4:
+        return None
+
+    roles: list[dict[str, Any]] = []
+    stops = 0
+    for index, item in enumerate(raw_roles):
+        if not isinstance(item, dict):
+            return None
+        fields: dict[str, Any] = {}
+        for key in ("label", "stance", "loud_when"):
+            value = item.get(key)
+            if not isinstance(value, str) or not value.strip() or len(value) > _MAX_FIELD:
+                return None
+            fields[key] = value.strip()
+        # A role whose name and whose argument are the same string is one field, not two: it
+        # renders as a line repeating itself on the registration screen, and the model has to
+        # be told which it was asked for rather than left to collapse them.
+        if fields["label"] == fields["stance"]:
+            return None
+        # Ids are ours, not the model's: they key the rules and the emergent-role path, and a
+        # model-chosen id would change between two runs of the same registration. The stopping
+        # voice keeps the id the rules name, so a twin built from someone's own words still
+        # amplifies it after a fortnight of sunk effort — the rule this product is for.
+        if item.get("stop") is True:
+            stops += 1
+            fields["id"] = ROLE_BY_CHOICE[ALWAYS_PRESENT]["id"]
+        else:
+            fields["id"] = f"r{index + 1}"
+        roles.append(fields)
+
+    # Exactly one, checked rather than trusted. None means the twin can never say "stop",
+    # which is the one sentence it exists to say; more than one means the rules would raise
+    # whichever happened to be last.
+    if stops != 1:
+        return None
+    if len({r["label"] for r in roles}) != 4:
+        return None
+    return {"core": core, "roles": roles}
+
+
 def retelling(profile: dict[str, Any], roles: list[dict[str, Any]]) -> dict[str, Any]:
     """The last registration screen, as data.
 

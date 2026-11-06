@@ -266,6 +266,9 @@ class PutOntology(BaseModel):
     roles: list[dict[str, Any]]
     rules: list[dict[str, Any]] = []
     permissions: dict[str, Any] = {}
+    #: The core question. Omit to keep the one this twin already has — which is what an edit
+    #: to the roles means, and what the front end should send.
+    core: dict[str, Any] | None = None
     source: str = "user_edited"
     default_domain: str | None = None
 
@@ -344,7 +347,21 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
         "dilemmas": body.dilemmas,
         "current_thing": body.current_thing,
     }
-    roles = profiling.roles_from_dilemmas(profile)
+    # Read what they wrote, and fall back to the rules if anything about that fails. The model
+    # path is the real one: the dilemmas are our questions with our options, so mapping them is
+    # arithmetic, but "搞大模型推理优化" is a sentence only a model can turn into this person's
+    # domain and this person's words. The fallback exists so registration never fails for want
+    # of an endpoint, and `source` records which path ran rather than leaving them to look the
+    # same.
+    extracted = profiling.extract_ontology(_backend, profile)
+    core = None
+    if extracted:
+        roles = extracted["roles"]
+        core = extracted["core"]
+        source = "model_from_registration"
+    else:
+        roles = profiling.roles_from_dilemmas(profile)
+        source = "rules_from_registration" if body.dilemmas else "default"
     rules = profiling.rules_for(roles)
     permissions = {
         **DEFAULT_ONTOLOGY["permissions"],
@@ -375,11 +392,26 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
             "roles": roles,
             "rules": rules,
             "permissions": permissions,
+            "core": core,
             # Named for where it came from, so the confirmation screen can say how thin the
             # evidence was. A registration answered in four taps is a guess and says so.
-            "source": "from_registration" if body.dilemmas else "default",
+            "source": source,
         }
     )
+    if extracted:
+        _store.add_usage(
+            {
+                "entry_id": f"use_{uuid.uuid4().hex[:10]}",
+                "twin_id": twin_id,
+                "ref_id": f"ontology_v{version}",
+                "purpose": "ontology",
+                "provider": _backend.name,
+                "model": _backend.model,
+                "tokens_in": extracted.get("tokens_in", 0),
+                "tokens_out": extracted.get("tokens_out", 0),
+                "state": "settled",
+            }
+        )
     return {
         "twin_id": twin_id,
         "display_name": body.display_name,
@@ -500,6 +532,9 @@ def get_ontology(twin_id: str, version: int | None = None) -> dict[str, Any]:
         "roles": row["roles"],
         "rules": row["rules"],
         "permissions": row["permissions"],
+        # Resolved rather than returned raw, so the confirmation screen shows the question the
+        # twin will actually ask rather than a null the front end has to know how to fill.
+        "core": composer.core_of({"core": row.get("core")}),
     }
 
 
@@ -508,6 +543,7 @@ def put_ontology(twin_id: str, body: PutOntology) -> dict[str, Any]:
     """Write a new version. Never an update: a sealed judgment cites the version it was
     composed from, and that citation has to keep resolving to what was actually asked."""
     _twin_or_404(twin_id)
+    previous = _store.get_ontology(twin_id) or {}
     permissions = body.permissions or DEFAULT_ONTOLOGY["permissions"]
     version = _store.put_ontology(
         {
@@ -516,6 +552,10 @@ def put_ontology(twin_id: str, body: PutOntology) -> dict[str, Any]:
             "roles": body.roles,
             "rules": body.rules,
             "permissions": permissions,
+            # Carried forward unless this call replaces it. Editing a role is not a request to
+            # go back to asking everyone the same question, and dropping it here would quietly
+            # move every later judgment into a different domain from the earlier ones.
+            "core": body.core if body.core is not None else previous.get("core"),
             "source": body.source,
         }
     )
@@ -555,6 +595,9 @@ def post_context(body: PostContext) -> dict[str, Any]:
         "roles": onto_row["roles"],
         "rules": onto_row["rules"],
         "permissions": onto_row["permissions"],
+        # The question this twin is for. Absent for a twin registered before extraction
+        # existed, or one whose extraction fell back, and composer.core_of fills it in.
+        "core": onto_row.get("core"),
         "default_domain": DEFAULT_ONTOLOGY["default_domain"],
     }
 
@@ -990,7 +1033,8 @@ def resolve_role(twin_id: str, body: ResolveRole) -> dict[str, Any]:
     version = _store.put_ontology(
         {
             "twin_id": twin_id, "state": "published", "roles": roles, "rules": row["rules"],
-            "permissions": row["permissions"], "source": "user_edited",
+            "permissions": row["permissions"], "core": row.get("core"),
+            "source": "user_edited",
         }
     )
     _store.resolve_emergent(twin_id, body.option_text, body.role_id)

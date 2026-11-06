@@ -355,8 +355,11 @@ def test_a_new_twin_gets_keys_and_an_ontology_built_from_what_it_was_told() -> N
     assert body["stage"]["level"] == 0           # knows nothing about this person's record yet
 
     onto = client.get(f"/v1/twins/{body['twin_id']}/ontology").json()
-    assert onto["source"] == "from_registration"
+    # No model is configured under test, so the rule path ran — and said so rather than
+    # presenting itself as having read anything.
+    assert onto["source"] == "rules_from_registration"
     assert len(onto["roles"]) == 4
+    assert onto["core"]["question"] and onto["core"]["domain"]
 
 
 def test_the_voice_that_says_stop_is_in_every_ontology() -> None:

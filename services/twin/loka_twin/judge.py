@@ -146,6 +146,15 @@ class StubBackend:
     name = "stub"
     model = "stub"
 
+    def complete(self, system: str, user: str) -> tuple[str, int, int] | None:
+        """No. There is no cue-reading that produces someone's ontology from a sentence.
+
+        None rather than a plausible-looking object, so the caller falls back to the rule-based
+        path and labels it honestly. A stub that invented four roles here would be indis-
+        tinguishable from a working model until someone read the roles and found them generic.
+        """
+        return None
+
     def judge(self, state_text: str, questions: list[dict[str, Any]]) -> JudgeResult:
         skew = self._skew(state_text)
         results: dict[str, Any] = {}
@@ -242,6 +251,21 @@ class ChatBackend:
             int(usage.get("prompt_tokens", 0)),
             int(usage.get("completion_tokens", 0)),
         )
+
+    def complete(self, system: str, user: str) -> tuple[str, int, int] | None:
+        """One free-form call, for the work that is reading rather than judging.
+
+        Separate from ``judge`` because it is a different job with different failure handling:
+        a judgment that cannot be made must not happen at all, while a piece of understanding
+        that cannot be extracted falls back to a cruder one. Returns None on any failure so the
+        caller never has to tell a timeout from a refusal.
+        """
+        try:
+            return self._call(
+                [{"role": "system", "content": system}, {"role": "user", "content": user}]
+            )
+        except Exception:        # network, HTTP status, malformed body — all the same here
+            return None
 
     def judge(self, state_text: str, questions: list[dict[str, Any]]) -> JudgeResult:
         tokens_in = tokens_out = 0

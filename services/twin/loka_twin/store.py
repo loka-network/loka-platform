@@ -470,14 +470,16 @@ class PostgresStore(Store):
     # ontology
     def put_ontology(self, row: Row) -> int:
         res = self._q(
-            """INSERT INTO ontologies (twin_id, version, state, roles, rules, permissions, source)
+            """INSERT INTO ontologies
+                      (twin_id, version, state, roles, rules, permissions, core, source)
                SELECT %s,
                       COALESCE((SELECT max(version) FROM ontologies WHERE twin_id=%s), 0) + 1,
-                      %s, %s::jsonb, %s::jsonb, %s::jsonb, %s
+                      %s, %s::jsonb, %s::jsonb, %s::jsonb, %s::jsonb, %s
                RETURNING version""",
             (
                 row["twin_id"], row["twin_id"], row.get("state", "published"),
                 self._j(row["roles"]), self._j(row["rules"]), self._j(row["permissions"]),
+                self._j(row["core"]) if row.get("core") else None,
                 row["source"],
             ),
         )
