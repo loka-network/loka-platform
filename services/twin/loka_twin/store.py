@@ -253,13 +253,27 @@ class MemoryStore(Store):
             if j["twin_id"] != twin_id:
                 continue
             d = domains.setdefault(
-                j["domain"], {"domain": j["domain"], "judged": 0, "settled": 0, "correct": 0}
+                j["domain"],
+                {"domain": j["domain"], "judged": 0, "settled": 0, "correct": 0,
+                 "held": 0, "held_and_right": 0, "spoke_settled": 0, "spoke_correct": 0},
             )
             d["judged"] += 1
+            if not j["spoke"]:
+                d["held"] += 1
             s = self._settlements.get(j["judgment_id"])
             if s and s["outcome"] == "passed":
                 d["settled"] += 1
-                d["correct"] += 1 if s["correct"] else 0
+                if j["spoke"]:
+                    d["spoke_settled"] += 1
+                if s["correct"]:
+                    d["correct"] += 1
+                    # The cost of staying quiet: it was right and said nothing. Counted here
+                    # because without it the only measured outcome is of what it chose to say,
+                    # and a twin graded solely on that learns that silence is never wrong.
+                    if j["spoke"]:
+                        d["spoke_correct"] += 1
+                    else:
+                        d["held_and_right"] += 1
         return list(domains.values())
 
     # calibration
@@ -308,7 +322,12 @@ class MemoryStore(Store):
 
     # asks
     def add_ask(self, row: Row) -> None:
-        self._asks[row["ask_id"]] = dict(row)
+        # Defaults mirror the column defaults in 001_init.sql and 002, so that both backends
+        # answer the same question the same way. A field Postgres fills and this one does not
+        # is a KeyError that only ever appears in the configuration nobody runs the tests in.
+        self._asks[row["ask_id"]] = {
+            "answer": None, "answered_at": None, "meta": {}, "created_at": _now(), **row
+        }
 
     def open_asks(self, twin_id: str) -> list[Row]:
         return [
@@ -376,11 +395,20 @@ class PostgresStore(Store):
 
         self._pool = ConnectionPool(dsn, min_size=1, max_size=10, open=True)
 
-    def migrate(self, sql_path: str) -> None:
-        with open(sql_path, encoding="utf-8") as fh:
-            ddl = fh.read()
-        with self._pool.connection() as conn:
-            conn.execute(ddl)
+    def migrate(self, *sql_paths: str) -> None:
+        """Apply each file in order, each in its own transaction.
+
+        There is no migrations table and there deliberately is not one yet: every file here is
+        written to be idempotent (``IF NOT EXISTS`` throughout), so the whole set runs on every
+        start and the schema converges whatever state it was in. That holds while migrations
+        are additive. The first one that has to rewrite data needs a ledger, and that is the
+        moment to add one rather than now.
+        """
+        for sql_path in sql_paths:
+            with open(sql_path, encoding="utf-8") as fh:
+                ddl = fh.read()
+            with self._pool.connection() as conn:
+                conn.execute(ddl)
 
     def _q(self, sql: str, params: tuple[Any, ...] = ()) -> list[Row]:
         from psycopg.rows import dict_row
@@ -401,13 +429,15 @@ class PostgresStore(Store):
     def create_twin(self, row: Row) -> None:
         self._x(
             """INSERT INTO twins (twin_id, display_name, nostr_pubkey, npub, eth_address,
-                                  chain_id, key_custody, wallet_state, cold_start_until,
+                                  chain_id, key_custody, wallet_state, profile,
+                                  resident_context, cold_start_until,
                                   daily_speak_cap, created_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s)""",
             (
                 row["twin_id"], row["display_name"], row["nostr_pubkey"], row["npub"],
                 row["eth_address"], row.get("chain_id"), row.get("key_custody", "managed"),
-                row.get("wallet_state", "created"), row["cold_start_until"],
+                row.get("wallet_state", "created"), self._j(row.get("profile") or {}),
+                row.get("resident_context", ""), row["cold_start_until"],
                 row.get("daily_speak_cap", 3), row.get("created_at", _now()),
             ),
         )
@@ -568,7 +598,11 @@ class PostgresStore(Store):
             """SELECT j.domain,
                       count(*)                                            AS judged,
                       count(*) FILTER (WHERE s.outcome='passed')          AS settled,
-                      count(*) FILTER (WHERE s.correct)                   AS correct
+                      count(*) FILTER (WHERE s.correct)                   AS correct,
+                      count(*) FILTER (WHERE NOT j.spoke)                 AS held,
+                      count(*) FILTER (WHERE NOT j.spoke AND s.correct)   AS held_and_right,
+                      count(*) FILTER (WHERE j.spoke AND s.outcome='passed') AS spoke_settled,
+                      count(*) FILTER (WHERE j.spoke AND s.correct)       AS spoke_correct
                FROM judgments j LEFT JOIN settlements s USING (judgment_id)
                WHERE j.twin_id = %s GROUP BY j.domain""",
             (twin_id,),
@@ -628,11 +662,11 @@ class PostgresStore(Store):
     # asks
     def add_ask(self, row: Row) -> None:
         self._x(
-            """INSERT INTO asks (ask_id, twin_id, judgment_id, question, options, reason)
-               VALUES (%s,%s,%s,%s,%s::jsonb,%s)""",
+            """INSERT INTO asks (ask_id, twin_id, judgment_id, question, options, reason, meta)
+               VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb)""",
             (
                 row["ask_id"], row["twin_id"], row.get("judgment_id"), row["question"],
-                self._j(row["options"]), row["reason"],
+                self._j(row["options"]), row["reason"], self._j(row.get("meta") or {}),
             ),
         )
 
@@ -703,16 +737,22 @@ class PostgresStore(Store):
         return rows[0] if rows else None
 
 
-def migration_path() -> str:
-    """Where the schema lives, resolved relative to this module rather than to the tree.
+def migration_paths() -> list[str]:
+    """Every schema file, in order, resolved relative to this module rather than to the tree.
 
     The SQL sits *inside* the package and is shipped as package data. It used to sit beside it,
     which worked under ``pip install -e`` — an editable install points at the source tree, where
     the file is one directory up — and failed in the image, where the package is installed into
     site-packages and nothing outside it comes along. A service that cannot find its own schema
     does not start, so this path is resolved the one way that holds in both.
+
+    Ordering is by filename, which is why they are numbered. Discovered rather than listed so
+    that adding a migration is adding a file.
     """
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations", "001_init.sql")
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "migrations")
+    return sorted(
+        os.path.join(here, name) for name in os.listdir(here) if name.endswith(".sql")
+    )
 
 
 def build_store() -> Store:
@@ -726,5 +766,5 @@ def build_store() -> Store:
     if not dsn:
         return MemoryStore()
     store = PostgresStore(dsn)
-    store.migrate(migration_path())
+    store.migrate(*migration_paths())
     return store

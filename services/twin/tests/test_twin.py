@@ -12,12 +12,14 @@ Four things, and the rest is detail:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from typing import Any, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
 
-from loka_twin import composer, identity, judge, speaker, settler
+from loka_twin import composer, growth, identity, judge, profile, speaker, settler
 from loka_twin.app import app
 from loka_twin.store import MemoryStore, SealViolation
 
@@ -169,24 +171,38 @@ def test_the_store_refuses_to_reseal_a_judgment() -> None:
 # ═════════════════════════════════════ tone / speech ═════════════════════════════════════
 
 
-def test_cold_start_silences_everything() -> None:
+def test_a_twin_too_new_to_assert_still_speaks() -> None:
+    """The replacement for a fortnight of enforced silence.
+
+    A new twin is capped at a question, not muted. The old behaviour returned "silent" here,
+    which gave a user who had just signed up an empty screen and threw away the period when
+    every answer teaches it something.
+    """
     tone, reason = speaker.decide_tone(
-        0.99, in_cold_start=True, spoken_today=0, daily_cap=3, calibrated=True,
+        0.99, can_assert=False, spoken_today=0, daily_cap=3, calibrated=True,
         worth_speaking=1.0,
     )
-    assert tone == "silent" and "还在看" in reason
+    assert tone == "ask" and "还太新" in reason
 
 
 def test_the_daily_cap_is_a_threshold_not_a_timer() -> None:
     tone, reason = speaker.decide_tone(
-        0.99, in_cold_start=False, spoken_today=3, daily_cap=3, calibrated=True,
+        0.99, can_assert=True, spoken_today=3, daily_cap=3, calibrated=True,
         worth_speaking=1.0,
     )
     assert tone == "silent" and "打扰" in reason
 
 
+def test_a_cap_of_zero_reads_back_as_the_users_own_setting() -> None:
+    tone, reason = speaker.decide_tone(
+        0.99, can_assert=True, spoken_today=0, daily_cap=0, calibrated=True,
+        worth_speaking=1.0,
+    )
+    assert tone == "silent" and "只记录" in reason
+
+
 def test_tone_tiers() -> None:
-    common = dict(in_cold_start=False, spoken_today=0, daily_cap=3, calibrated=True,
+    common = dict(can_assert=True, spoken_today=0, daily_cap=3, calibrated=True,
                   worth_speaking=1.0)
     assert speaker.decide_tone(0.95, **common)[0] == "assert"
     assert speaker.decide_tone(0.70, **common)[0] == "ask"
@@ -194,10 +210,40 @@ def test_tone_tiers() -> None:
 
 
 def test_an_uncalibrated_twin_holds_itself_to_a_higher_bar() -> None:
-    common = dict(in_cold_start=False, spoken_today=0, daily_cap=3, worth_speaking=1.0)
+    common = dict(can_assert=True, spoken_today=0, daily_cap=3, worth_speaking=1.0)
     borderline = speaker.SPEAK_AS_QUESTION + speaker.LOCALE_MARGIN / 2
     assert speaker.decide_tone(borderline, calibrated=True, **common)[0] == "ask"
     assert speaker.decide_tone(borderline, calibrated=False, **common)[0] == "silent"
+
+
+# ═══════════════════════════════════════ growth ══════════════════════════════════════════
+
+
+def test_the_stage_comes_from_evidence_not_from_the_calendar() -> None:
+    """Nothing here takes a date. Two users who signed up the same day are at different
+    stages if one of them has been teaching it and the other has not."""
+    assert growth.stage_of(0, None).level == 0
+    assert growth.stage_of(4, None).level == 0
+    assert growth.stage_of(5, None).level == 1
+    assert growth.stage_of(100, None).level == 1    # no curve fitted yet: cannot claim more
+    assert growth.stage_of(40, 0.10).level == 2
+    assert growth.stage_of(40, 0.30).level == 1     # badly calibrated: held back
+    assert growth.stage_of(60, 0.05).level == 3
+
+
+def test_only_the_top_stage_may_be_quoted_to_someone_else() -> None:
+    assert growth.stage_of(0, None).can_assert is False
+    assert growth.stage_of(5, None).can_assert is True
+    assert [growth.stage_of(n, e).can_advise_others
+            for n, e in ((5, None), (40, 0.10), (60, 0.05))] == [False, False, True]
+
+
+def test_the_worst_domain_sets_the_pace() -> None:
+    """Sharp about one thing and overconfident about another is not 'averagely calibrated'."""
+    stats = [{"domain": "a", "settled": 30}, {"domain": "b", "settled": 30}]
+    calibrations = {"a": {"ece": 0.02, "curve": [1]}, "b": {"ece": 0.40, "curve": [1]}}
+    assert growth.worst_ece(stats, calibrations) == 0.40
+    assert growth.settled_total(stats) == 60
 
 
 def test_an_utterance_names_the_rule_and_the_date() -> None:
@@ -227,29 +273,131 @@ FEATURES = {
 }
 
 
-def _make_twin(cold_start_days: int = 0) -> str:
+#: What the four registration screens would send for the worked example: someone three months
+#: into an architecture rewrite they cannot decide whether to ship or scrap.
+REGISTRATION = {
+    "display_name": "小张",
+    "about": "搞大模型推理优化，在一家 AI 创业公司",
+    "years_in_field": "3-8年",
+    "age_band": "30s",
+    "background": "计算机 / 硕士",
+    "dilemmas": {
+        "ship_vs_polish": "ship",
+        "finish_vs_stop": "finish",
+        "hold_vs_explore": "hold",
+        "self_vs_others": "self",
+    },
+    "current_thing": "这个架构已经改了三个月，不知道该上线还是推倒重来",
+}
+
+
+@contextmanager
+def _capture_context_text() -> Iterator[list[str]]:
+    """Record the X handed to the model, leaving what it answers untouched."""
+    # importlib, not ``from loka_twin import app``: the package exports the FastAPI instance
+    # under that name, so the plain import hands back the object rather than the module.
+    import importlib
+
+    app_module = importlib.import_module("loka_twin.app")
+    seen: list[str] = []
+    backend = app_module._backend
+    original = backend.judge
+
+    def spy(state_text: str, questions: list[dict[str, Any]]) -> dict[str, Any]:
+        seen.append(state_text)
+        return original(state_text, questions)
+
+    backend.judge = spy          # type: ignore[method-assign]
+    try:
+        yield seen
+    finally:
+        backend.judge = original  # type: ignore[method-assign]
+
+
+@contextmanager
+def _abstaining_backend() -> Iterator[None]:
+    """A model that answers 说不清 to the roles question, as a real one sometimes does."""
+    import importlib
+
+    app_module = importlib.import_module("loka_twin.app")
+    backend = app_module._backend
+    original = backend.judge
+
+    def judge(state_text: str, questions: list[dict[str, Any]]) -> dict[str, Any]:
+        out = original(state_text, questions)
+        for question in questions:
+            if question.get("source") == "roles":
+                out["results"][question["id"]]["selected"] = composer.ABSTAIN
+        return out
+
+    backend.judge = judge     # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        backend.judge = original  # type: ignore[method-assign]
+
+
+def _make_twin(daily_speak_cap: int = 3, **overrides: object) -> str:
     response = client.post(
         "/v1/twins",
-        json={"display_name": "小张", "seed": "test", "cold_start_days": cold_start_days},
+        json={**REGISTRATION, "seed": "test", "daily_speak_cap": daily_speak_cap, **overrides},
     )
     assert response.status_code == 201
     return response.json()["twin_id"]
 
 
-def test_a_new_twin_gets_keys_and_a_guessed_ontology() -> None:
-    body = client.post("/v1/twins", json={"display_name": "小张"}).json()
+def test_a_new_twin_gets_keys_and_an_ontology_built_from_what_it_was_told() -> None:
+    body = client.post("/v1/twins", json=REGISTRATION).json()
     assert body["identity"]["npub"].startswith("npub1")
     assert body["identity"]["eth_address"].startswith("0x")
     assert body["identity"]["key_custody"] == "managed"
     assert body["identity"]["wallet_state"] == "created"
+    assert body["stage"]["level"] == 0           # knows nothing about this person's record yet
 
     onto = client.get(f"/v1/twins/{body['twin_id']}/ontology").json()
-    assert onto["source"] == "guessed"          # a guess to correct, never a form to fill
+    assert onto["source"] == "from_registration"
     assert len(onto["roles"]) == 4
 
 
+def test_the_voice_that_says_stop_is_in_every_ontology() -> None:
+    """Assembled only from the sides someone already leans to, a twin agrees with them on
+    every call. The product exists to say the sentence its user cannot say to themselves, so
+    the stopping voice is present whichever way they answered — and when they answered
+    "先做完再说" it is marked as the one they override."""
+    leaning_to_finish = profile.roles_from_dilemmas(REGISTRATION)
+    skeptic = next(r for r in leaning_to_finish if r["id"] == "skeptic")
+    assert skeptic.get("suppressed") is True
+
+    leaning_to_stop = profile.roles_from_dilemmas(
+        {"dilemmas": {**REGISTRATION["dilemmas"], "finish_vs_stop": "stop"}}
+    )
+    assert any(r["id"] == "skeptic" for r in leaning_to_stop)
+
+
+def test_a_rule_is_only_kept_when_the_role_it_raises_exists() -> None:
+    roles = profile.roles_from_dilemmas(REGISTRATION)
+    rules = profile.rules_for(roles)
+    have = {r["id"] for r in roles}
+    assert rules, "the skeptic rule should always survive"
+    for rule in rules:
+        assert str(rule["then"]).removeprefix("raise_role:") in have
+
+
+def test_who_they_are_reaches_the_model_on_every_judgment() -> None:
+    """Fifteen years in, three months of sunk effort is ordinary; six months in it is a trap.
+    The observer's few hundred words cannot carry that, so the profile is prepended to X."""
+    twin_id = _make_twin()
+    with _capture_context_text() as seen:
+        client.post("/v1/contexts",
+                    json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES})
+    assert seen, "the backend was not called"
+    assert "大模型推理优化" in seen[0]
+    assert "3-8年" in seen[0]
+    assert STATE in seen[0]
+
+
 def test_a_judgment_is_sealed_whether_or_not_it_is_spoken() -> None:
-    twin_id = _make_twin(cold_start_days=30)     # deliberately silent
+    twin_id = _make_twin(daily_speak_cap=0)      # "record everything, say nothing"
     body = client.post(
         "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
     ).json()
@@ -285,7 +433,7 @@ def test_questions_carry_the_ontology_row_that_produced_them() -> None:
 
 
 def test_today_shows_what_was_held_back() -> None:
-    twin_id = _make_twin(cold_start_days=30)
+    twin_id = _make_twin(daily_speak_cap=0)
     for _ in range(3):
         client.post(
             "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
@@ -319,6 +467,104 @@ def test_settling_a_judgment_updates_the_record() -> None:
     assert domain["settled"] == 1 and domain["correct"] == 1
     assert domain["qualified_to_advise"] is False  # one settlement is not a standing
     assert domain["threshold"] == {"min_settled": 50, "max_ece": 0.08}
+
+
+def test_a_new_twin_asks_on_day_one_and_grows_out_of_it() -> None:
+    """The whole of what replaced the fortnight of silence.
+
+    It asks, the answer marks the guess it had already committed to, and enough answers move
+    it to a stage where it stops only asking. If this stops working a new user is back to an
+    empty screen for two weeks.
+    """
+    twin_id = _make_twin()
+    first = client.post(
+        "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
+    ).json()
+    assert first["stage"]["level"] == 0
+    assert first["stage"]["can_assert"] is False
+    ask = first["learning_ask"]
+    assert ask, "a twin too new to assert must still start a conversation"
+    assert ask["options"], "it offers this person their own positions back"
+    # Addressed to them, not about them. The model is told about someone in the third person;
+    # putting that same sentence on screen is the system talking past the person it is about.
+    assert ask["question"].startswith("你")
+
+    # One context, one row on the main screen. Two judgments were sealed — the prediction and
+    # the guess behind the ask — and the learning one must not also appear as a thought it
+    # held back, or "today I thought 47 times" counts the same moment twice.
+    today = client.get(f"/v1/twins/{twin_id}/today").json()
+    assert len(today["open_asks"]) == 1
+    assert len(today["said"]) + today["thought_but_held"] == 1
+
+    answered = client.post(f"/v1/asks/{ask['ask_id']}/answer", json={"answer": ask["options"][0]})
+    body = answered.json()
+    if ask["settles"]:
+        assert body["settlement"] is not None, "an answer marks the guess it was asked against"
+        assert body["settlement"]["correct"] in (True, False)
+    else:
+        # The model abstained, so there was no guess to mark. It must still have asked.
+        assert body["settlement"] is None
+
+
+def test_it_still_asks_when_it_has_no_guess_at_all() -> None:
+    """Not knowing is when asking is worth most, and an earlier version went quiet exactly
+    then. What it must not do is invent a commitment: an abstained ask settles nothing, so a
+    model that cannot tell does not graduate for having asked politely."""
+    twin_id = _make_twin()
+    with _abstaining_backend():
+        body = client.post(
+            "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
+        ).json()
+
+    ask = body["learning_ask"]
+    assert ask, "abstaining is not a reason to say nothing"
+    assert ask["settles"] is False
+    assert ask["judgment_id"] is None, "no sealed guess was made, so none may be recorded"
+    assert "没看出来" in ask["reason"]
+
+    answered = client.post(
+        f"/v1/asks/{ask['ask_id']}/answer", json={"answer": ask["options"][0]}
+    ).json()
+    assert answered["settlement"] is None
+    assert answered["stage"]["level"] == 0          # asking alone does not advance it
+
+
+def test_enough_answers_move_it_off_stage_zero() -> None:
+    twin_id = _make_twin()
+    for _ in range(growth.ENOUGH_TO_SPEAK + 1):
+        body = client.post(
+            "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
+        ).json()
+        ask = body.get("learning_ask")
+        if ask and ask["settles"]:
+            client.post(f"/v1/asks/{ask['ask_id']}/answer", json={"answer": ask["options"][0]})
+        else:
+            # Either the daily ask cap, or the model abstained and so committed to nothing.
+            # Settle the prediction instead, which is the slow path this design exists to
+            # supplement rather than replace.
+            client.post(f"/v1/judgments/{body['judgment_id']}/settle",
+                        json={"correct": True, "evidence": "x"})
+
+    assert client.get(f"/v1/twins/{twin_id}").json()["stage"]["level"] >= 1
+
+
+def test_being_right_while_saying_nothing_is_counted() -> None:
+    """Without this the only measured outcome is of what the twin chose to say, and a twin
+    graded on that alone learns that silence is never wrong."""
+    twin_id = _make_twin(daily_speak_cap=0)
+    judgment_id = client.post(
+        "/v1/contexts", json={"twin_id": twin_id, "state_text": STATE, "features": FEATURES}
+    ).json()["judgment_id"]
+    client.post(f"/v1/judgments/{judgment_id}/settle",
+                json={"correct": True, "evidence": "后来确实没被用上"})
+
+    domain = next(
+        d for d in client.get(f"/v1/twins/{twin_id}/record").json()["domains"]
+        if d["domain"] != "读懂他当下的状态"
+    )
+    assert domain["spoke"]["settled"] == 0           # it never opened its mouth
+    assert domain["held_back"]["count"] == 1
+    assert domain["held_back"]["right_anyway"] == 1  # and it was right
 
 
 def test_no_commitment_comes_due_without_a_mark_against_it() -> None:
@@ -429,11 +675,12 @@ def test_the_schema_ships_with_the_package() -> None:
     """
     from loka_twin import store as store_module
 
-    path = store_module.migration_path()
-    with open(path, encoding="utf-8") as fh:
-        ddl = fh.read()
+    paths = store_module.migration_paths()
+    assert len(paths) >= 2, "002 onwards must be discovered, not only 001"
+    ddl = "".join(open(p, encoding="utf-8").read() for p in paths)
     assert "CREATE TABLE IF NOT EXISTS judgments" in ddl
     assert "judgments_no_update" in ddl  # the trigger the whole ledger rests on
+    assert "ADD COLUMN IF NOT EXISTS profile" in ddl
 
     # Living inside the package is only half of it: setuptools still has to be told to carry
     # non-Python files. Under `pip install -e` the two assertions above pass whether or not it

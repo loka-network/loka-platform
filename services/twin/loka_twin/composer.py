@@ -127,6 +127,11 @@ def compose(
                 id="why",
                 type="choice",
                 text="他为什么还在做这件事？",
+                # The same question addressed to the person rather than about them. The model
+                # is told about someone in the third person because that is how the context
+                # reads; a learning ask puts this on screen, and "他为什么还在做这件事" shown
+                # to the person it is about is the system talking past them.
+                asked_as="你为什么还在做这件事？",
                 options=[*_role_options(roles), ABSTAIN],
                 option_role_ids=[r["id"] for r in roles],
                 source="roles",

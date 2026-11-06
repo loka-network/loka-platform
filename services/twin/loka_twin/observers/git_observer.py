@@ -1,0 +1,211 @@
+"""A git repository, compressed to a paragraph.
+
+Run on the user's machine, against a repository they pointed at:
+
+    python -m loka_twin.observers.git_observer --repo ~/work/thing \\
+        --twin twin_abc123 --api http://localhost:8100
+
+Git is the first source because it is the only one that comes with outcomes already attached.
+Documents say what someone was thinking; a repository says what they did next and whether it
+survived. A branch opened at commit 40 and never touched again is a decision whose result is
+already known, and a few dozen of those are worth more to calibration than a fortnight of
+watching someone type — which is why a twin given a repository stops guessing blind much
+sooner than one that was only ever observed.
+
+What leaves the machine is counts, plus — unless ``--no-paths`` is given — a handful of file
+and directory names. No diff, no file contents, no commit messages, no author names or
+addresses; messages in particular are never parsed, being the field most likely to carry a
+customer, a colleague or a ticket title.
+
+Paths are the one judgement call. "model.py has not moved in thirty days" is most of what
+makes this summary worth judging on, and a path is not content — but ``clients/acme/`` is a
+customer's name, so ``--no-paths`` drops them and keeps the proportions. Run ``--dry-run``
+first: it prints the exact object that would be posted, not a description of it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+#: A branch untouched for longer than this, and never merged, is treated as abandoned. Set long
+#: enough that a fortnight's holiday does not retire someone's work, short enough that a quarter
+#: of drift is visible.
+ABANDONED_AFTER_DAYS = 30
+#: How far back to look. A year of history is where the settled decisions are; a week of it is
+#: just today with more steps.
+DEFAULT_SINCE_DAYS = 365
+
+
+def _git(repo: str, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", repo, *args],
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def _commits(repo: str, since_days: int) -> list[dict[str, Any]]:
+    """Commits in the window, as dates and touched paths. Messages are not read.
+
+    The message is the most tempting field here and the one most likely to carry someone else's
+    name, a customer, or a ticket title. The counts below answer the questions we actually ask
+    without it, so it is never parsed.
+    """
+    since = (datetime.now(timezone.utc) - timedelta(days=since_days)).strftime("%Y-%m-%d")
+    raw = _git(repo, "log", f"--since={since}", "--date=short",
+               "--pretty=format:%H%x09%ad", "--name-only")
+    commits: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for line in raw.splitlines():
+        if "\t" in line and len(line.split("\t")[0]) == 40:
+            sha, date = line.split("\t", 1)
+            current = {"sha": sha, "date": date, "paths": []}
+            commits.append(current)
+        elif line.strip() and current is not None:
+            current["paths"].append(line.strip())
+    return commits
+
+
+def _branches(repo: str) -> list[dict[str, Any]]:
+    raw = _git(repo, "for-each-ref", "--format=%(refname:short)%09%(committerdate:iso8601)",
+               "refs/heads")
+    merged = {
+        line.strip().lstrip("* ").strip()
+        for line in _git(repo, "branch", "--merged").splitlines()
+        if line.strip()
+    }
+    out: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        if "\t" not in line:
+            continue
+        name, when = line.split("\t", 1)
+        last = datetime.fromisoformat(when.strip())
+        out.append({
+            "name": name,
+            "days_since_touched": (datetime.now(last.tzinfo) - last).days,
+            "merged": name in merged,
+        })
+    return out
+
+
+def summarise(
+    repo: str, since_days: int = DEFAULT_SINCE_DAYS, *, include_paths: bool = True
+) -> dict[str, Any]:
+    """The whole of what gets uploaded: a paragraph and the counts behind it.
+
+    ``include_paths=False`` keeps every proportion and drops the names they are attached to,
+    for a repository whose directory names are themselves confidential.
+    """
+    commits = _commits(repo, since_days)
+    branches = _branches(repo)
+
+    dirs = Counter(
+        path.split("/")[0] for commit in commits for path in commit["paths"] if "/" in path
+    )
+    touched_at: dict[str, str] = {}
+    for commit in commits:                      # commits come newest first
+        for path in commit["paths"]:
+            touched_at.setdefault(path, commit["date"])
+
+    abandoned = [
+        b for b in branches
+        if not b["merged"] and b["days_since_touched"] >= ABANDONED_AFTER_DAYS
+    ]
+    merged = [b for b in branches if b["merged"]]
+
+    total_paths = sum(dirs.values())
+    top = dirs.most_common(3)
+    stale = sorted(touched_at.items(), key=lambda kv: kv[1])[:3]
+
+    lines: list[str] = [
+        f"近 {since_days} 天 {len(commits)} 个提交。",
+        f"分支 {len(branches)} 个：{len(merged)} 个合进来了，"
+        f"{len(abandoned)} 个开了之后 {ABANDONED_AFTER_DAYS} 天以上没再动过。",
+    ]
+    if top and total_paths:
+        if include_paths:
+            where = "，".join(f"{name}/ 占 {count / total_paths:.0%}" for name, count in top)
+        else:
+            where = "，".join(f"第 {i} 多的目录占 {c / total_paths:.0%}"
+                             for i, (_, c) in enumerate(top, 1))
+        lines.append(f"改动集中在：{where}。")
+    if stale and include_paths:
+        lines.append("最久没动过的：" + "、".join(f"{p}（{d}）" for p, d in stale) + "。")
+    elif stale:
+        lines.append(f"有 {len(stale)} 个文件最早只改到 {stale[0][1]}。")
+
+    return {
+        "state_text": "".join(lines),
+        "features": {
+            "commits": len(commits),
+            "branches": len(branches),
+            "branches_merged": len(merged),
+            "branches_abandoned": len(abandoned),
+            # Each abandoned branch is a decision whose outcome is already known. This is the
+            # number that lets a twin start calibrated instead of starting blind.
+            "settled_decisions_available": len(abandoned) + len(merged),
+            "window_days": since_days,
+            "basis": f"这个仓库里开过的 {len(branches)} 个分支，{len(abandoned)} 个最后没合回来",
+            "no_intervention": "他会按现在的节奏继续改下去",
+        },
+        "trigger": "git_scan",
+    }
+
+
+def post(api: str, twin_id: str, payload: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
+    body = json.dumps({"twin_id": twin_id, **payload}, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        f"{api.rstrip('/')}/v1/contexts", data=body,
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True, help="本地仓库路径，内容不会上传")
+    parser.add_argument("--twin", help="twin_id；配合 --dry-run 时可省略")
+    parser.add_argument("--api", default="http://localhost:8100")
+    parser.add_argument("--since-days", type=int, default=DEFAULT_SINCE_DAYS)
+    parser.add_argument("--no-paths", action="store_true",
+                        help="连文件名和目录名也不上传，只留比例")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="只打印将要上传的内容，不发送。第一次请先跑这个。")
+    args = parser.parse_args(argv)
+
+    try:
+        payload = summarise(args.repo, args.since_days, include_paths=not args.no_paths)
+    except RuntimeError as error:
+        print(f"读不了这个仓库：{error}", file=sys.stderr)
+        return 2
+
+    if args.dry_run or not args.twin:
+        # Printed in full rather than summarised, because "look at exactly what leaves your
+        # machine" is only a real offer if this is the same object that gets posted.
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        if not args.twin and not args.dry_run:
+            print("\n没给 --twin，只打印不上传。", file=sys.stderr)
+        return 0
+
+    try:
+        result = post(args.api, args.twin, payload)
+    except urllib.error.URLError as error:
+        print(f"发不出去：{error}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

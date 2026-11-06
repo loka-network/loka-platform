@@ -30,16 +30,26 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from . import composer, identity, judge as judging, settler, speaker
+from . import composer, growth, identity, judge as judging, profile as profiling, settler, speaker
 from .store import Store, build_store
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
-#: How long a new twin watches before it is allowed to speak. Presented to the user as a trait
-#: rather than a limitation — "let me watch for a fortnight first" — and it is also when the
-#: first calibration samples accrue, so the twin's first spoken guess is not also its first
-#: guess of any kind.
-COLD_START_DAYS = 14
+#: When the twin comes back to confirm the ontology it guessed at registration. A date and not
+#: a gate: nothing is withheld until it passes. What the twin may *say* is governed by how much
+#: it has been right or wrong — see ``growth`` — and this only schedules the conversation where
+#: the user corrects the four lines it wrote about them.
+REVIEW_AFTER_DAYS = 14
+
+#: A stage-0 twin asks rather than asserts, and this is how many times a day it may. Low because
+#: a question is still an interruption; the point of asking is that each answer is a settlement
+#: it would otherwise have waited a month for, not that asking is free.
+LEARNING_ASKS_PER_DAY = 2
+
+#: Where a learning ask's guess is recorded. Separate from the prediction domains on purpose:
+#: reading someone's motive correctly today and predicting whether their work gets used in a
+#: month are different skills, and one calibration curve across both describes neither.
+LEARNING_DOMAIN = "读懂他当下的状态"
 
 app = FastAPI(
     title="Loka Twin Backend",
@@ -66,6 +76,129 @@ def _twin_or_404(twin_id: str) -> dict[str, Any]:
     return twin
 
 
+def _stage_for(twin_id: str) -> growth.Stage:
+    """How grown this twin is, read off its own record.
+
+    Computed rather than stored. A stored stage would be a second copy of a fact the settlements
+    table already holds, and the first time the two disagreed the twin would be speaking with an
+    authority its record does not support.
+    """
+    stats = _store.domain_stats(twin_id)
+    calibrations = {
+        s["domain"]: (_store.get_calibration(twin_id, s["domain"]) or {}) for s in stats
+    }
+    return growth.stage_of(growth.settled_total(stats), growth.worst_ece(stats, calibrations))
+
+
+def _learning_ask(
+    twin_id: str,
+    context_id: str,
+    questions: list[dict[str, Any]],
+    results: dict[str, Any],
+    ontology_version: int,
+    now: datetime,
+) -> dict[str, Any] | None:
+    """What a stage-0 twin does instead of asserting: ask, and be marked on the answer.
+
+    It picks the roles question, states nothing, and offers this person's own four positions
+    back to them. Two things make it worth an interruption rather than a nag. The user can
+    answer it *today* — unlike "will this turn out to be wasted", which takes a month — and
+    where the model committed to an answer the reply settles a real guess rather than merely
+    filling a log. That is how a new twin accumulates a record fast enough to grow out of only
+    asking, which the fortnight of silence it replaces never did.
+
+    When the model abstained it still asks, and that case is the whole reason for the split
+    below. Not knowing is when asking is worth most, and an earlier version returned nothing
+    here — so the twin went quiet exactly when it had most to gain, which is the behaviour this
+    module exists to remove. What it must not do is manufacture a commitment it never made:
+    an abstained ask carries no sealed guess, settles nothing, and therefore does not move the
+    twin towards being allowed to assert. A model that cannot tell should not graduate for
+    having asked politely.
+
+    Settled asks are filed under their own domain. Reading someone's motive right says nothing
+    about predicting whether their work will be used, and a curve fitted across both would be
+    a curve about nothing.
+    """
+    role_q = next((q for q in questions if q.get("source") == "roles"), None)
+    if role_q is None:
+        return None
+    picked = (results.get(role_q["id"]) or {}).get("selected")
+    probs = (results.get(role_q["id"]) or {}).get("probabilities") or {}
+    committed = bool(picked) and picked != composer.ABSTAIN
+
+    judgment_id: str | None = None
+    if committed:
+        judgment_id = f"j_{uuid.uuid4().hex[:10]}"
+        due_at = now + timedelta(days=1)
+        sealed_payload = {
+            "judgment_id": judgment_id,
+            "twin_id": twin_id,
+            "conclusion": str(picked),
+            "confidence": round(float(probs.get(picked, 0.0)), 4),
+            "due_at": due_at.isoformat(),
+            "verify_by": "本人当场确认",
+            "created_at": now.isoformat(),
+        }
+        seal_hash, seal_salt = speaker.seal(sealed_payload)
+        _store.add_judgment(
+            {
+                "judgment_id": judgment_id,
+                "twin_id": twin_id,
+                "context_id": context_id,
+                "ontology_version": ontology_version,
+                "domain": LEARNING_DOMAIN,
+                "questions": [_public_question(role_q)],
+                "results": {role_q["id"]: results.get(role_q["id"])},
+                "conclusion": str(picked),
+                "confidence_raw": sealed_payload["confidence"],
+                "confidence": sealed_payload["confidence"],
+                "confidence_state": "provisional",
+                "baseline": {},
+                # Not a spoken judgment. The interaction the user sees is the ask card, which
+                # ``today`` returns separately; this row is the sealed guess behind it.
+                # Counting it as an utterance would show one moment twice on the main screen.
+                "spoke": False,
+                "tone": "learning",
+                "utterance_text": role_q["text"],
+                "seal_hash": seal_hash,
+                "seal_salt": seal_salt,
+                "due_at": due_at,
+                "verify_by": sealed_payload["verify_by"],
+                "created_at": now,
+            }
+        )
+
+    ask_id = f"ask_{uuid.uuid4().hex[:10]}"
+    asked = str(role_q.get("asked_as") or role_q["text"])
+    reason = "我还在学你，答一下我就记住了" if committed else "这次我真没看出来，你告诉我"
+    _store.add_ask(
+        {
+            "ask_id": ask_id,
+            "twin_id": twin_id,
+            "judgment_id": judgment_id,
+            "question": asked,
+            "options": list(role_q["options"]),
+            "reason": reason,
+            # The model's own answer, kept so the reply can be marked against it. Not shown
+            # before the user answers: a twin that leads with its guess is asking them to
+            # agree with it, and an agreed-with guess teaches it nothing. Absent when it
+            # abstained, which is what keeps that case from counting as a settled guess.
+            "meta": {"model_choice": str(picked), "kind": "learning"} if committed
+            else {"kind": "learning_open"},
+        }
+    )
+    return {
+        "ask_id": ask_id,
+        "judgment_id": judgment_id,
+        "question": asked,
+        "options": list(role_q["options"]),
+        "reason": reason,
+        # True when the model had a guess to be marked against. False means it said 说不清,
+        # so the answer teaches it something but settles nothing.
+        "settles": committed,
+    }
+
+
 def _public_question(question: dict[str, Any]) -> dict[str, Any]:
     """A composed question as the API shows it: ``from_`` is published as ``from``."""
     out = {k: v for k, v in question.items() if k != "from_"}
@@ -75,30 +208,15 @@ def _public_question(question: dict[str, Any]) -> dict[str, Any]:
 
 # ═════════════════════════════════════ the default guess ═════════════════════════════════
 
-#: What a brand-new twin assumes about an ML researcher until it has watched for a fortnight.
-#: Shipped as a guess, not as a template the user picks: the user's first contact with their
-#: own ontology is a sentence saying "I think you are like this — am I right?", and a guess is
-#: the only thing that sentence can be made of.
+#: The rules and permissions a twin starts with. The *roles* are no longer here: they are
+#: assembled from what registration was told (``profile.roles_from_dilemmas``), because a
+#: hardcoded four were written for one ML researcher and read as nonsense to everyone else —
+#: a twin that opens by asking a founder which of their drives wants to finish the paper has
+#: given itself away on the first screen.
 DEFAULT_ONTOLOGY: dict[str, Any] = {
-    "roles": [
-        {"id": "explorer",  "label": "想试新东西的",   "stance": "还有希望",
-         "loud_when": "刚读完一篇好论文"},
-        {"id": "executor",  "label": "想跑完手上的",   "stance": "不想承认白费",
-         "loud_when": "已经投进去之后"},
-        {"id": "skeptic",   "label": "觉得这事不行的", "stance": "早该停了",
-         "loud_when": "投得越多声音越小"},
-        {"id": "publisher", "label": "要凑出论文的",   "stance": "得有东西能写",
-         "loud_when": "临近 deadline"},
-    ],
-    "rules": [
-        {"id": "r1", "text": "投入超过两周，怀疑者的声音必须被放大",
-         "check": {"question": "这件事投入超过两周了吗？"}, "then": "raise_role:skeptic"},
-        {"id": "r2", "text": "临近 deadline 时，把关者说了算",
-         "check": {"question": "距离 deadline 不到七天了吗？"}, "then": "raise_role:publisher"},
-    ],
     "permissions": {
         "can_read": ["~/work/**", "git", "calendar"],
-        "cannot_do": ["替我回消息", "对外接单", "动钱"],
+        "cannot_do": profiling.OFF_LIMITS_DEFAULTS,
         "must_ask": ["读 ~/work 之外的目录"],
     },
     "default_domain": "判断一件事会不会白做",
@@ -109,12 +227,39 @@ DEFAULT_ONTOLOGY: dict[str, Any] = {
 
 
 class CreateTwin(BaseModel):
+    """What the four registration screens send, all of it optional but the name.
+
+    Optional on purpose. Someone who abandons registration halfway still gets a working twin,
+    and a field left blank is simply absent from the paragraph the twin carries about them —
+    a smaller context, not a broken one.
+    """
+
     display_name: str = Field(..., description="用户给分身起的名字")
+
+    # 屏 1 — who they are. Free text with chips, never a closed list: "ML researcher" covers
+    # LLM work, protein folding and neither, and the wrong box on screen one loses the user.
+    about: str | None = Field(None, description="在做什么，自由输入")
+    years_in_field: str | None = Field(
+        None, description=f"从业年限，建议取值 {profiling.YEARS_BANDS}"
+    )
+    age_band: str | None = Field(None, description=f"年龄段，建议取值 {profiling.AGE_BANDS}")
+    background: str | None = Field(None, description="学历 / 专业，选填")
+
+    # 屏 2 — the four either/ors. ``{dilemma_id: option_id}``; see GET /v1/registration/form.
+    dilemmas: dict[str, str] = Field(default_factory=dict)
+
+    # 屏 3 — what is hanging over them right now. Skippable, and skipping is the normal path:
+    # the twin finds this out by watching, and asking twice would be worse than not asking.
+    current_thing: str | None = None
+
+    # 屏 4 — what it may never do. Enforced in code, never left to the model.
+    off_limits: list[str] | None = None
+
     #: Deterministic identity for demos and fixtures. Omitted in production, where a key is
     #: generated and never returned.
     seed: str | None = None
     daily_speak_cap: int = 3
-    cold_start_days: int = COLD_START_DAYS
+    review_after_days: int = REVIEW_AFTER_DAYS
 
 
 class PutOntology(BaseModel):
@@ -191,6 +336,23 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
     privkey = identity.new_private_key(body.seed.encode() if body.seed else None)
     ident = identity.derive(privkey)
 
+    profile = {
+        "about": body.about,
+        "years_in_field": body.years_in_field,
+        "age_band": body.age_band,
+        "background": body.background,
+        "dilemmas": body.dilemmas,
+        "current_thing": body.current_thing,
+    }
+    roles = profiling.roles_from_dilemmas(profile)
+    rules = profiling.rules_for(roles)
+    permissions = {
+        **DEFAULT_ONTOLOGY["permissions"],
+        "cannot_do": body.off_limits
+        if body.off_limits is not None
+        else DEFAULT_ONTOLOGY["permissions"]["cannot_do"],
+    }
+
     _store.create_twin(
         {
             "twin_id": twin_id,
@@ -199,7 +361,9 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
             "chain_id": None,
             "key_custody": "managed",
             "wallet_state": "created",
-            "cold_start_until": _now() + timedelta(days=body.cold_start_days),
+            "profile": profile,
+            "resident_context": profiling.resident_context(profile),
+            "cold_start_until": _now() + timedelta(days=body.review_after_days),
             "daily_speak_cap": body.daily_speak_cap,
             "created_at": _now(),
         }
@@ -208,10 +372,12 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
         {
             "twin_id": twin_id,
             "state": "published",
-            "roles": DEFAULT_ONTOLOGY["roles"],
-            "rules": DEFAULT_ONTOLOGY["rules"],
-            "permissions": DEFAULT_ONTOLOGY["permissions"],
-            "source": "guessed",
+            "roles": roles,
+            "rules": rules,
+            "permissions": permissions,
+            # Named for where it came from, so the confirmation screen can say how thin the
+            # evidence was. A registration answered in four taps is a guess and says so.
+            "source": "from_registration" if body.dilemmas else "default",
         }
     )
     return {
@@ -220,7 +386,38 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
         "identity": {**ident.as_dict(), "chain_id": None, "key_custody": "managed",
                      "wallet_state": "created"},
         "ontology_version": version,
-        "cold_start_days": body.cold_start_days,
+        "stage": growth.stage_of(0, None).as_dict(),
+        "review_at": _now() + timedelta(days=body.review_after_days),
+        # The last registration screen, already assembled: facts repeated back first, the four
+        # roles after. The front end renders this; it does not compose it.
+        "retelling": profiling.retelling(profile, roles),
+    }
+
+
+@app.get("/v1/registration/form")
+def registration_form() -> dict[str, Any]:
+    """Everything the four registration screens need, so the copy lives in one place.
+
+    Served rather than hardcoded in the client because the dilemmas are what the first roles
+    are derived from: a question reworded in the app but not here would produce roles that do
+    not match what the user was asked.
+    """
+    return {
+        "field_suggestions": profiling.FIELD_SUGGESTIONS,
+        "years_bands": profiling.YEARS_BANDS,
+        "age_bands": profiling.AGE_BANDS,
+        "dilemmas": profiling.DILEMMAS,
+        "off_limits_options": profiling.OFF_LIMITS_DEFAULTS + ["读我工作目录以外的"],
+        "off_limits_default": profiling.OFF_LIMITS_DEFAULTS,
+        "copy": {
+            "about": "你平时是干什么的？",
+            "about_hint": "不知道怎么写就点一个，再改",
+            "dilemmas": "几个二选一，没有标准答案",
+            "current_thing": "手头有什么事是悬着的吗？",
+            "current_thing_hint": "没有就跳过，我自己看两周也知道",
+            "off_limits": "有什么是它绝对不能碰的？",
+            "off_limits_hint": "以后随时能改",
+        },
     }
 
 
@@ -239,11 +436,15 @@ def get_twin(twin_id: str) -> dict[str, Any]:
             "key_custody": twin["key_custody"],
             "wallet_state": twin["wallet_state"],
         },
-        "cold_start": {
-            "active": now < twin["cold_start_until"],
-            "until": twin["cold_start_until"],
-            "days_left": max(0, (twin["cold_start_until"] - now).days),
-            "behavior": "记录但不说出口",
+        # How grown it is, and therefore how it talks. There is no cold start any more: a new
+        # twin is not silent, it is one that asks instead of claiming.
+        "stage": _stage_for(twin_id).as_dict(),
+        "profile": twin.get("profile") or {},
+        "resident_context": twin.get("resident_context") or "",
+        # Not a gate. The date it comes back to confirm the ontology it guessed at registration.
+        "ontology_review": {
+            "due": now >= twin["cold_start_until"],
+            "at": twin["cold_start_until"],
         },
         "daily_speak_cap": twin["daily_speak_cap"],
     }
@@ -357,8 +558,15 @@ def post_context(body: PostContext) -> dict[str, Any]:
         "default_domain": DEFAULT_ONTOLOGY["default_domain"],
     }
 
+    # X in M(X,Q,S): who this person is, then what just happened. The resident paragraph goes
+    # first and on every call — "this is their fifteenth year" is what decides whether three
+    # months of sunk effort reads as ordinary or as a trap, and the observer's few hundred words
+    # cannot carry it.
+    resident = (twin.get("resident_context") or "").strip()
+    context_text = f"{resident}\n\n{body.state_text}" if resident else body.state_text
+
     questions = composer.compose(ontology, body.features)
-    judged = _backend.judge(body.state_text, questions)
+    judged = _backend.judge(context_text, questions)
     results = judged["results"]
 
     # Options the model invented for itself are counted, so that one it keeps choosing can
@@ -379,10 +587,11 @@ def post_context(body: PostContext) -> dict[str, Any]:
     calibrated = bool(curve)
     confidence = judging.apply_calibration(curve, confidence_raw) if calibrated else confidence_raw
 
+    stage = _stage_for(body.twin_id)
     worth = speaker.worth_score(results)
     tone, reason = speaker.decide_tone(
         confidence,
-        in_cold_start=now < twin["cold_start_until"],
+        can_assert=stage.can_assert,
         spoken_today=_store.count_spoken_since(body.twin_id, _day_start(now)),
         daily_cap=twin["daily_speak_cap"],
         calibrated=calibrated,
@@ -447,6 +656,18 @@ def post_context(body: PostContext) -> dict[str, Any]:
         }
     )
 
+    # Too new to claim anything: ask instead, and be marked on the answer. Capped per day,
+    # and only when nothing else has already interrupted them for this.
+    learning = None
+    # A question is an interruption too, so it is bounded by both its own cap and the one the
+    # user set. Someone who turned the twin down to "record, do not speak" did not mean
+    # "except when you are curious".
+    asks_allowed = min(LEARNING_ASKS_PER_DAY, twin["daily_speak_cap"])
+    if not stage.can_assert and _store.asks_since(body.twin_id, _day_start(now)) < asks_allowed:
+        learning = _learning_ask(
+            body.twin_id, context_id, questions, results, onto_row["version"], now
+        )
+
     _store.add_usage(
         {
             "entry_id": f"use_{uuid.uuid4().hex[:10]}",
@@ -477,6 +698,10 @@ def post_context(body: PostContext) -> dict[str, Any]:
         "due_at": due_at,
         "ontology_version": onto_row["version"],
         "judge_backend": judged["backend"],
+        "stage": stage.as_dict(),
+        # Present only while the twin is too new to assert. This is the card the front end
+        # shows on day one, in place of the empty screen the old cold start produced.
+        "learning_ask": learning,
         "questions": [_public_question(q) for q in questions],
     }
 
@@ -496,7 +721,7 @@ def today(twin_id: str) -> dict[str, Any]:
     now = _now()
     since = _day_start(now)
     spoken = _store.list_judgments(twin_id, since=since, spoke=True)
-    held = _store.list_judgments(twin_id, since=since, spoke=False)
+    held = _held_only(_store.list_judgments(twin_id, since=since, spoke=False))
     return {
         "twin_id": twin_id,
         "date": since.date().isoformat(),
@@ -524,7 +749,7 @@ def thoughts(twin_id: str, days: int = 1) -> dict[str, Any]:
     """The ones it held back, with why. This is what the "今天还想了 47 次" row opens into."""
     _twin_or_404(twin_id)
     since = _day_start(_now()) - timedelta(days=max(0, days - 1))
-    held = _store.list_judgments(twin_id, since=since, spoke=False)
+    held = _held_only(_store.list_judgments(twin_id, since=since, spoke=False))
     return {
         "twin_id": twin_id,
         "count": len(held),
@@ -542,6 +767,16 @@ def thoughts(twin_id: str, days: int = 1) -> dict[str, Any]:
             for j in held
         ],
     }
+
+
+def _held_only(judgments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The ones it actually swallowed.
+
+    Learning judgments are stored unspoken because the user met them as an ask card, not as a
+    sentence. They are not held-back thoughts, and letting them into "today I thought 47 times
+    and said one" would make that line count the same moment twice.
+    """
+    return [j for j in judgments if j.get("tone") != "learning"]
 
 
 def _held_reason(judgment: dict[str, Any]) -> str:
@@ -611,9 +846,16 @@ def record(twin_id: str) -> dict[str, Any]:
     """
     _twin_or_404(twin_id)
     domains = []
-    for stat in _store.domain_stats(twin_id):
+    stats = _store.domain_stats(twin_id)
+    calibrations: dict[str, dict[str, Any]] = {}
+    for stat in stats:
         calibration = _store.get_calibration(twin_id, stat["domain"]) or {}
+        calibrations[stat["domain"]] = calibration
         settled = int(stat["settled"])
+        held = int(stat.get("held") or 0)
+        held_and_right = int(stat.get("held_and_right") or 0)
+        spoke_settled = int(stat.get("spoke_settled") or 0)
+        spoke_correct = int(stat.get("spoke_correct") or 0)
         domains.append(
             {
                 "domain": stat["domain"],
@@ -621,6 +863,20 @@ def record(twin_id: str) -> dict[str, Any]:
                 "settled": settled,
                 "correct": int(stat["correct"]),
                 "hit_rate": round(int(stat["correct"]) / settled, 4) if settled else None,
+                # What it said, and what it swallowed. Reported as two lines because they
+                # answer two different questions: the first is whether to believe it, the
+                # second is whether its threshold is set too high. A twin measured only on
+                # what it chose to say is one that gets a perfect score by never speaking.
+                "spoke": {
+                    "settled": spoke_settled,
+                    "correct": spoke_correct,
+                    "hit_rate": round(spoke_correct / spoke_settled, 4) if spoke_settled else None,
+                },
+                "held_back": {
+                    "count": held,
+                    "right_anyway": held_and_right,
+                    "note": "它憋着没说、但后来证明说对了的次数。这个数一直涨，说明门槛调高了。",
+                },
                 "ece": calibration.get("ece"),
                 "calibration_state": "calibrated"
                 if calibration.get("curve")
@@ -638,6 +894,9 @@ def record(twin_id: str) -> dict[str, Any]:
         )
     return {
         "twin_id": twin_id,
+        "stage": growth.stage_of(
+            growth.settled_total(stats), growth.worst_ece(stats, calibrations)
+        ).as_dict(),
         "domains": domains,
         "overdue_unsettled": _store.overdue_unsettled(_now(), twin_id),
     }
@@ -686,16 +945,28 @@ def answer_ask(ask_id: str, body: AnswerAsk) -> dict[str, Any]:
     if row is None:
         raise HTTPException(404, f"no ask {ask_id}")
     settlement = None
-    if row.get("judgment_id") and _store.get_settlement(row["judgment_id"]) is None:
+    judgment_id = row.get("judgment_id")
+    meta = row.get("meta") or {}
+    if judgment_id and _store.get_settlement(judgment_id) is None:
         if body.answer == "你猜对了":
             settlement = settler.settle_from_evidence(
-                _store, row["judgment_id"], correct=True, evidence="本人确认", settled_by="user"
+                _store, judgment_id, correct=True, evidence="本人确认", settled_by="user"
             )
         elif body.answer == "你猜错了":
             settlement = settler.settle_from_evidence(
-                _store, row["judgment_id"], correct=False, evidence="本人确认", settled_by="user"
+                _store, judgment_id, correct=False, evidence="本人确认", settled_by="user"
             )
-    return {"ask": row, "settlement": settlement}
+        elif meta.get("kind") == "learning" and meta.get("model_choice"):
+            # A learning ask offered this person's own positions back to them. The reply is
+            # ground truth for the guess the model already committed to, so it settles rather
+            # than merely being filed — which is what lets a new twin grow out of only asking.
+            matched = body.answer == meta["model_choice"]
+            settlement = settler.settle_from_evidence(
+                _store, judgment_id, correct=matched,
+                evidence=f"本人当场选了「{body.answer}」，它猜的是「{meta['model_choice']}」",
+                settled_by="user",
+            )
+    return {"ask": row, "settlement": settlement, "stage": _stage_for(row["twin_id"]).as_dict()}
 
 
 @app.post("/v1/twins/{twin_id}/roles/resolve")
