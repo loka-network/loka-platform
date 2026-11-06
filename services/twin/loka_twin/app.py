@@ -30,7 +30,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from . import composer, growth, identity, settler, speaker
+from . import composer, growth, identity, selfcontext, settler, speaker
 from . import judge as judging
 from . import profile as profiling
 from . import text as text_module
@@ -586,7 +586,33 @@ def post_context(body: PostContext) -> dict[str, Any]:
     Returns the judgment either way. A held-back judgment is not a non-event: it is sealed,
     dated, and will be settled like any other, and the count of them is what the user sees at
     the bottom of their day.
+
+    This is the entry point for what the twin was *told*. What it works out for itself — what
+    it has already said and is still waiting on — comes through ``/tick`` and runs the same
+    pipeline from here on.
     """
+    _twin_or_404(body.twin_id)
+    return _run_pipeline(body.twin_id, body.state_text, body.features, body.trigger,
+                         body.observed_at)
+
+
+def _run_pipeline(
+    twin_id: str,
+    state_text: str,
+    features: dict[str, Any],
+    trigger: str | None,
+    observed_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Everything after a situation exists, whoever noticed it.
+
+    Split out because a twin has two sources of situations and only one of them is a device.
+    The other is its own record — a guess coming due, a claim it made that nothing has moved
+    on since, a fortnight of silence — and none of that needs anyone's files. A new twin has
+    an empty record and the profile it was given at registration, which is why the first
+    situation it ever judges is one it writes about itself.
+    """
+    body = PostContext(twin_id=twin_id, state_text=state_text, features=features,
+                       trigger=trigger, observed_at=observed_at)
     twin = _twin_or_404(body.twin_id)
     now = _now()
 
@@ -771,6 +797,50 @@ def post_context(body: PostContext) -> dict[str, Any]:
 
 
 # ════════════════════════════════════ reading the record ═════════════════════════════════
+
+
+@app.post("/v1/twins/{twin_id}/tick")
+def tick(twin_id: str) -> dict[str, Any]:
+    """Give the twin a chance to notice something on its own. Safe to call on a schedule.
+
+    This is the answer to "what makes it speak when nobody has told it anything". Three of the
+    four things worth raising need no device at all — a guess it made has come due, a claim it
+    made has had no movement, or it has heard nothing for a week — and on day one, when the
+    record is empty, the thing it raises is what the person told it at registration.
+
+    Returns ``spoke: null`` far more often than not. A twin that found something to say every
+    time it was asked would be a twin nobody believed, so having nothing is the expected
+    answer and is reported as one rather than as an error.
+    """
+    twin = _twin_or_404(twin_id)
+    now = _now()
+
+    onto_row = _store.get_ontology(twin_id)
+    if onto_row is None:
+        raise HTTPException(409, "twin has no published ontology")
+    core = composer.core_of({"core": onto_row.get("core")})
+
+    # Everything it could raise, read off its own record. Due judgments it has not settled,
+    # claims it made that nothing has come back on, and when it last heard from them at all.
+    due = [j for j in _store.due_judgments(now, twin_id)
+           if _store.get_settlement(j["judgment_id"]) is None]
+    recent = _store.list_judgments(twin_id)
+    unanswered = [j for j in recent
+                  if j.get("spoke") and _store.get_settlement(j["judgment_id"]) is None]
+    last_contact = max(
+        (j["created_at"] for j in recent), default=None
+    )
+
+    situation = selfcontext.build(
+        twin, core, due=due, unanswered=unanswered, last_contact=last_contact, now=now
+    )
+    if situation is None:
+        return {"twin_id": twin_id, "spoke": None,
+                "reason": t("tick.nothing_to_say"),
+                "stage": _stage_for(twin_id).as_dict()}
+
+    return _run_pipeline(twin_id, situation["state_text"], situation["features"],
+                         situation["trigger"])
 
 
 @app.get("/v1/twins/{twin_id}/today")

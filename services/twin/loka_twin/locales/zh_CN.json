@@ -435,5 +435,31 @@
   "anchor_note": "v1 不广播：等到战绩需要被不信任我们的人核验时才发",
   "today": {
     "while_you_were_away": "你不在的时候我想了 {count} 次，最值得说的是这条"
+  },
+  "self": {
+    "due": {
+      "text": "{days} 天前我说过「{conclusion}」，今天到期了。我手上有 {count} 条到期没对上账。他还没跟我说结果。",
+      "basis": "有 {count} 条判断到期了，一条证据都没拿到",
+      "no_intervention": "这些判断会一直挂着，战绩算不出来"
+    },
+    "stale": {
+      "text": "{days} 天前我说过「{conclusion}」。从那以后他没再提过这件事，我也不知道他动没动。",
+      "basis": "说出口 {days} 天了，一点反馈都没有",
+      "no_intervention": "这条判断会一直悬着，到期也没人能对账"
+    },
+    "current_thing": {
+      "text": "他注册的时候说手头悬着：{thing}。距今 {days} 天，他再没提过。我想知道的是：{question}",
+      "basis": "注册时他自己说的那件事，{days} 天没动静",
+      "no_intervention": "他会继续自己扛着，我一句话也插不上"
+    },
+    "nothing_yet": {
+      "text": "我跟他认识 {days} 天了，他什么都还没告诉我。我连「{question}」都没法判断，因为我不知道他现在在忙什么。",
+      "basis": "手上一条他的事都没有",
+      "no_intervention": "我会一直这么空着，他会觉得这东西没用"
+    }
+  },
+  "tick": {
+    "nothing_to_say": "没什么可说的",
+    "too_soon": "刚说过，先歇着"
   }
 }
