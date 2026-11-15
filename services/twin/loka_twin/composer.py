@@ -70,6 +70,13 @@ BANK: dict[str, dict[str, Any]] = {
 #: candidates, then chooses among its own. The Hybrid mode of the model design.
 OPEN: dict[str, dict[str, Any]] = {
     "avoiding": {"type": "open_choice", **t("open.avoiding")},
+    # The claim about *this* situation. Without it a twin has exactly one thing it can ever
+    # say — the core sentence it extracted at registration — and every message only re-scores
+    # that one sentence, which on screen reads as a fortune cookie: the same advice, a
+    # different number. Asking the model to write candidate claims about what was actually
+    # said, and then to pick among its own, is the Hybrid mode the model design calls for, and
+    # it is the difference between answering someone and reciting at them.
+    "claim": {"type": "open_choice", **t("open.claim")},
 }
 
 
@@ -92,6 +99,7 @@ def compose(
     features: dict[str, Any] | None = None,
     *,
     include_open: bool = True,
+    about_what_they_said: bool = False,
 ) -> list[Question]:
     """The questions to ask about one moment, given this person's ontology.
 
@@ -170,7 +178,24 @@ def compose(
             )
         )
 
-    # ④ One open question, only when there is enough going on to be worth two passes.
+    # ④ When the situation is something they just told it, the claim is about that and not
+    #    about the standing question. Two passes, so it costs a call; worth it because this is
+    #    the only question whose answer is a sentence about what actually happened.
+    if include_open and about_what_they_said:
+        spec = OPEN["claim"]
+        questions.append(
+            Question(
+                id="claim",
+                type="open_choice",
+                text=spec["text"],
+                propose=spec["propose"],
+                options=None,          # filled by the model's first pass
+                source="model",
+                from_="model",
+            )
+        )
+
+    # ⑤ One more open question, only when there is enough going on to be worth two passes.
     if include_open and features.get("edits_today", 0) >= 3:
         spec = OPEN["avoiding"]
         questions.append(
@@ -206,23 +231,33 @@ def conclusion_from(
 ) -> tuple[str, float, str | None]:
     """The sentence the twin would stand behind, its confidence, and which rule drove it.
 
-    The conclusion is taken from the ``useful`` question rather than assembled from all of them,
-    because a judgment has to be a single falsifiable claim with a date on it. "He is avoiding
-    something and it has been three weeks and it is probably not worth interrupting" cannot be
-    settled; "this will not be used" can.
+    One question's answer, never an assembly of several, because a judgment has to be a single
+    falsifiable claim with a date on it. "He is avoiding something and it has been three weeks
+    and it is probably not worth interrupting" cannot be settled; "this will not be used" can.
     """
     core = core_of(ontology)
     useful = results.get("useful") or {}
     probs: dict[str, float] = useful.get("probabilities") or {}
     p_not_used = float(probs.get(core["no"], 0.0))
 
-    triggered: str | None = None
+    # A claim written about this situation outranks the standing question, because the standing
+    # question has one answer and this one is about what just happened. ABSTAIN means the model
+    # could not find anything falsifiable to say about it, and then the core sentence — stale as
+    # it is — is still a claim that can be settled, which an abstention is not.
+    claim = results.get("claim") or {}
+    chosen = str(claim.get("selected") or "").strip()
+    if chosen and chosen != ABSTAIN:
+        confidence = float((claim.get("probabilities") or {}).get(chosen, 0.0))
+        return chosen, confidence, _triggered_rule(questions, results)
+    return core["conclusion"], p_not_used, _triggered_rule(questions, results)
+
+
+def _triggered_rule(questions: list[Question], results: dict[str, Any]) -> str | None:
+    """Which of the person's own rules fired, if any. Their words, not ours."""
     for q in questions:
         if q.get("source") != "rule":
             continue
         rule_probs = (results.get(q["id"]) or {}).get("probabilities") or {}
         if float(rule_probs.get(YES, 0.0)) >= 0.75:
-            triggered = str(q.get("from_", "")).removeprefix("rule:")
-            break
-
-    return core["conclusion"], p_not_used, triggered
+            return str(q.get("from_", "")).removeprefix("rule:")
+    return None

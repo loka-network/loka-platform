@@ -202,13 +202,24 @@ def utterance(
     due_at: datetime,
     calibrated: bool,
     repeating: bool = False,
+    said_recently: tuple[str, ...] = (),
 ) -> str:
     """The sentence itself.
 
-    Three things are always in it when they exist, because each one is doing a job:
-    the rule, so the user hears their own words and not the system's; the basis, so the claim
-    is checkable rather than asserted; and the date, because a guess with a settlement day on it
-    is the only kind that can ever be wrong out loud.
+    Three things are in it when they exist, because each one is doing a job: the rule, so the
+    user hears their own words and not the system's; the basis, so the claim is checkable
+    rather than asserted; and the date, because a guess with a settlement day on it is the only
+    kind that can ever be wrong out loud.
+
+    Each of those is also a fixed string, and saying all of them on every message turned a
+    judgment into a form: three replies in a row shared sixty of their eighty characters, and
+    what was actually different — the claim — was the part nobody could find. ``said_recently``
+    is what this twin actually put on screen lately, and a part already in there is dropped.
+    Matching against the sentences themselves rather than against a set of flags means there is
+    one place a part can be named, which is the template it comes from.
+
+    The claim, the stake and the date are in every message regardless, because those three are
+    what make it a judgment rather than a remark.
     """
     # The conclusion is a sentence the model wrote, so it may or may not end in a full stop,
     # while every template here continues it rather than following it. Trimming the terminator
@@ -225,9 +236,16 @@ def utterance(
         stake = t("utterance.stake", tenths=digits[10 - tenths] if 1 <= tenths <= 10 else "")
         return t("utterance.unchanged", conclusion=conclusion, stake=stake)
 
+    def fresh(part: str) -> bool:
+        return not any(part in spoken for spoken in said_recently)
+
     parts: list[str] = []
+    # Quoting someone's own rule back at them lands once. By the third message in an hour it is
+    # a letterhead, and it pushes the claim into the middle of the sentence.
     if rule_text:
-        parts.append(t("utterance.by_your_own_rule", rule=rule_text))
+        prefix = t("utterance.by_your_own_rule", rule=rule_text)
+        if fresh(prefix):
+            parts.append(prefix)
 
     tenths = int(round(confidence * 10))
     digits = t("utterance.tenths_digits")
@@ -235,10 +253,16 @@ def utterance(
     parts.append(t(f"utterance.{tone}", conclusion=conclusion, stake=stake))
 
     if basis:
-        parts.append(t("utterance.basis", basis=basis))
+        line = t("utterance.basis", basis=basis)
+        if fresh(line):
+            parts.append(line)
     parts.append(t("utterance.due", date=due_at.strftime(t("utterance.date_format"))))
+    # The caveat is honest and it is the same sentence every time; said once it is a disclosure,
+    # said on every message it is noise that trains the reader to skip the end of the line.
     if not calibrated:
-        parts.append(t("utterance.uncalibrated"))
+        caveat = t("utterance.uncalibrated")
+        if fresh(caveat):
+            parts.append(caveat)
     return "".join(parts)
 
 

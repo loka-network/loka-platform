@@ -341,12 +341,27 @@ def test_the_held_count_sits_under_the_thread() -> None:
     assert client.get(f"/v1/twins/{twin_id}/messages").json()["held_today"] == 3
 
 
-def test_it_does_not_say_the_same_sentence_twice() -> None:
-    """A twin tracks one question, so its claim is the same claim every time — which is the
-    point, and is also why repeating the whole sentence reads as not having listened."""
+def test_two_different_things_get_two_different_claims() -> None:
+    """The claim is about what was said, not about the twin's standing question.
+
+    This used to assert the opposite -- that the claim is the same every time, because it was
+    always the one sentence extracted at registration and only its probability moved. On screen
+    that read as a fortune cookie: three replies, the same advice, a different number, none of
+    it about what the person had just told it."""
     twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
     first = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "又跌了 5 个点"}).json()
     second = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "要不要再补一次仓"}).json()
+
+    assert first["conclusion"] != second["conclusion"]
+
+
+def test_it_does_not_say_the_same_sentence_twice() -> None:
+    """When the claim really has not moved, saying the whole sentence again reads as not
+    having listened, so it says that instead."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    said = "又跌了 5 个点"
+    first = client.post(f"/v1/twins/{twin_id}/tell", json={"text": said}).json()
+    second = client.post(f"/v1/twins/{twin_id}/tell", json={"text": said}).json()
 
     assert first["conclusion"] == second["conclusion"], "the claim has not changed"
     assert first["utterance"] != second["utterance"], "but it does not say it the same way"

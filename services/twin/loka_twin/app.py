@@ -32,7 +32,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import composer, growth, identity, selfcontext, settler, speaker
+from . import composer, growth, identity, incoming, selfcontext, settler, speaker
 from . import judge as judging
 from . import profile as profiling
 from . import text as text_module
@@ -695,7 +695,9 @@ def _run_pipeline(
     resident = (twin.get("resident_context") or "").strip()
     context_text = f"{resident}\n\n{body.state_text}" if resident else body.state_text
 
-    questions = composer.compose(ontology, body.features)
+    questions = composer.compose(
+        ontology, body.features, about_what_they_said=(body.trigger == "told")
+    )
     judged = _backend.judge(context_text, questions)
     results = judged["results"]
 
@@ -746,11 +748,16 @@ def _run_pipeline(
     recent = _store.list_judgments(body.twin_id, since=now - timedelta(hours=REPEAT_WINDOW_HOURS),
                                    spoke=True)
     repeating = any(j["conclusion"] == conclusion for j in recent)
+    # What it actually put on screen lately, so the fixed parts of the sentence are said once
+    # and not on every line. Read from the ledger rather than tracked separately: what matters
+    # is what the person has already read.
+    said_recently = tuple(str(j.get("utterance_text") or "") for j in recent)
 
     text = (
         speaker.utterance(
             tone=tone, conclusion=conclusion, confidence=confidence, rule_text=rule_text,
             basis=basis, due_at=due_at, calibrated=calibrated, repeating=repeating,
+            said_recently=said_recently,
         )
         if tone != "silent"
         else None
@@ -876,6 +883,35 @@ def tell(twin_id: str, body: Tell) -> dict[str, Any]:
     text = body.text.strip()
     if not text:
         raise HTTPException(422, "nothing to tell")
+
+    # Some messages have nothing in them to be right or wrong about. Answering them without
+    # sealing anything is not the twin declining to work: a guess about an acknowledgement is a
+    # row that can never be settled, and a guess about a path it cannot open claims it looked.
+    kind = incoming.classify(text)
+    if kind != "judgeable":
+        reply = incoming.reply_for(kind)
+        # Kept as a context so the thread still shows what they said, with the trigger naming
+        # why nothing was judged. Contexts are evidence; only judgments are commitments.
+        _store.add_context(
+            {
+                "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
+                "twin_id": twin_id,
+                "state_text": text,
+                "features": {"unjudgeable": kind},
+                "trigger": "told",
+                "observed_at": _now(),
+            }
+        )
+        return {
+            "twin_id": twin_id,
+            "reply": reply,
+            "judged": False,
+            "why_not": kind,
+            "heard": profiling.heard(twin.get("profile") or {}),
+            "ontology_version": (_store.get_ontology(twin_id) or {}).get("version", 0),
+            "rewrote_ontology": False,
+            "stage": _stage_for(twin_id).as_dict(),
+        }
 
     profile = {**(twin.get("profile") or {}), "current_thing": text}
     _store.update_profile(twin_id, profile, profiling.resident_context(profile))

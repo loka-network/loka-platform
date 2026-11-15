@@ -18,7 +18,7 @@ from typing import Any, Iterator
 
 import pytest
 from fastapi.testclient import TestClient
-from loka_twin import composer, growth, identity, judge, profile, settler, speaker
+from loka_twin import composer, growth, identity, incoming, judge, profile, settler, speaker
 from loka_twin.app import app
 from loka_twin.store import MemoryStore, SealViolation
 from loka_twin.text import t
@@ -978,3 +978,67 @@ def test_health_separates_a_configured_endpoint_from_a_working_one() -> None:
     assert "judge_reachable" in body
     if body["judge_backend"] == "stub":
         assert body["judge_reachable"] is None
+
+
+# ═══════════════════════════════════ what came in ════════════════════════════════════
+
+
+def test_an_acknowledgement_is_not_a_situation() -> None:
+    """Sealing a guess about two words of assent puts a row in the ledger that no date can
+    ever settle, and answers with a stake and a deadline about nothing that was said."""
+    for text in ("好", "嗯", "开始吧", "ok", "收到"):
+        assert incoming.classify(text) == "acknowledgement", text
+
+
+def test_a_path_or_a_link_is_not_a_situation_either() -> None:
+    """The failure worth more than the rest put together: handed a path, it judged the string,
+    which told the person it had looked. It has no observer and cannot open anything."""
+    assert incoming.classify("/Users/someone/go/src/github/project") == "path"
+    assert incoming.classify("~/work/repo/main.go") == "path"
+    assert incoming.classify("C:\\Users\\someone\\project") == "path"
+    assert incoming.classify("https://github.com/someone/project") == "link"
+    # A sentence that mentions one is still a sentence.
+    assert incoming.classify("我在 /srv/app 那个目录下卡了两天了") == "judgeable"
+
+
+def test_telling_it_something_unjudgeable_seals_nothing() -> None:
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    before = len(client.get(f"/v1/twins/{twin_id}/messages").json()["messages"])
+
+    body = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "开始吧"}).json()
+    assert body["judged"] is False
+    assert body["why_not"] == "acknowledgement"
+    assert body["reply"]
+    assert "judgment_id" not in body
+
+    path = client.post(
+        f"/v1/twins/{twin_id}/tell", json={"text": "/Users/someone/repo/x"}
+    ).json()
+    assert path["judged"] is False and path["why_not"] == "path"
+
+    # Still in the thread -- it is evidence of what was said, just not a commitment.
+    after = client.get(f"/v1/twins/{twin_id}/messages").json()["messages"]
+    assert len(after) > before
+    assert not any(m.get("judgment_id") for m in after if m["kind"] == "said_by_twin")
+
+
+def test_the_fixed_parts_of_the_sentence_are_said_once() -> None:
+    """Three replies in a row shared sixty of their eighty characters, and the part that was
+    actually different -- the claim -- was the part nobody could find."""
+    due = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    common: dict[str, Any] = dict(
+        tone="ask", confidence=0.6, rule_text="投入超过两周，怀疑的声音必须被放大",
+        basis="你刚跟我说的", due_at=due, calibrated=False,
+    )
+    first = speaker.utterance(conclusion="这一版来不及在月底上线", **common)
+    second = speaker.utterance(
+        conclusion="换 PoUW 之后节点数会掉", said_recently=(first,), **common
+    )
+
+    for part in (t("utterance.uncalibrated"), t("utterance.basis", basis="你刚跟我说的")):
+        assert part in first and part not in second
+    assert t("utterance.by_your_own_rule", rule=common["rule_text"]) not in second
+    # What makes it a judgment stays in both.
+    assert "换 PoUW 之后节点数会掉" in second
+    assert t("utterance.stake", tenths="六") in second
+    assert "12 月 15 日" in second
