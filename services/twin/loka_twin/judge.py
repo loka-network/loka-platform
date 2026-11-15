@@ -154,6 +154,10 @@ class StubBackend:
     name = "stub"
     model = "stub"
 
+    def reachable(self) -> bool | None:
+        """None: there is nothing to reach, so neither "up" nor "down" is the truth."""
+        return None
+
     def complete(self, system: str, user: str) -> tuple[str, int, int] | None:
         """No. There is no cue-reading that produces someone's ontology from a sentence.
 
@@ -284,6 +288,30 @@ class ChatBackend:
             int(usage.get("prompt_tokens", 0)),
             int(usage.get("completion_tokens", 0)),
         )
+
+    def reachable(self) -> bool | None:
+        """Whether the endpoint is actually there, right now.
+
+        Having an endpoint configured and having one that answers are different facts, and for
+        most of a day they looked the same from outside: a firewall silently dropped every
+        packet from the container to the model, and the service still reported the chat backend
+        because that is only a statement about environment variables. What it cost was two
+        silent fallbacks (generic roles, no quiet hours) that read as the model's work.
+
+        Lists models rather than running one: no inference, no tokens, and a short timeout, so
+        this can sit behind a container healthcheck without becoming a load of its own.
+        """
+        import httpx
+
+        try:
+            response = httpx.get(
+                f"{self._base}/models",
+                headers={"Authorization": f"Bearer {self._key}"},
+                timeout=5.0,
+            )
+            return response.status_code < 400
+        except Exception:
+            return False
 
     def complete(self, system: str, user: str) -> tuple[str, int, int] | None:
         """One free-form call, for the work that is reading rather than judging.

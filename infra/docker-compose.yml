@@ -99,8 +99,24 @@ services:
     # Our own model runs behind an SSH tunnel held open on the host, so the endpoint the
     # container has to reach is the host's own loopback and not its own. Without this the
     # container resolves 127.0.0.1 to itself and the judge silently falls back to the stub.
+    #
+    # The host firewall has to allow it too. A container dialling a host port counts as
+    # incoming, so a default-deny ufw drops it — and because it drops rather than rejects,
+    # the symptom is a timeout from inside the container while curl on the host succeeds:
+    #
+    #   ufw allow from 172.16.0.0/12 to any port 18000 proto tcp comment 'twin -> model'
+    #
+    # That rule persists across reboots. The tunnel does not — see deploy/README.
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # Reports unhealthy when the model endpoint stops answering, which is what happens every
+    # time the tunnel dies. Without it a broken link is invisible until the next judgment.
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import json,urllib.request,sys; sys.exit(0 if json.load(urllib.request.urlopen('http://127.0.0.1:8100/health',timeout=5)).get('judge_reachable') is not False else 1)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
     depends_on:
       postgres:
         condition: service_healthy

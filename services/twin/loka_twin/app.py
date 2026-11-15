@@ -365,6 +365,11 @@ def health() -> dict[str, Any]:
         "store": type(_store).__name__,
         "judge_backend": _backend.name,
         "judge_model": _backend.model,
+        # Configured and working are different facts. ``judge_backend`` is only a statement
+        # about environment variables; this one dials the endpoint. False here with "chat"
+        # above is the specific failure that otherwise shows up as a twin whose roles are
+        # generic and whose quiet hours went missing, with nothing anywhere saying why.
+        "judge_reachable": _backend.reachable(),
         # Open or not. Reported because the default is open and a forgotten token in production
         # is otherwise silent — a deployment can only be checked for this if it says so.
         "auth": "token" if os.getenv("LOKA_TWIN_TOKEN") else "open",

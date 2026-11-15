@@ -1,0 +1,47 @@
+# Holds open the SSH tunnel the twin reaches its model through.
+#
+# The model listens on the GPU box's loopback only, so it is not reachable across the network
+# by design. This forwards it to a port on this host, which the twin container then dials as
+# host.docker.internal:18000.
+#
+# Install:
+#   cp infra/deploy/model-tunnel.service /etc/systemd/system/
+#   $EDITOR /etc/systemd/system/model-tunnel.service     # set the three values below
+#   systemctl daemon-reload && systemctl enable --now model-tunnel
+#   systemctl status model-tunnel
+#
+# The host firewall must also allow the container network to reach the forwarded port; a
+# default-deny ufw drops it silently and the symptom is a timeout inside the container while
+# curl on the host succeeds:
+#   ufw allow from 172.16.0.0/12 to any port 18000 proto tcp comment 'twin -> model'
+
+[Unit]
+Description=SSH tunnel to the model endpoint
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# 0.0.0.0 on the local side, not 127.0.0.1: the container is on another network namespace and
+# cannot reach a loopback-only bind. ExitOnForwardFailure turns "the port was already taken"
+# into a failed start instead of a tunnel that is up but forwarding nothing.
+ExecStart=/usr/bin/ssh -N \
+    -o ExitOnForwardFailure=yes \
+    -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=accept-new \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -i /root/.ssh/id_ed25519_gpu \
+    -p 40925 \
+    -L 0.0.0.0:18000:127.0.0.1:18000 \
+    root@20.33.104.13
+
+# No -f here: systemd needs the process to stay in the foreground to supervise it. A tunnel
+# dies from more than reboots -- a network blip, the far side restarting, the rented box going
+# away -- and each of those is silent, so restarting always and quickly is the point of this
+# file. StartLimit is left at the default so a far side that is genuinely gone stops the
+# retries rather than spinning.
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

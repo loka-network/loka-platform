@@ -962,3 +962,19 @@ def test_health_answers_without_a_token_so_a_probe_can_reach_it() -> None:
         body = client.get("/health").json()
         assert body["status"] == "ok"
         assert body["auth"] == "token"
+
+
+def test_health_separates_a_configured_endpoint_from_a_working_one() -> None:
+    """Reporting the chat backend says only that a variable was set. For most of a deployment
+    day those two facts looked identical from outside while a firewall dropped every packet,
+    and the visible result was a twin with generic roles and no quiet hours -- both of which
+    are the honest fallbacks, and neither of which says why it fell back."""
+    assert judge.StubBackend().reachable() is None      # nothing to reach, so not "down"
+
+    unreachable = judge.ChatBackend("http://127.0.0.1:9/v1", None, "m", timeout=1.0)
+    assert unreachable.reachable() is False
+
+    body = client.get("/health").json()
+    assert "judge_reachable" in body
+    if body["judge_backend"] == "stub":
+        assert body["judge_reachable"] is None
