@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
 import pytest
+from pathlib import Path
 from fastapi.testclient import TestClient
 from loka_twin import composer, growth, identity, incoming, judge, profile, settler, speaker
 from loka_twin.app import app
@@ -1011,10 +1012,14 @@ def test_telling_it_something_unjudgeable_seals_nothing() -> None:
     assert body["reply"]
     assert "judgment_id" not in body
 
+    # A path it cannot read is answered with the reason it cannot. It used to be a blanket
+    # "that is on your machine", which was the twin refusing the exact thing it had just
+    # asked for; now it tries to read it and only says so when there is nothing there.
     path = client.post(
         f"/v1/twins/{twin_id}/tell", json={"text": "/Users/someone/repo/x"}
     ).json()
-    assert path["judged"] is False and path["why_not"] == "path"
+    assert path["judged"] is False and path["why_not"] == "cannot_read"
+    assert path["reply"] == t("git_observer.no_such_dir")
 
     # Still in the thread -- it is evidence of what was said, just not a commitment.
     after = client.get(f"/v1/twins/{twin_id}/messages").json()["messages"]
@@ -1058,6 +1063,38 @@ def test_it_keeps_quiet_rather_than_saying_something_unsettleable() -> None:
     # The gate is the same filter the ballot uses, on purpose: one rule for what counts as
     # something this twin can be held to, applied wherever a sentence is about to become one.
     assert judge.claims_only(["这版结算层月底出不来"]) != []
+
+
+def test_handing_it_a_repository_is_something_it_can_actually_take() -> None:
+    """It asked for a repository, and then: a path got 「这是你机器上的路径，我现在还进不去」
+    and a link got 「这是个链接，我现在还打不开」. A request nobody can satisfy by any route,
+    dressed as an invitation, is worse than never asking."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    # This repository, which is a repository and is on this machine.
+    here = str(Path(__file__).resolve().parents[3])
+
+    body = client.post(f"/v1/twins/{twin_id}/material", json={"source": here}).json()
+    assert body["read"], "it says what it found before claiming anything about it"
+    assert body["facts"]["commits"] > 0
+    assert body["read"] in body["reply"], "and the person hears it, not just the verdict"
+
+    # Handing it over is opening the scope. The authorisation screen agreeing with what the
+    # twin can plainly see is the point: it already has this.
+    grants = {s["id"]: s["granted"] for s in
+              client.get(f"/v1/twins/{twin_id}/grants").json()["may_request"]}
+    assert grants["git"] is True
+    # And it is material, so it stops asking for some.
+    assert "material_ask" not in client.post(f"/v1/twins/{twin_id}/tick").json()
+
+
+def test_what_it_cannot_read_is_refused_with_the_reason() -> None:
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    missing = client.post(f"/v1/twins/{twin_id}/material", json={"source": "/no/such/place"})
+    assert missing.status_code == 422          # nothing is broken; it is just not there
+    assert missing.json()["detail"] == t("git_observer.no_such_dir")
+
+    not_a_repo = client.post(f"/v1/twins/{twin_id}/material", json={"source": "/tmp"})
+    assert not_a_repo.json()["detail"] == t("git_observer.not_a_repo")
 
 
 def test_a_question_put_to_the_twin_is_answered_not_bet_on() -> None:

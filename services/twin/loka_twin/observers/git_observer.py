@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -44,6 +46,37 @@ ABANDONED_AFTER_DAYS = 30
 #: How far back to look. A year of history is where the settled decisions are; a week of it is
 #: just today with more steps.
 DEFAULT_SINCE_DAYS = 365
+
+
+class NotARepository(RuntimeError):
+    """What they pointed at is not something this can read. Said, not logged."""
+
+
+def summarise_remote(url: str, since_days: int = DEFAULT_SINCE_DAYS) -> dict[str, Any]:
+    """The same summary, for a repository that is somewhere else.
+
+    Cloned bare and without a working tree into a temporary directory, read, and deleted in
+    the same call. Nothing of the repository is kept: what survives is the paragraph and the
+    counts, which is the same thing that leaves the machine when the observer is run by hand.
+
+    ``--bare`` rather than a normal clone because no file is ever opened -- the summary is
+    built from commit dates, touched paths and branch state -- and a working tree would mean
+    writing every file in the repository to disk for no reason.
+    """
+    if not url.startswith(("http://", "https://", "git@", "ssh://", "git://")):
+        raise NotARepository(t("git_observer.not_a_url"))
+    with tempfile.TemporaryDirectory(prefix="loka-scan-") as tmp:
+        into = os.path.join(tmp, "repo.git")
+        done = subprocess.run(
+            # No credential prompt: a private repository has to fail rather than hang on a
+            # server with nobody at the keyboard to type a password.
+            ["git", "clone", "--bare", "--quiet", "--filter=blob:none", url, into],
+            capture_output=True, text=True, check=False, timeout=180,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true"},
+        )
+        if done.returncode != 0:
+            raise NotARepository(t("git_observer.clone_failed"))
+        return summarise(into, since_days)
 
 
 def _git(repo: str, *args: str) -> str:
@@ -101,6 +134,20 @@ def _branches(repo: str) -> list[dict[str, Any]]:
 
 
 def summarise(
+    repo: str, since_days: int = DEFAULT_SINCE_DAYS, *, include_paths: bool = True
+) -> dict[str, Any]:
+    if not os.path.isdir(repo):
+        raise NotARepository(t("git_observer.no_such_dir"))
+    check = subprocess.run(
+        ["git", "-C", repo, "rev-parse", "--git-dir"],
+        capture_output=True, text=True, check=False,
+    )
+    if check.returncode != 0:
+        raise NotARepository(t("git_observer.not_a_repo"))
+    return _summarise(repo, since_days, include_paths=include_paths)
+
+
+def _summarise(
     repo: str, since_days: int = DEFAULT_SINCE_DAYS, *, include_paths: bool = True
 ) -> dict[str, Any]:
     """The whole of what gets uploaded: a paragraph and the counts behind it.

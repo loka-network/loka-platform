@@ -35,6 +35,7 @@ from pydantic import BaseModel, Field
 from . import composer, growth, identity, incoming, selfcontext, settler, speaker
 from . import judge as judging
 from . import profile as profiling
+from .observers import git_observer
 from . import text as text_module
 from .store import Store, build_store
 from .text import t
@@ -329,6 +330,14 @@ class PostContext(BaseModel):
     features: dict[str, Any] = {}
     trigger: str | None = None
     observed_at: datetime | None = None
+
+
+class Material(BaseModel):
+    """A repository the person is handing over, by path or by URL."""
+
+    #: A directory on the machine this service runs on, or a clone URL. Which one it is is
+    #: worked out here rather than asked for, because the person pastes whichever they have.
+    source: str
 
 
 class Settle(BaseModel):
@@ -696,6 +705,68 @@ def post_context(body: PostContext) -> dict[str, Any]:
                          body.observed_at)
 
 
+@app.post("/v1/twins/{twin_id}/material")
+def add_material(twin_id: str, body: Material) -> dict[str, Any]:
+    """Take the repository they just handed over, read it, and judge on it.
+
+    The twin asks for a repository and then has to be able to take one. It could not: a path
+    got "that is on your machine, I cannot reach it" and a URL got "that is a link, I cannot
+    open it", which is worse than never asking -- it is a request the person cannot satisfy by
+    any route, dressed as an invitation.
+
+    Both routes end in the same summary the standalone observer produces, and the same
+    pipeline. What is read is counts, directory names and which branches were abandoned; no
+    diffs, no file contents, no commit messages, no author names. A URL is cloned bare and
+    shallow into a temporary directory and deleted straight after, so nothing is kept but
+    the paragraph.
+    """
+    _twin_or_404(twin_id)
+    source = body.source.strip()
+    if not source:
+        raise HTTPException(400, "empty source")
+
+    try:
+        if _looks_like_url(source):
+            summary = git_observer.summarise_remote(source)
+        else:
+            summary = git_observer.summarise(os.path.expanduser(source))
+    except git_observer.NotARepository as exc:
+        # 422 and not 500: nothing is broken, the thing they pointed at is not a repository.
+        # The message is the twin's to say, so it comes back as text for the screen.
+        raise HTTPException(422, str(exc)) from exc
+
+    # Opening the scope is implied by handing it over. Recorded as a grant like any other,
+    # so the authorisation screen shows what was actually opened rather than disagreeing
+    # with what the twin can plainly see.
+    _store.set_grant(twin_id, "git", True)
+
+    # Invited: they just handed over the thing it asked for. A twin that asks for a
+    # repository, is given one, and then holds back because it is early days has answered a
+    # gesture of trust with a shrug.
+    judged = _run_pipeline(twin_id, summary["state_text"], summary["features"], "git_scan",
+                           invited=True)
+
+    # What it found, said back before anything is claimed about it. A twin that reads
+    # something and goes straight to a verdict gives the person no way to catch it having
+    # read the wrong repository, or the right one wrongly -- and the thing someone most
+    # wants from a twin that just learned something is to hear what it learned.
+    #
+    # Not sealed and not a judgment: it is a summary of facts, and there is nothing in it to
+    # be right or wrong about later. The judgment, if it made one, is separate and is.
+    spoken = judged.get("utterance") or judged.get("silence_reason") or ""
+    return {
+        "twin_id": twin_id,
+        "read": summary["state_text"],
+        "facts": summary["features"],
+        "reply": t("material.read_it", summary=summary["state_text"], then=spoken),
+        **judged,
+    }
+
+
+def _looks_like_url(source: str) -> bool:
+    return source.startswith(("http://", "https://", "git@", "ssh://", "git://"))
+
+
 def _run_pipeline(
     twin_id: str,
     state_text: str,
@@ -751,7 +822,13 @@ def _run_pipeline(
     context_text = f"{resident}\n\n{body.state_text}" if resident else body.state_text
 
     questions = composer.compose(
-        ontology, body.features, about_what_they_said=(body.trigger == "told")
+        ontology, body.features,
+        # A claim about *this* situation, whenever there is a concrete one. It used to be
+        # only what they typed, so a repository the twin had just read -- six commits, three
+        # branches opened and never touched again -- composed no claim at all, fell back to
+        # the core sentence, found advice there and went quiet. Reading someone's work and
+        # then having nothing to say about it is the failure this exchange exists to avoid.
+        about_what_they_said=body.trigger in ("told", "git_scan"),
     )
     judged = _backend.judge(context_text, questions)
     results = judged["results"]
@@ -957,8 +1034,21 @@ def tell(twin_id: str, body: Tell) -> dict[str, Any]:
     # sealing anything is not the twin declining to work: a guess about an acknowledgement is a
     # row that can never be settled, and a guess about a path it cannot open claims it looked.
     kind = incoming.classify(text)
-    if kind != "judgeable":
+
+    # A path or a link is the twin being handed the thing it asked for. It used to answer
+    # "that is on your machine, I cannot reach it" / "that is a link, I cannot open it",
+    # which turned its own request into one the person could not satisfy by any route. Try
+    # to read it; only if it is not a repository does it go back to saying so, and then with
+    # the reason rather than with a blanket refusal.
+    if kind in ("path", "link"):
+        try:
+            return {**add_material(twin_id, Material(source=text)), "judged": True}
+        except HTTPException as exc:
+            kind, reply = "cannot_read", str(exc.detail)
+    else:
         reply = incoming.reply_for(kind)
+
+    if kind != "judgeable":
         # Kept as a context so the thread still shows what they said, with the trigger naming
         # why nothing was judged. Contexts are evidence; only judgments are commitments.
         _store.add_context(
@@ -1254,6 +1344,15 @@ def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
             "kind": "said_by_twin",
             "at": judgment["created_at"],
             "text": judgment["utterance_text"],
+            # The claim on its own, beside the sentence it was spoken in.
+            #
+            # ``text`` is the whole utterance -- the rule that fired, the claim, the stake,
+            # what it was going on, the date, the caveat -- and read as one run-on paragraph
+            # nobody can find the part that is the judgment. The sentence stays exactly as it
+            # was said, because it is what was sealed and the seal is over the record, not
+            # over a display copy. This is the same claim, carried separately so a screen can
+            # lead with it and put the rest in the margin.
+            "conclusion": judgment["conclusion"],
             "judgment_id": judgment["judgment_id"],
             "tone": judgment["tone"],
             "confidence": judgment["confidence"],
