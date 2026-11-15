@@ -1044,6 +1044,48 @@ def test_the_fixed_parts_of_the_sentence_are_said_once() -> None:
     assert "12 月 15 日" in second
 
 
+def test_a_whole_conversation_lands_in_one_ledger() -> None:
+    """Four things said produced four domains of one judgment each, and calibration needs
+    fifty settled in a domain -- so the twin could judge all day and never leave stage 0.
+
+    Two causes, both fixed here: the domain used to depend on which questions this turn
+    happened to compose, and each re-reading of the person wrote whatever new wording of the
+    domain the model came up with. The question may be re-read; the ledger is fixed."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    for text in ("这版架构还要不要接着改", "这周又加了两天班", "要不要把节点数砍一半",
+                 "客户说下个月才能给反馈"):
+        client.post(f"/v1/twins/{twin_id}/tell", json={"text": text})
+
+    mine = composer.domain_of(client.get(f"/v1/twins/{twin_id}/ontology").json())
+    domains = client.get(f"/v1/twins/{twin_id}/record").json()["domains"]
+    judged = {d["domain"]: d["judged"] for d in domains if d["judged"]}
+    # Every judgment about them is in their one ledger. The twin's reading of their state is
+    # its own count on purpose -- being right about a mood is not being right about the work.
+    assert set(judged) <= {mine, t("learning_ask.domain")}
+    assert judged[mine] == 4
+
+
+def test_rereading_someone_does_not_open_a_new_ledger() -> None:
+    """The model writes the domain in free text and writes it differently every time, so a
+    rewrite that kept its own domain silently started the count over."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    core = {"domain": "判断一笔仓位该不该砍", "question": "这笔还拿得住吗",
+            "yes": "拿得住", "no": "拿不住", "conclusion": "砍"}
+    base = {"roles": [{"id": "r1", "label": "别停", "stance": "接着做", "loud_when": ""}],
+            "rules": [], "source": "user_edited"}
+    # The first core written names the ledger.
+    client.put(f"/v1/twins/{twin_id}/ontology", json={**base, "core": core})
+    # A re-reading, with the model's new wording of everything including the domain.
+    client.put(
+        f"/v1/twins/{twin_id}/ontology",
+        json={**base, "core": {**core, "domain": "交易里的取舍", "question": "值得吗"}},
+    )
+
+    after = client.get(f"/v1/twins/{twin_id}/ontology").json()
+    assert after["core"]["question"] == "值得吗"              # the question did change
+    assert after["core"]["domain"] == "判断一笔仓位该不该砍"   # the ledger did not
+
+
 def test_a_reply_with_nothing_sealed_still_stays_in_the_thread() -> None:
     """It answered, the person read it, and then the thread reloaded and the answer was gone:
     twin lines are built from judgments, and this reply is deliberately not one. It lives on

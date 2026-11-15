@@ -213,17 +213,21 @@ def compose(
     return questions
 
 
-def domain_of(questions: list[Question], ontology: dict[str, Any]) -> str:
+def domain_of(ontology: dict[str, Any]) -> str:
     """Which domain this judgment counts towards.
 
     Calibration is per domain and never global, because "it is right 70% of the time" across
     unrelated kinds of question is a number with no referent — and because a twin qualifies to
     advise in a domain, not in general.
+
+    This twin has one domain, and it is the one read off this person at registration. It used
+    to depend on which questions this particular turn happened to compose -- the core domain
+    when the core question was among them, a generic one otherwise -- which split one
+    conversation across two ledgers for a reason the person could not see. Which questions got
+    asked is a property of the turn; what the twin is being judged on is a property of the twin.
     """
-    for q in questions:
-        if q["id"] == "useful":
-            return core_of(ontology)["domain"]
-    return str(ontology.get("default_domain") or t("fallback_domain"))
+    domain = str(core_of(ontology).get("domain") or "").strip()
+    return domain or str(ontology.get("default_domain") or t("fallback_domain"))
 
 
 def conclusion_from(

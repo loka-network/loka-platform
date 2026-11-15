@@ -597,6 +597,22 @@ def get_ontology(twin_id: str, version: int | None = None) -> dict[str, Any]:
     }
 
 
+def _keep_domain(previous: dict[str, Any] | None, core: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A new core, written into the ledger the twin already has.
+
+    ``domain`` is not a description, it is the name of a calibration bucket: every judgment
+    files under it and a bucket needs tens of settled entries before it means anything. The
+    model writes that name in free text, and it writes a slightly different one every time it
+    is asked -- so letting each rewrite carry its own domain opens a fresh, empty ledger on
+    every rewrite and the twin can never leave stage 0 however much it judges. The question
+    and the voices may be re-read; which ledger the answers land in is fixed the first time.
+    """
+    if core is None:
+        return (previous or {}).get("core")
+    held = ((previous or {}).get("core") or {}).get("domain")
+    return {**core, "domain": held} if held else core
+
+
 @app.put("/v1/twins/{twin_id}/ontology")
 def put_ontology(twin_id: str, body: PutOntology) -> dict[str, Any]:
     """Write a new version. Never an update: a sealed judgment cites the version it was
@@ -614,7 +630,7 @@ def put_ontology(twin_id: str, body: PutOntology) -> dict[str, Any]:
             # Carried forward unless this call replaces it. Editing a role is not a request to
             # go back to asking everyone the same question, and dropping it here would quietly
             # move every later judgment into a different domain from the earlier ones.
-            "core": body.core if body.core is not None else previous.get("core"),
+            "core": _keep_domain(previous, body.core),
             "source": body.source,
         }
     )
@@ -709,7 +725,7 @@ def _run_pipeline(
             if chosen and chosen != composer.ABSTAIN:
                 _store.bump_emergent(body.twin_id, str(chosen))
 
-    domain = composer.domain_of(questions, ontology)
+    domain = composer.domain_of(ontology)
     conclusion, confidence_raw, triggered_rule = composer.conclusion_from(
         questions, results, ontology
     )
@@ -936,7 +952,8 @@ def tell(twin_id: str, body: Tell) -> dict[str, Any]:
                 {
                     "twin_id": twin_id, "state": "published",
                     "roles": extracted["roles"], "rules": profiling.rules_for(extracted["roles"]),
-                    "permissions": onto["permissions"], "core": extracted["core"],
+                    "permissions": onto["permissions"],
+                    "core": _keep_domain(onto, extracted["core"]),
                     "source": "model_from_tell",
                 }
             )
