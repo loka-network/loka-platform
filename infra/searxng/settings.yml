@@ -4,18 +4,23 @@
 # here is SearXNG's own default.
 #
 # The secret key is NOT here: it comes from SEARXNG_SECRET in the compose file, so this file
-# can sit in git.
+# can sit in git. Likewise the contact URL (SEARXNG_CONTACT_URL), which Wikipedia requires.
 
 use_default_settings:
   engines:
-    # Only these. A host in mainland China reaches bing / baidu / sogou; google is left out
-    # because from there it times out on every query and slows every search down with it.
-    # A host abroad can add "google" and "brave" to this list.
+    # Chosen for a host abroad, which is where this is deployed. First deployment had bing /
+    # baidu / sogou / duckduckgo / github / arxiv / wikipedia and returned zero results for
+    # everything: duckduckgo answered the host's IP with CAPTCHAs, baidu and sogou find nothing
+    # from outside China, and wikipedia refused to load without a contact URL. The twin falls
+    # back to GitHub / Wikipedia / arXiv's own APIs when this returns nothing, so an empty
+    # answer here degrades the search rather than ending it.
+    #
+    # A host in mainland China: swap brave / mojeek / google for baidu / sogou.
     keep_only:
+      - brave
+      - mojeek
       - bing
-      - baidu
-      - sogou
-      - duckduckgo
+      - google
       - wikipedia
       - github
       - arxiv

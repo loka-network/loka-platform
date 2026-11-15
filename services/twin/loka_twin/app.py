@@ -1514,7 +1514,14 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
 
     if kind != "judgeable":
         # A path it could not read gets the reason verbatim: that is a fact, not a mood.
-        spoken = None if fixed else say()
+        # Asked whether it is an AI: the answer is yes, in the first sentence. Left to the
+        # general rule it answered "I'm the sidekick you wrote yourself", which is true and
+        # evades the question.
+        spoken = None if fixed else (
+            voice.reply(_backend, system=system + "\n\n" + t("voice.who_hint"),
+                        history=history, said=text)
+            if kind == "who_are_you" else say()
+        )
         reply = spoken["text"] if spoken else (fixed or incoming.reply_for(kind) or "")
         context_id = f"ctx_{uuid.uuid4().hex[:8]}"
         # Kept as a context so the thread still shows what they said, with the trigger naming

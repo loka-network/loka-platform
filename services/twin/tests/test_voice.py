@@ -151,7 +151,7 @@ def test_the_system_prompt_names_them_and_what_it_already_thinks() -> None:
 
 
 def test_the_bubbles_are_at_most_three() -> None:
-    assert voice.bubbles("a\nb\nc\nd") == ["a", "b", "cd"]
+    assert voice.bubbles("a\nb\nc\nd") == ["a", "bcd"]
     assert voice.clean("<think>hmm</think>\n分身：好的") == "好的"
 
 
@@ -164,3 +164,12 @@ def test_goodbyes_and_who_are_you_are_answered_not_judged() -> None:
         body = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "你是AI吗"}).json()
     assert body["reply"] == "是，我是你的 AI 分身"
     assert "judgment_id" not in body
+
+
+def test_a_question_after_a_question_is_dropped() -> None:
+    history = [{"role": "user", "content": "好累"}, {"role": "assistant", "content": "怎么了？"}]
+    assert voice._fewer_questions(["先睡吧", "明天还改吗？"], history) == ["先睡吧"]
+    # Not when it is all there is to say, and not when it did not just ask.
+    assert voice._fewer_questions(["明天还改吗？"], history) == ["明天还改吗？"]
+    calm = [{"role": "assistant", "content": "先睡吧。"}]
+    assert voice._fewer_questions(["好", "明天还改吗？"], calm) == ["好", "明天还改吗？"]

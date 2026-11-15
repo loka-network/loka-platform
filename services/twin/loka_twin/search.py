@@ -81,18 +81,31 @@ def status() -> dict[str, Any]:
     if not base:
         return {"search_backend": "keyless", "search_reachable": None}
     try:
-        resp = httpx.get(f"{base}/search", params={"q": "test", "format": "json"},
-                         timeout=5.0, headers={"User-Agent": _UA})
-        ok = resp.status_code == 200 and "results" in resp.json()
+        resp = httpx.get(f"{base}/search", params={"q": "proof of work", "format": "json"},
+                         timeout=8.0, headers=_SEARXNG_HEADERS)
+        body = resp.json() if resp.status_code == 200 else {}
     except Exception:
-        ok = False
-    return {"search_backend": "searxng", "search_reachable": ok,
-            "search_fallback": None if ok else "keyless"}
+        body = {}
+    # Reachable is not the same as useful: the first deployment answered 200 with zero results
+    # on every query, because every engine behind it was blocked or misconfigured.
+    results = len(body.get("results") or [])
+    return {
+        "search_backend": "searxng",
+        "search_reachable": bool(body),
+        "search_results_for_probe": results,
+        "search_unresponsive": [e[0] for e in body.get("unresponsive_engines") or []],
+        "search_fallback": None if results else "keyless",
+    }
+
+
+#: SearXNG's bot detection logs an error for every request without a client address; the
+#: twin is its only client, on the compose network, so it says so.
+_SEARXNG_HEADERS = {"User-Agent": _UA, "X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"}
 
 
 def _searxng(base: str, query: str) -> list[dict[str, str]]:
     resp = httpx.get(f"{base}/search", params={"q": query, "format": "json"},
-                     timeout=15.0, headers={"User-Agent": _UA})
+                     timeout=15.0, headers=_SEARXNG_HEADERS)
     resp.raise_for_status()
     return [{"title": r.get("title", ""), "url": r.get("url", ""),
              "snippet": r.get("content", "")} for r in resp.json().get("results", [])]

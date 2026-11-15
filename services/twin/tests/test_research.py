@@ -168,3 +168,40 @@ def test_asking_whether_it_can_look_things_up_is_not_an_errand() -> None:
     for errand, topic in (("帮我查一下 Pearl 的 PoUW", "Pearl 的 PoUW"),
                           ("研究一下 EigenLayer 的再质押", "EigenLayer 的再质押")):
         assert incoming.research_topic(errand) == topic
+
+
+def test_an_empty_searxng_falls_back_instead_of_finding_nothing(monkeypatch) -> None:
+    """The first deployment's SearXNG answered every query with 200 and zero results -- every
+    engine behind it blocked -- and every research job "failed" in a second."""
+    monkeypatch.setenv("LOKA_SEARCH_URL", "http://searxng:8080")
+    monkeypatch.setattr(search, "_searxng", lambda base, q: [])
+    monkeypatch.setattr(search, "_keyless", lambda q: [
+        {"title": "hetu-project/pearl-pouw-analysis", "url": "https://github.com/x/y",
+         "snippet": "PoUW"}])
+    assert [r["url"] for r in search.search("pearl pouw")] == ["https://github.com/x/y"]
+
+
+def test_it_comes_back_to_say_it_found_nothing() -> None:
+    """It said "I'll go and look" and then, when the search failed, never said anything."""
+    twin_id = _twin()
+    with _web_and_model():
+        backend = app_module._backend
+        faked = backend.complete
+
+        def irrelevant(system: str, user: str):
+            if "记笔记" in user:
+                return json.dumps({"relevant": False, "summary": "", "points": []}), 1, 1
+            return faked(system, user)
+
+        backend.complete = irrelevant  # type: ignore[method-assign]
+        client.post(f"/v1/twins/{twin_id}/tell", json={"text": "去查一下 Pearl 的 PoUW"})
+    last = client.get(f"/v1/twins/{twin_id}/messages").json()["messages"][-1]
+    assert last["kind"] == "replied_by_twin" and "没找到" in last["text"]
+
+
+def test_it_comes_back_to_say_what_it_found() -> None:
+    twin_id = _twin()
+    with _web_and_model():
+        client.post(f"/v1/twins/{twin_id}/tell", json={"text": "去查一下 Pearl 的 PoUW"})
+    last = client.get(f"/v1/twins/{twin_id}/messages").json()["messages"][-1]
+    assert "查完「Pearl 的 PoUW」了" in last["text"] and "矩阵乘法" in last["text"]

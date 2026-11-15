@@ -37,8 +37,9 @@ from .text import t
 #: not so much that a 9B model loses the latest line in the middle of the context.
 HISTORY_TURNS = 16
 
-#: At most this many chat bubbles per reply. More than three in a row reads as a wall.
-MAX_BUBBLES = 3
+#: At most this many chat bubbles per reply. Asked for "one or two, three at most", the 9B
+#: model sent three every time, the third usually a question tacked on; so it is enforced here.
+MAX_BUBBLES = 2
 
 _THINK = re.compile(r"<think>.*?</think>", re.S)
 _EMOJI = re.compile(
@@ -177,6 +178,24 @@ def bubbles(text: str) -> list[str]:
 # ═══════════════════════════════════════ speaking ════════════════════════════════════════
 
 
+def _asks(text: str) -> bool:
+    return text.rstrip().endswith(tuple(t("voice.question_marks")))
+
+
+def _fewer_questions(parts: list[str], history: list[dict[str, str]]) -> list[str]:
+    """Drop a closing question when the last thing it said was a question too.
+
+    Told not to end every reply with a question, it ended nearly every reply with one -- the
+    interviewer's habit, and the single most machine-like thing left in how it talked. A
+    question after a question is the case that reads worst, so that one is cut outright,
+    provided there is something left to say without it.
+    """
+    last = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
+    if len(parts) > 1 and _asks(parts[-1]) and _asks(last):
+        return parts[:-1]
+    return parts
+
+
 def _speak(backend: Converses, messages: list[dict[str, str]]) -> dict[str, Any] | None:
     tokens_in = tokens_out = 0
     first = backend.converse(messages)
@@ -206,7 +225,7 @@ def _speak(backend: Converses, messages: list[dict[str, str]]) -> dict[str, Any]
         if problems(draft):
             draft = _trim(draft)
 
-    parts = bubbles(draft)
+    parts = _fewer_questions(bubbles(draft), messages)
     if not parts:
         return None
     return {

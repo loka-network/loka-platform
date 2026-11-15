@@ -135,8 +135,7 @@ services:
   # "http://searxng:8080/search?q=test&format=json"`.
   #
   # What it can find depends on this host's network, not ours: it is this host that calls the
-  # engines. infra/searxng/settings.yml lists which ones are on; a host in mainland China should
-  # rely on bing / baidu / sogou, a host abroad can add google.
+  # engines. infra/searxng/settings.yml lists which ones are on (chosen for a host abroad).
   searxng:
     image: searxng/searxng:latest
     environment:
@@ -144,6 +143,11 @@ services:
       # before `up`; the default only exists so a first local run starts.
       SEARXNG_SECRET: "${SEARXNG_SECRET:-change-me-loka-twin-searxng}"
       SEARXNG_BASE_URL: "http://searxng:8080/"
+      # Wikipedia's API asks every client for a way to reach its operator, and SearXNG will
+      # not load the wikipedia engine without one. A URL or a mailto: of whoever runs this
+      # host; set it in the shell or .env. Unset, the wikipedia engine stays off and the rest
+      # still work.
+      SEARXNG_CONTACT_URL: "${SEARXNG_CONTACT_URL:-}"
     volumes:
       - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
     restart: unless-stopped
