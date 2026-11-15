@@ -8,6 +8,13 @@
 # being a reason this cannot ship.
 FROM python:3.11-slim
 
+# git is not in the slim image, and the observer shells out to it for every repository it is
+# handed -- a local path or a public clone URL. Without it the one thing the twin is shown
+# most often fails inside the container while working on any developer's laptop.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 COPY services/twin /app/services/twin
 

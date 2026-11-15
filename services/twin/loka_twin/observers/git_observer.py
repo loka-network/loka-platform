@@ -67,13 +67,18 @@ def summarise_remote(url: str, since_days: int = DEFAULT_SINCE_DAYS) -> dict[str
         raise NotARepository(t("git_observer.not_a_url"))
     with tempfile.TemporaryDirectory(prefix="loka-scan-") as tmp:
         into = os.path.join(tmp, "repo.git")
-        done = subprocess.run(
-            # No credential prompt: a private repository has to fail rather than hang on a
-            # server with nobody at the keyboard to type a password.
-            ["git", "clone", "--bare", "--quiet", "--filter=blob:none", url, into],
-            capture_output=True, text=True, check=False, timeout=180,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true"},
-        )
+        try:
+            done = subprocess.run(
+                # No credential prompt: a private repository has to fail rather than hang on a
+                # server with nobody at the keyboard to type a password.
+                ["git", "clone", "--bare", "--quiet", "--filter=blob:none", url, into],
+                capture_output=True, text=True, check=False, timeout=180,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true"},
+            )
+        except FileNotFoundError as exc:
+            # No git on this machine. Said as a sentence rather than raised as a 500, because
+            # the caller is a person who just handed over a repository.
+            raise NotARepository(t("git_observer.no_git")) from exc
         if done.returncode != 0:
             raise NotARepository(t("git_observer.clone_failed"))
         return summarise(into, since_days)
@@ -138,10 +143,13 @@ def summarise(
 ) -> dict[str, Any]:
     if not os.path.isdir(repo):
         raise NotARepository(t("git_observer.no_such_dir"))
-    check = subprocess.run(
-        ["git", "-C", repo, "rev-parse", "--git-dir"],
-        capture_output=True, text=True, check=False,
-    )
+    try:
+        check = subprocess.run(
+            ["git", "-C", repo, "rev-parse", "--git-dir"],
+            capture_output=True, text=True, check=False,
+        )
+    except FileNotFoundError as exc:
+        raise NotARepository(t("git_observer.no_git")) from exc
     if check.returncode != 0:
         raise NotARepository(t("git_observer.not_a_repo"))
     return _summarise(repo, since_days, include_paths=include_paths)
