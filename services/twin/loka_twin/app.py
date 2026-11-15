@@ -705,6 +705,32 @@ def post_context(body: PostContext) -> dict[str, Any]:
                          body.observed_at)
 
 
+@app.get("/v1/twins/{twin_id}/sources")
+def list_sources(twin_id: str) -> dict[str, Any]:
+    """Everything the twin has actually been shown, newest first.
+
+    The one honest answer to "what does it know about me". Not the scopes it has been
+    granted -- a grant is permission and this is what came through it -- and not a profile,
+    which is what someone typed about themselves. These are the readings: when, from where,
+    and the paragraph it kept.
+    """
+    _twin_or_404(twin_id)
+    seen = [c for c in _store.list_contexts(twin_id) if c.get("trigger") != "told"]
+    seen.sort(key=lambda c: c["observed_at"], reverse=True)
+    return {
+        "twin_id": twin_id,
+        "sources": [
+            {
+                "at": c["observed_at"],
+                "kind": c.get("trigger") or "observed",
+                "summary": c["state_text"],
+                "facts": c.get("features") or {},
+            }
+            for c in seen
+        ],
+    }
+
+
 @app.post("/v1/twins/{twin_id}/material")
 def add_material(twin_id: str, body: Material) -> dict[str, Any]:
     """Take the repository they just handed over, read it, and judge on it.
@@ -754,11 +780,28 @@ def add_material(twin_id: str, body: Material) -> dict[str, Any]:
     # Not sealed and not a judgment: it is a summary of facts, and there is nothing in it to
     # be right or wrong about later. The judgment, if it made one, is separate and is.
     spoken = judged.get("utterance") or judged.get("silence_reason") or ""
+    reply = t("material.read_it", summary=summary["state_text"], then=spoken)
+
+    # On the record, not just in this response. What the twin learned is the part someone
+    # scrolls back to, and a paragraph that exists only in the reply to the request that
+    # produced it is gone the moment the page reloads. Stored as a context, like every other
+    # thing said in the thread that is not a commitment -- there is nothing in a summary of
+    # facts to be right or wrong about later, so it is not sealed and never comes due.
+    _store.add_context(
+        {
+            "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
+            "twin_id": twin_id,
+            "state_text": source,
+            "features": {"unjudgeable": "read_material", "reply": reply},
+            "trigger": "told",
+            "observed_at": _now(),
+        }
+    )
     return {
         "twin_id": twin_id,
         "read": summary["state_text"],
         "facts": summary["features"],
-        "reply": t("material.read_it", summary=summary["state_text"], then=spoken),
+        "reply": reply,
         **judged,
     }
 
