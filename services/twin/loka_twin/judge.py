@@ -355,7 +355,7 @@ class ChatBackend:
             )
             tokens_in += t_in
             tokens_out += t_out
-            proposals[question["id"]] = [*_parse_list(text)[:5], ABSTAIN]
+            proposals[question["id"]] = [*claims_only(_parse_list(text))[:5], ABSTAIN]
 
         payload = [
             {
@@ -402,14 +402,73 @@ class ChatBackend:
 
 
 def _parse_list(text: str) -> list[str]:
+    """The candidates out of a reply that was asked for one JSON array.
+
+    Spans first -- first ``[`` to last ``]`` -- and then each bracketed group in turn. The
+    second pass is not defensiveness for its own sake: asked for four claims, this model
+    regularly answers with four separate one-element arrays on four lines, and the span parse
+    sees one malformed document and returns nothing. A turn that proposed nothing abstains,
+    and the twin then has nothing falsifiable to say about something it had four opinions
+    about -- a formatting slip reaching the person as silence.
+    """
+    def items(blob: str) -> list[str]:
+        try:
+            parsed = json.loads(blob)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [str(item) for item in parsed if isinstance(item, (str, int, float))]
+
     start, end = text.find("["), text.rfind("]")
     if start == -1 or end == -1:
         return []
-    try:
-        parsed = json.loads(text[start : end + 1])
-    except json.JSONDecodeError:
-        return []
-    return [str(item) for item in parsed if isinstance(item, (str, int, float))]
+    whole = items(text[start : end + 1])
+    if whole:
+        return whole
+    out: list[str] = []
+    for group in re.findall(r"\[[^\[\]]*\]", text):
+        out.extend(items(group))
+    # Order is preserved and duplicates dropped: the choose pass scores an option list, and
+    # the same sentence twice would split the probability it should have carried once.
+    return list(dict.fromkeys(out))
+
+
+def claims_only(candidates: list[str]) -> list[str]:
+    """Drop the proposals that are advice rather than claims.
+
+    The prompt asks for claims and forbids advice, and the model agrees and then writes
+    "don't build your own settlement layer" anyway. It matters more than it reads: advice
+    cannot be settled. Nothing that happens in a month makes "you should rest" true or false,
+    so a twin that says it has staked nothing, can never be scored on it, and has quietly
+    become a chatbot that keeps a ledger of sentences it was never graded on.
+
+    A prompt cannot enforce this; a filter can. The markers are in the locale because they
+    are language, and because the judgement of what reads as an instruction is not ours to
+    make for a language we have not localised into yet.
+
+    Returns nothing when every proposal was advice, and does not fall back to the unfiltered
+    list. Falling back was the first attempt and it defeated the filter exactly when it was
+    needed: a model that writes one instruction usually writes four, so the turns that most
+    needed filtering were the turns that got none. ABSTAIN is appended to every ballot after
+    this, so an empty return is not a mute twin -- it is a twin with nothing it can stand
+    behind, which this design already counts, keeps quiet about, and scores it for later.
+    """
+    markers = tuple(t("judge.not_a_claim"))
+    # The form of address is stripped first: the claims are written to the person now, so
+    # "you should rest" is the same instruction as "should rest" and has to be caught the
+    # same way. Matched as a prefix and never as a substring, because in Chinese the common
+    # markers are single characters that occur inside ordinary words, and a filter that
+    # silently drops good claims costs more than the bad ones it catches.
+    openers = tuple(t("judge.address"))
+    def body(c: str) -> str:
+        c = c.lstrip()
+        for opener in openers:
+            if c.startswith(opener):
+                return c[len(opener):].lstrip()
+        return c
+
+    return [c for c in candidates if not body(c).startswith(markers)]
 
 
 def _parse_object(text: str) -> dict[str, Any]:

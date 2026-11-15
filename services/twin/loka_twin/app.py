@@ -559,14 +559,53 @@ def set_grant(twin_id: str, body: Grant) -> dict[str, Any]:
     call, so that a UI cannot accidentally present "allow everything" as a single tap.
     """
     _twin_or_404(twin_id)
+    known = {item["id"] for item in profiling.MAY_REQUEST}
+    if body.scope not in known:
+        # Not a 404 on the twin: the twin is fine, the scope is not one it may ever ask for.
+        # Refusing here is what keeps `never` a statement rather than a suggestion -- a caller
+        # cannot open `move_money` by naming it, because naming it is all it would take.
+        raise HTTPException(400, f"unknown scope: {body.scope}")
     _store.set_grant(twin_id, body.scope, body.granted)
-    return {"twin_id": twin_id, "grants": _store.list_grants(twin_id)}
+    return list_grants(twin_id)
+
+
+#: Which scopes something actually reads today, and what reads them. A grant screen that
+#: offers four switches while three of them feed nothing is asking for trust it has no use
+#: for, so the list is reported to the caller and shown rather than assumed. Add an entry
+#: here only when the observer exists and posts contexts; the screen reads this, not a plan.
+OBSERVERS: dict[str, str] = {"git": "git_observer"}
 
 
 @app.get("/v1/twins/{twin_id}/grants")
 def list_grants(twin_id: str) -> dict[str, Any]:
+    """What it may ask for, what it has, and what it will never do.
+
+    Returned with the labels and the reasons, not as bare ids: the caller is a screen asking
+    someone to open their data, and "git" is not a thing anyone can consent to. ``observer``
+    is the honest part -- null means granting that scope changes nothing today, and the screen
+    is expected to say so rather than let the switch imply a reader that is not there.
+    """
     _twin_or_404(twin_id)
-    return {"twin_id": twin_id, "grants": _store.list_grants(twin_id)}
+    rows = {g["scope"]: g for g in _store.list_grants(twin_id)}
+    return {
+        "twin_id": twin_id,
+        "may_request": [
+            {
+                **item,
+                # A grant is a row that was written and not revoked. There is no boolean to
+                # flip: revoking keeps ``granted_at``, so the row stays evidence that access
+                # was open for a while rather than quietly becoming evidence that it never was.
+                "granted": bool(
+                    (rows.get(item["id"]) or {}).get("granted_at")
+                    and not (rows.get(item["id"]) or {}).get("revoked_at")
+                ),
+                "observer": OBSERVERS.get(item["id"]),
+            }
+            for item in profiling.MAY_REQUEST
+        ],
+        "never": list(profiling.NEVER),
+        "grants": list(rows.values()),
+    }
 
 
 # ═══════════════════════════════════════ ontology ════════════════════════════════════════
@@ -749,6 +788,20 @@ def _run_pipeline(
         calibrated=calibrated,
         worth_speaking=worth,
     )
+    # The last gate, and the one that is about the sentence rather than about the moment.
+    #
+    # When the model proposes nothing falsifiable, the claim abstains and the fallback is the
+    # core sentence this person was read as having -- which the extraction writes as advice,
+    # because that is what someone asks for when they ask what their twin would say. Advice
+    # cannot be settled. Saying it books a judgment that will never come due, never be scored,
+    # and never move the calibration, while reading on screen exactly like one that will.
+    #
+    # Staying quiet is not a failure here: it is counted, it is shown on the record as a
+    # judgment held back, and if the situation resolves the way the twin was leaning it is
+    # credited for having been right without saying so. A twin with
+    # nothing falsifiable to say has something to do, and it is this.
+    if tone != "silent" and not judging.claims_only([conclusion]):
+        tone, reason = "silent", t("tone.nothing_falsifiable")
 
     due_at = speaker.horizon(results)
     rule_text = None

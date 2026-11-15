@@ -1044,6 +1044,91 @@ def test_the_fixed_parts_of_the_sentence_are_said_once() -> None:
     assert "12 月 15 日" in second
 
 
+def test_it_keeps_quiet_rather_than_saying_something_unsettleable() -> None:
+    """The last gate, and the one about the sentence rather than the moment.
+
+    When the model proposes nothing falsifiable the claim abstains, and the fallback is the
+    core sentence -- which the extraction writes as advice, because that is what someone asks
+    for when they ask what their twin would say. Said out loud it books a judgment that can
+    never come due, never be scored and never move the calibration, while reading on screen
+    exactly like one that will."""
+    extracted = "别硬撑，先等客户反馈再定"      # what the extraction actually writes
+    assert judge.claims_only([extracted]) == []   # ...and so the gate closes on it
+
+    # The gate is the same filter the ballot uses, on purpose: one rule for what counts as
+    # something this twin can be held to, applied wherever a sentence is about to become one.
+    assert judge.claims_only(["这版结算层月底出不来"]) != []
+
+
+def test_four_claims_on_four_lines_are_still_four_claims() -> None:
+    """Asked for one array of four, this model regularly answers with four one-element arrays.
+    The span parse saw one malformed document and returned nothing, the turn abstained, and a
+    formatting slip reached the person as silence about something it had four opinions on."""
+    assert judge._parse_list('["这版出不来"]\n["卡点不在工时"]') == ["这版出不来", "卡点不在工时"]
+    # The ordinary case still takes the span, so prose around the array is still tolerated.
+    assert judge._parse_list('好的：["甲", "乙"] 以上。') == ["甲", "乙"]
+    # The same sentence twice would split the probability it should have carried once.
+    assert judge._parse_list('["甲"]\n["甲"]\n["乙"]') == ["甲", "乙"]
+    assert judge._parse_list("没有 JSON") == []
+
+
+def test_advice_never_reaches_the_ballot() -> None:
+    """The prompt forbids advice and the model writes it anyway. It matters because advice
+    cannot be settled: nothing that happens in a month makes 「别自建结算层」 true or false,
+    so a twin that says it has staked nothing and can never be scored."""
+    mixed = ["别自建结算层，先砍节点", "这版结算层月底出不来", "你应该先休息",
+             "客户下个月不会给反馈"]
+    assert judge.claims_only(mixed) == ["这版结算层月底出不来", "客户下个月不会给反馈"]
+
+    # 「你应该…」 is the same instruction as 「应该…」 now that claims are written to the
+    # person, so the address is stripped before matching.
+    assert judge.claims_only(["你应该先休息"]) == []
+    # ...but matched as a prefix only. 「区别」 contains 「别」 and is not advice.
+    assert judge.claims_only(["这两版的区别月底才看得出来"]) == ["这两版的区别月底才看得出来"]
+
+    # When every proposal was advice, nothing survives -- and that is the point. Falling back
+    # to the unfiltered list was the first attempt and it defeated the filter exactly when it
+    # was needed: a model that writes one instruction usually writes four. ABSTAIN is appended
+    # to every ballot, so this is a twin with nothing to stand behind, not a mute one.
+    assert judge.claims_only(["别干了", "建议你先放一放"]) == []
+
+
+def test_a_grant_screen_is_told_what_actually_reads_each_scope() -> None:
+    """Four switches, three of which feed nothing, is asking for trust there is no use for.
+    The screen has to be able to say which is which, so the service reports it."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    body = client.get(f"/v1/twins/{twin_id}/grants").json()
+
+    assert [s["granted"] for s in body["may_request"]] == [False] * len(body["may_request"])
+    by_id = {s["id"]: s for s in body["may_request"]}
+    assert by_id["git"]["observer"] == "git_observer"      # this one is real
+    assert by_id["calendar"]["observer"] is None           # and this one is not, yet
+    # Labels, not bare ids: nobody can consent to "git".
+    assert all(s["label"] and s["why"] for s in body["may_request"])
+    assert {s["id"] for s in body["never"]} == {"reply_messages", "take_orders", "move_money"}
+
+
+def test_a_scope_it_promised_never_to_take_cannot_be_granted() -> None:
+    """`never` is a statement on the registration screen. If naming the scope were enough to
+    open it, it would be a suggestion."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    assert client.post(
+        f"/v1/twins/{twin_id}/grants", json={"scope": "move_money", "granted": True}
+    ).status_code == 400
+
+    granted = client.post(
+        f"/v1/twins/{twin_id}/grants", json={"scope": "git", "granted": True}
+    ).json()
+    assert {s["id"]: s["granted"] for s in granted["may_request"]}["git"] is True
+
+    revoked = client.post(
+        f"/v1/twins/{twin_id}/grants", json={"scope": "git", "granted": False}
+    ).json()
+    assert {s["id"]: s["granted"] for s in revoked["may_request"]}["git"] is False
+    # Revoking does not erase that it was open for a while.
+    assert revoked["grants"][0]["granted_at"] and revoked["grants"][0]["revoked_at"]
+
+
 def test_a_whole_conversation_lands_in_one_ledger() -> None:
     """Four things said produced four domains of one judgment each, and calibration needs
     fifty settled in a domain -- so the twin could judge all day and never leave stage 0.
