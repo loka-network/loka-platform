@@ -36,8 +36,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import (
-    composer, growth, identity, incoming, learning, readers, research, selfcontext, settler,
-    speaker, voice,
+    composer, growth, identity, incoming, learning, readers, research, search, selfcontext,
+    settler, speaker, voice,
 )
 from . import judge as judging
 from . import profile as profiling
@@ -149,7 +149,7 @@ STANDING_CLAIMS = 3
 #: Contexts that are not something it was shown: what they typed, what it wrote to itself on a
 #: tick, and the day's summary. Everything else -- a repository, a file, an observer's post --
 #: is material.
-_NOT_MATERIAL = ("told", "digest", None)
+_NOT_MATERIAL = ("told", "digest", "note", None)
 
 #: How many of the things it learned from material the voice is reminded of.
 LEARNED_IN_PROMPT = 8
@@ -158,6 +158,22 @@ LEARNED_IN_PROMPT = 8
 def _is_material(context: dict[str, Any]) -> bool:
     return (context.get("trigger") not in _NOT_MATERIAL
             and not (context.get("features") or {}).get("self_written"))
+
+
+def _note(twin_id: str, text: str, job: dict[str, Any] | None = None) -> None:
+    """Something it says on its own, unprompted and with no claim in it: coming back to say a
+    reading is done, or that it looked and found nothing.
+
+    It said "I'll go and look" and then, when the search failed, said nothing at all -- the
+    stage sat on that promise forever and the failure was a grey line in a corner of the desk.
+    A person who goes off to look something up comes back either way.
+    """
+    _store.add_context({
+        "context_id": f"ctx_{uuid.uuid4().hex[:8]}", "twin_id": twin_id, "state_text": "",
+        "trigger": "note", "observed_at": _now(),
+        "features": {"reply": text, "bubbles": voice.bubbles(text),
+                     "job_id": (job or {}).get("job_id")},
+    })
 
 
 def _voice_system(twin_id: str, twin: dict[str, Any], now: datetime) -> str:
@@ -489,6 +505,9 @@ def health() -> dict[str, Any]:
         # cause three frames into an import.
         "locale": text_module.locale(),
         "locales_available": text_module.available(),
+        # Which search it learns with, and whether that answers -- the difference between
+        # "found nothing worth reading" and "could not search at all".
+        **search.status(),
         # The one number grade.py asks for. Non-zero means commitments have come due with
         # nothing said about them, which is the failure this whole ledger exists to prevent.
         "overdue_unsettled": _store.overdue_unsettled(now),
@@ -1004,6 +1023,10 @@ def _research(twin_id: str, topic: str | None, job: dict[str, Any]) -> None:
         twin = _twin_or_404(twin_id)
         who = twin.get("resident_context") or ""
         query = topic
+        # Asked by them, or its own idea. It reports back on what they asked for either way;
+        # on its own ideas only when it has something to show, the way nobody announces the
+        # things they went looking for and did not find.
+        asked = topic is not None
         if topic is None:
             told = [c["state_text"] for c in _store.list_contexts(twin_id, trigger="told",
                                                                      limit=12)]
@@ -1024,6 +1047,8 @@ def _research(twin_id: str, topic: str | None, job: dict[str, Any]) -> None:
                                topic=topic, query=query)
         if notes is None:
             job.update(status="failed", error=t("research.found_nothing"))
+            if asked:
+                _note(twin_id, t("research.failed_note", topic=topic), job)
             return
         system = _voice_system(twin_id, twin, _now())
         history = _history(twin_id)
@@ -1039,8 +1064,14 @@ def _research(twin_id: str, topic: str | None, job: dict[str, Any]) -> None:
             ),
         )
         job.update(status="done", context_id=judged["context_id"], learned=len(notes["learned"]))
+        if not judged.get("spoke"):
+            first = notes["learned"][0]["text"] if notes["learned"] else ""
+            _note(twin_id, t("research.done_note" if asked else "research.done_note_auto",
+                             topic=topic, count=len(notes["learned"]), first=first), job)
     except Exception as exc:          # a background job must never take the service with it
         job.update(status="failed", error=t("material.failed", reason=type(exc).__name__))
+        if asked:
+            _note(twin_id, t("research.failed_note", topic=topic), job)
     finally:
         job["finished_at"] = _now()
 
@@ -1121,6 +1152,10 @@ def _study(twin_id: str, source: str, job: dict[str, Any]) -> None:
             ),
         )
         job.update(status="done", context_id=judged["context_id"], learned=len(learned))
+        # Only when it did not already say something about it through the pipeline.
+        if not judged.get("spoke"):
+            _note(twin_id, t("material.done", name=job["name"], count=len(learned))
+                  if learned else t("material.done_nothing", name=job["name"]), job)
     except (readers.NotReadable, git_observer.NotARepository) as exc:
         job.update(status="failed", error=str(exc))
     except HTTPException as exc:
@@ -1129,6 +1164,8 @@ def _study(twin_id: str, source: str, job: dict[str, Any]) -> None:
         job.update(status="failed", error=t("material.failed", reason=type(exc).__name__))
     finally:
         job["finished_at"] = _now()
+        if job["status"] == "failed":
+            _note(twin_id, t("material.failed_note", name=job["name"], reason=job["error"]), job)
 
 
 def _looks_like_url(source: str) -> bool:
@@ -1809,6 +1846,17 @@ def _thread_items(twin_id: str, limit: int = 50) -> list[dict[str, Any]]:
                 "text": features["reply"],
                 "bubbles": features.get("bubbles") or voice.bubbles(features["reply"]),
                 "why_not": features.get("unjudgeable"),
+            })
+
+    for note in _store.list_contexts(twin_id, trigger="note", limit=limit):
+        features = note.get("features") or {}
+        if features.get("reply"):
+            items.append({
+                "kind": "replied_by_twin",
+                "at": note["observed_at"],
+                "text": features["reply"],
+                "bubbles": features.get("bubbles") or voice.bubbles(features["reply"]),
+                "why_not": "note",
             })
 
     for judgment in judgments:

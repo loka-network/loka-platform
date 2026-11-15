@@ -46,12 +46,15 @@ class Unsafe(ValueError):
 def search(query: str, limit: int = 6) -> list[dict[str, str]]:
     """``[{title, url, snippet}]`` for a query, best first. Empty on any failure."""
     base = (os.getenv("LOKA_SEARCH_URL") or "").rstrip("/")
+    results: list[dict[str, str]] = []
     if base:
         try:
             results = _searxng(base, query)
         except Exception:
-            return []
-    else:
+            # Unreachable, misconfigured, or every engine behind it blocked. Not a reason to
+            # come back empty-handed: the public APIs below still answer.
+            results = []
+    if not results:
         results = _keyless(query)
     seen: set[str] = set()
     out = []
@@ -65,6 +68,26 @@ def search(query: str, limit: int = 6) -> list[dict[str, str]]:
         if len(out) >= limit:
             break
     return out
+
+
+def status() -> dict[str, Any]:
+    """Which search it would use right now, and whether that one answers. For /health.
+
+    A search that silently returns nothing looked, from outside, exactly like a twin that
+    found nothing worth reading -- every research job "failed" in a second and nobody could
+    say why. This makes the difference visible.
+    """
+    base = (os.getenv("LOKA_SEARCH_URL") or "").rstrip("/")
+    if not base:
+        return {"search_backend": "keyless", "search_reachable": None}
+    try:
+        resp = httpx.get(f"{base}/search", params={"q": "test", "format": "json"},
+                         timeout=5.0, headers={"User-Agent": _UA})
+        ok = resp.status_code == 200 and "results" in resp.json()
+    except Exception:
+        ok = False
+    return {"search_backend": "searxng", "search_reachable": ok,
+            "search_fallback": None if ok else "keyless"}
 
 
 def _searxng(base: str, query: str) -> list[dict[str, str]]:

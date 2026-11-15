@@ -131,11 +131,32 @@ def research_topic(text: str) -> str | None:
     not a request, and the marker list is written as imperatives for that reason.
     """
     stripped = text.strip()
+    if _asks_whether(stripped):
+        return None
     for mark in sorted(t("research.marks"), key=len, reverse=True):
         at = stripped.find(mark)
         if at == -1 or at > 6:
             continue
         topic = (stripped[at + len(mark):] or stripped[:at]).strip()
         topic = _NOISE.sub(" ", topic).strip()
-        return topic if len(topic) >= 2 else None
+        topic = _TAIL.sub("", topic).strip()
+        if len(topic) < 2 or topic in t("research.too_vague"):
+            return None
+        return topic
     return None
+
+
+#: A yes-or-no ending, with any trailing punctuation already removed by the caller.
+_TAIL = re.compile("[" + "".join(t("research.question_tails")) + "]+$")
+
+
+def _asks_whether(text: str) -> bool:
+    """Whether this asks if it *can*, rather than telling it to.
+
+    "Can you look things up online for me?" carries the same marker as "look up X for me",
+    and was answered by going to search for "things online" -- a question about what it is
+    became a nonsense errand, which is the same failure as staking a guess on a greeting.
+    A yes-or-no ending is what separates them: nobody phrases an errand as "look up X, yes?".
+    """
+    without_punctuation = _NOISE.sub("", text)
+    return bool(_TAIL.search(without_punctuation))

@@ -152,3 +152,19 @@ def test_pages_about_something_else_are_not_kept() -> None:
     job = client.get(f"/v1/twins/{twin_id}/jobs").json()["jobs"][0]
     assert job["status"] == "failed"
     assert client.get(f"/v1/twins/{twin_id}/sources").json()["sources"] == []
+
+
+def test_asking_whether_it_can_look_things_up_is_not_an_errand() -> None:
+    """A question about the ability carries the same marker as a request to use it.
+
+    "Can you look things up online for me?" was sent off to search for "things online": a
+    question about what it is became a nonsense errand, and the person watched it research a
+    fragment of their own sentence. The yes-or-no ending is what tells them apart, and a
+    topic that is only a filler word is no topic at all.
+    """
+    for question in ("你能上网帮我查资料吗？", "你能不能查一下资料呢", "帮我查一下资料"):
+        assert incoming.research_topic(question) is None
+
+    for errand, topic in (("帮我查一下 Pearl 的 PoUW", "Pearl 的 PoUW"),
+                          ("研究一下 EigenLayer 的再质押", "EigenLayer 的再质押")):
+        assert incoming.research_topic(errand) == topic
