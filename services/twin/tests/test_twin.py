@@ -1042,3 +1042,21 @@ def test_the_fixed_parts_of_the_sentence_are_said_once() -> None:
     assert "换 PoUW 之后节点数会掉" in second
     assert t("utterance.stake", tenths="六") in second
     assert "12 月 15 日" in second
+
+
+def test_a_reply_with_nothing_sealed_still_stays_in_the_thread() -> None:
+    """It answered, the person read it, and then the thread reloaded and the answer was gone:
+    twin lines are built from judgments, and this reply is deliberately not one. It lives on
+    the context instead, because that is the only row it has."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    said = client.post(f"/v1/twins/{twin_id}/tell", json={"text": "开始吧"}).json()
+
+    thread = client.get(f"/v1/twins/{twin_id}/messages").json()["messages"]
+    replies = [m for m in thread if m["kind"] == "replied_by_twin"]
+    assert [m["text"] for m in replies] == [said["reply"]]
+    assert replies[0]["why_not"] == "acknowledgement"
+    # It is a remark, not a commitment: nothing here can come due.
+    assert "seal_hash" not in replies[0] and "due_at" not in replies[0]
+    # And it reads after the thing it answers.
+    kinds = [m["kind"] for m in thread]
+    assert kinds.index("said_by_user") < kinds.index("replied_by_twin")

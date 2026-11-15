@@ -897,7 +897,7 @@ def tell(twin_id: str, body: Tell) -> dict[str, Any]:
                 "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
                 "twin_id": twin_id,
                 "state_text": text,
-                "features": {"unjudgeable": kind},
+                "features": {"unjudgeable": kind, "reply": reply},
                 "trigger": "told",
                 "observed_at": _now(),
             }
@@ -1152,6 +1152,18 @@ def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
             "at": context["observed_at"],
             "text": context["state_text"],
         })
+        # A reply with nothing sealed behind it: what it says when there was no claim to make,
+        # or when it was handed something it cannot open. Carried on the context because that
+        # is the only row it has -- and it has to be carried, or the answer the person just
+        # read vanishes the moment the thread reloads.
+        features = context.get("features") or {}
+        if features.get("unjudgeable") and features.get("reply"):
+            items.append({
+                "kind": "replied_by_twin",
+                "at": context["observed_at"],
+                "text": features["reply"],
+                "why_not": features["unjudgeable"],
+            })
 
     for judgment in _store.list_judgments(twin_id):
         if not judgment.get("spoke") or not judgment.get("utterance_text"):
