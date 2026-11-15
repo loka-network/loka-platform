@@ -159,14 +159,23 @@ def test_asking_again_later_is_worded_differently() -> None:
 # ════════════════════════════════════ end to end ═════════════════════════════════════════
 
 
-def test_tick_makes_a_brand_new_twin_speak_with_no_observer_at_all() -> None:
-    """Registered seconds ago, no device, no uploads, nothing in the ledger."""
+def test_a_brand_new_twin_opens_by_asking_for_something_to_look_at() -> None:
+    """Registered seconds ago, no device, no uploads, nothing in the ledger.
+
+    This asserted the opposite until the person pointed out that their twin had never once
+    asked them for anything. It had not, and could not: the sentence typed at registration
+    counted as material, so the branch that asks was unreachable from the twin's first
+    minute and it judged a paraphrase of that sentence forever instead. A description of the
+    work is not the work, and opening with a verdict built out of one is the guessing this
+    whole design exists to avoid."""
     twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
     body = client.post(f"/v1/twins/{twin_id}/tick").json()
 
-    assert body["spoke"] is not None, "a new twin must have something to open with"
-    assert len(body["seal_hash"]) == 64         # sealed like any other judgment
-    assert body["learning_ask"], "stage 0, so it asks rather than claims"
+    assert body["material_ask"], "it has nothing of theirs and has to say so"
+    assert body["material_ask"]["options"], "and say what would help"
+    # Asking is not a claim: there is nothing in it to be right or wrong about, so nothing
+    # is sealed and nothing can come due.
+    assert body["spoke"] is None and "seal_hash" not in body
     assert body["stage"]["level"] == 0
 
 

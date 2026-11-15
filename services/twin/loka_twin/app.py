@@ -1069,8 +1069,16 @@ def tick(twin_id: str) -> dict[str, Any]:
 
     # Whether it has anything of this person's to look at yet. Without it the twin has only
     # a profile, and pronouncing on someone from a profile is guessing — which they can tell.
+    #
+    # A sentence they typed at registration used to count, and that was the bug behind the
+    # whole complaint that it never asks for anything: `current_thing` is always set, so this
+    # was always true, so the branch that asks for material was unreachable from the first
+    # minute of the twin's life. A sentence about the work is not the work. Material is a
+    # scope they opened or something an observer actually posted — things the twin can read
+    # and be wrong about, rather than a description it can only paraphrase back.
     grants = [g for g in _store.list_grants(twin_id) if not g.get("revoked_at")]
-    has_material = bool(grants) or bool((twin.get("profile") or {}).get("current_thing"))
+    observed = [c for c in _store.list_contexts(twin_id) if c.get("trigger") != "told"]
+    has_material = bool(grants) or bool(observed)
 
     situation = selfcontext.build(
         twin, core, due=due, unanswered=unanswered, last_contact=last_contact,
@@ -1081,10 +1089,13 @@ def tick(twin_id: str) -> dict[str, Any]:
                 "reason": t("tick.nothing_to_say"),
                 "stage": _stage_for(twin_id).as_dict()}
 
+    # Before the branch below can return: a role the twin keeps inventing is its own track,
+    # and asking for material is not a reason to stop noticing one. They used to be in the
+    # other order, so a twin that had nothing to look at never noticed a role either.
+    _promotion_ask(twin_id, now)
+
     if situation.get("kind") == "material":
         return _material_ask(twin_id, situation, now)
-
-    _promotion_ask(twin_id, now)
 
     return _run_pipeline(twin_id, situation["state_text"], situation["features"],
                          situation["trigger"])

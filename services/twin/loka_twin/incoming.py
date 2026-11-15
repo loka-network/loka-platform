@@ -22,7 +22,7 @@ from typing import Literal
 
 from .text import t
 
-Kind = Literal["judgeable", "acknowledgement", "path", "link"]
+Kind = Literal["judgeable", "acknowledgement", "path", "link", "asked_us"]
 
 #: Everything that is punctuation or space in either language, for length that means content.
 _NOISE = re.compile(r"[\s。．.,，、;；:：!！?？~…\-—_\"'“”‘’()（）\[\]【】]+")
@@ -52,7 +52,27 @@ def classify(text: str) -> Kind:
         return "acknowledgement"
     if len(bare) < int(t("nothing_to_judge.min_chars")):
         return "acknowledgement"
+    if _asks_the_twin(stripped):
+        return "asked_us"
     return "judgeable"
+
+
+def _asks_the_twin(text: str) -> bool:
+    """A question put to the twin, rather than a situation that happens to be phrased as one.
+
+    The distinction is the whole of it. "Should I rewrite this layer" is a question about
+    their work and the twin is supposed to take a side on it. "Do I need to give you some
+    material?" is a question about the twin, and staking seven tenths on an answer to it is
+    the single worst thing this service did: it read as not having understood the sentence at
+    all, because it had not.
+
+    Told apart by who the question is about, not by the question mark: a request addressed to
+    the twin names it. Both markers must be present, so a situation that merely mentions the
+    twin in passing is still judged.
+    """
+    if not any(mark in text for mark in t("asked_us.marks")):
+        return False
+    return any(word in text for word in t("asked_us.about_the_twin"))
 
 
 def reply_for(kind: Kind) -> str | None:
@@ -67,4 +87,9 @@ def reply_for(kind: Kind) -> str | None:
         return t("cannot_read.path")
     if kind == "link":
         return t("cannot_read.link")
+    if kind == "asked_us":
+        # Answered with what it wants, not with a yes: the question is nearly always some
+        # form of "what do you need from me", and naming the thing is the only answer that
+        # moves the conversation.
+        return t("asked_us.reply")
     return t("nothing_to_judge.reply")

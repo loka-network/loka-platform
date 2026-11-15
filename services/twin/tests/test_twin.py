@@ -1060,6 +1060,42 @@ def test_it_keeps_quiet_rather_than_saying_something_unsettleable() -> None:
     assert judge.claims_only(["这版结算层月底出不来"]) != []
 
 
+def test_a_question_put_to_the_twin_is_answered_not_bet_on() -> None:
+    """「我需要给你提供一些材料吗？」 came back as a sealed judgment staking seven tenths on
+    「你提供的信息下周让共识算法跑通」. It read as not having understood the sentence, because
+    it had not: a question about the twin is not a situation to take a side on."""
+    assert incoming.classify("我需要给你提供一些材料吗？") == "asked_us"
+    assert incoming.classify("我发给你一份日志行吗") == "asked_us"
+    # A question about their own work is still something it has to take a side on.
+    assert incoming.classify("你觉得这版还要不要改？") == "judgeable"
+    assert incoming.classify("这版结算层要不要推倒重来") == "judgeable"
+
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    said = client.post(
+        f"/v1/twins/{twin_id}/tell", json={"text": "我需要给你提供一些材料吗？"}
+    ).json()
+    assert said["judged"] is False and said["why_not"] == "asked_us"
+    assert "judgment_id" not in said
+    # Answered with what it wants rather than with a yes: naming the thing is the only answer
+    # that moves the conversation.
+    assert said["reply"] == t("asked_us.reply")
+
+
+def test_it_asks_for_material_because_a_sentence_is_not_material() -> None:
+    """It never once asked for anything, and the reason was one line: the sentence they typed
+    at registration counted as material, so the branch that asks was unreachable from the
+    twin's first minute. A description of the work is not the work."""
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+    asked = client.post(f"/v1/twins/{twin_id}/tick").json()
+    assert asked.get("material_ask"), "a fresh twin has nothing of theirs and must say so"
+    assert asked["spoke"] is None          # asking is not a judgment and is never sealed
+
+    # Opening a scope is material. Asked once, then left alone -- a twin that asks for your
+    # files every morning is not eager, it is a nag.
+    client.post(f"/v1/twins/{twin_id}/grants", json={"scope": "git", "granted": True})
+    assert "material_ask" not in client.post(f"/v1/twins/{twin_id}/tick").json()
+
+
 def test_four_claims_on_four_lines_are_still_four_claims() -> None:
     """Asked for one array of four, this model regularly answers with four one-element arrays.
     The span parse saw one malformed document and returned nothing, the turn abstained, and a

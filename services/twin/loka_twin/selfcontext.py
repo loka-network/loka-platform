@@ -118,23 +118,19 @@ def build(
             judgment_id=latest["judgment_id"],
         )
 
-    # ③ Day one, and every day until they say something. The thing they told us at
-    #    registration is the only concrete thing this twin knows, so it is what it asks about.
     current = (profile.get("current_thing") or "").strip()
     since = _days_since(last_contact or twin.get("created_at"), now)
-    if current:
-        return _situation(
-            resident,
-            t("self.current_thing.text", thing=current, question=core["question"], days=since),
-            trigger="first_thing_on_their_mind",
-            basis=t("self.current_thing.basis", days=since),
-            no_intervention=t("self.current_thing.no_intervention"),
-        )
 
-    # ④ They skipped it and have given it nothing to look at. Then the thing to do is ask for
+    # ③ It has been given nothing of theirs to look at. Then the thing to do is ask for
     #    material, not manufacture a judgment out of a profile — a twin whose first act is to
     #    pronounce on someone it knows nothing about is guessing, and the person can tell.
     #    Asking is also the only move here that changes the situation.
+    #
+    #    This used to sit below the branch that judges the sentence they typed at
+    #    registration, which made it unreachable: that sentence is always there, so the twin
+    #    judged from it forever and never once asked for anything. The order is the claim.
+    #    A sentence about the work is not the work, and the twin has to say so before it
+    #    starts pronouncing on a paraphrase of it.
     if not has_material:
         return {
             "kind": "material",
@@ -146,6 +142,17 @@ def build(
             "why": t("self.material.why"),
             "options": t("self.material.options"),
         }
+
+    # ④ It has material, and the thing they told us at registration is the most concrete
+    #    thing they have said about where they are, so it is what it raises.
+    if current:
+        return _situation(
+            resident,
+            t("self.current_thing.text", thing=current, question=core["question"], days=since),
+            trigger="first_thing_on_their_mind",
+            basis=t("self.current_thing.basis", days=since),
+            no_intervention=t("self.current_thing.no_intervention"),
+        )
 
     # ⑤ They gave it something and still nothing has come of it, or they have gone quiet.
     if last_contact is None or since >= QUIET_AFTER_DAYS:
