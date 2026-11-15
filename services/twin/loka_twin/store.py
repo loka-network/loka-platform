@@ -62,6 +62,10 @@ class Store(ABC):
     @abstractmethod
     def list_contexts(self, twin_id: str, *, trigger: str | None = None,
                       limit: int = 200) -> list[Row]: ...
+    @abstractmethod
+    def set_context_reply(self, context_id: str, reply: Row) -> None:
+        """Keep the answer it gave on the context it answered. Contexts are not sealed;
+        judgments are, which is why a reply with no claim in it lives here and not there."""
 
     # judgments ───────────────────────────────────────────────────────────────────────────
     @abstractmethod
@@ -213,6 +217,11 @@ class MemoryStore(Store):
                 if r["twin_id"] == twin_id and (trigger is None or r.get("trigger") == trigger)]
         rows.sort(key=lambda r: r["observed_at"])
         return rows[-limit:]
+
+    def set_context_reply(self, context_id: str, reply: Row) -> None:
+        row = self._contexts.get(context_id)
+        if row is not None:
+            row["features"] = {**(row.get("features") or {}), **reply}
 
     # judgments
     def add_judgment(self, row: Row) -> None:
@@ -554,6 +563,13 @@ class PostgresStore(Store):
     def get_context(self, context_id: str) -> Row | None:
         rows = self._q("SELECT * FROM contexts WHERE context_id = %s", (context_id,))
         return rows[0] if rows else None
+
+    def set_context_reply(self, context_id: str, reply: Row) -> None:
+        self._x(
+            "UPDATE contexts SET features = COALESCE(features, '{}'::jsonb) || %s::jsonb "
+            "WHERE context_id = %s",
+            (self._j(reply), context_id),
+        )
 
     def list_contexts(self, twin_id: str, *, trigger: str | None = None,
                       limit: int = 200) -> list[Row]:

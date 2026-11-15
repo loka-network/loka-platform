@@ -1074,9 +1074,10 @@ def test_handing_it_a_repository_is_something_it_can_actually_take() -> None:
     here = str(Path(__file__).resolve().parents[3])
 
     body = client.post(f"/v1/twins/{twin_id}/material", json={"source": here}).json()
-    assert body["read"], "it says what it found before claiming anything about it"
-    assert body["facts"]["commits"] > 0
-    assert body["read"] in body["reply"], "and the person hears it, not just the verdict"
+    # Taken at once and read in the background, the way a colleague takes a folder.
+    assert body["queued"] is True and body["reply"]
+    source = client.get(f"/v1/twins/{twin_id}/sources").json()["sources"][0]
+    assert source["kind"] == "git" and source["facts"]["commits"] > 0
 
     # Handing it over is opening the scope. The authorisation screen agreeing with what the
     # twin can plainly see is the point: it already has this.

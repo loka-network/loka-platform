@@ -22,7 +22,10 @@ from typing import Literal
 
 from .text import t
 
-Kind = Literal["judgeable", "acknowledgement", "path", "link", "asked_us"]
+Kind = Literal[
+    "judgeable", "acknowledgement", "path", "link", "asked_us", "about_the_chat",
+    "who_are_you", "small_talk",
+]
 
 #: Everything that is punctuation or space in either language, for length that means content.
 _NOISE = re.compile(r"[\s。．.,，、;；:：!！?？~…\-—_\"'“”‘’()（）\[\]【】]+")
@@ -54,7 +57,26 @@ def classify(text: str) -> Kind:
         return "acknowledgement"
     if _asks_the_twin(stripped):
         return "asked_us"
+    if _about_the_chat(stripped):
+        return "about_the_chat"
+    if any(mark in stripped.lower() for mark in t("who_are_you.marks")):
+        return "who_are_you"
+    if any(mark in stripped for mark in t("small_talk.marks")):
+        # Goodnights, see-you-laters. Judging "I'm off to bed" sealed a claim about their
+        # decisions coming due next week; there is nothing in a goodbye to be held to.
+        return "small_talk"
     return "judgeable"
+
+
+def _about_the_chat(text: str) -> bool:
+    """A line about the conversation itself: "what did you mean", "say that again".
+
+    These were judged like anything else, so "what did you mean? I didn't get it" was sealed as a
+    claim about their work and then held back for having nothing settleable in it -- the
+    person asked a question and got silence. There is nothing here to take a side on; there is
+    a previous line to explain, and only the voice, which reads the thread, can do that.
+    """
+    return any(mark in text for mark in t("about_the_chat.marks"))
 
 
 def _asks_the_twin(text: str) -> bool:
@@ -92,4 +114,28 @@ def reply_for(kind: Kind) -> str | None:
         # form of "what do you need from me", and naming the thing is the only answer that
         # moves the conversation.
         return t("asked_us.reply")
+    if kind == "about_the_chat":
+        return t("about_the_chat.reply")
+    if kind == "who_are_you":
+        return t("who_are_you.reply")
+    if kind == "small_talk":
+        return t("small_talk.reply")
     return t("nothing_to_judge.reply")
+
+
+def research_topic(text: str) -> str | None:
+    """What they asked it to go and read up on ("go and look up Pearl's PoUW"), or None.
+
+    Only when the message is the request: the marker has to be there and something has to be
+    left once it is taken out. "I looked through the logs yesterday" mentions searching; it is
+    not a request, and the marker list is written as imperatives for that reason.
+    """
+    stripped = text.strip()
+    for mark in sorted(t("research.marks"), key=len, reverse=True):
+        at = stripped.find(mark)
+        if at == -1 or at > 6:
+            continue
+        topic = (stripped[at + len(mark):] or stripped[:at]).strip()
+        topic = _NOISE.sub(" ", topic).strip()
+        return topic if len(topic) >= 2 else None
+    return None

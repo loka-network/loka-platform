@@ -94,6 +94,9 @@ services:
         required: false
     environment:
       LOKA_TWIN_DSN: "postgresql://loka:loka@postgres:5432/loka"
+      # Where it searches when it goes off to learn something on its own. The compose service
+      # below, over the internal network; never a public instance.
+      LOKA_SEARCH_URL: "http://searxng:8080"
       # Carried on every judgment; nothing is broadcast in v1.
       LOKA_NOSTR_RELAYS: "wss://relay.damus.io,wss://nos.lol"
     # Our own model runs behind an SSH tunnel held open on the host, so the endpoint the
@@ -120,6 +123,35 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      searxng:
+        condition: service_started
+
+  # The search the twin uses to learn on its own: a metasearch engine that asks Bing, Baidu,
+  # DuckDuckGo, Wikipedia, GitHub, arXiv... and returns JSON. No API key, no account.
+  #
+  # Internal only -- no `ports:`. Only the twin calls it, at http://searxng:8080. Publishing it
+  # would hand anyone an open search proxy on this host's IP, which gets the IP rate-limited by
+  # every engine behind it. To poke at it by hand: `docker compose exec twin curl
+  # "http://searxng:8080/search?q=test&format=json"`.
+  #
+  # What it can find depends on this host's network, not ours: it is this host that calls the
+  # engines. infra/searxng/settings.yml lists which ones are on; a host in mainland China should
+  # rely on bing / baidu / sogou, a host abroad can add google.
+  searxng:
+    image: searxng/searxng:latest
+    environment:
+      # Signs its cookies and its rate-limiter tokens. Set a real one in the shell or .env
+      # before `up`; the default only exists so a first local run starts.
+      SEARXNG_SECRET: "${SEARXNG_SECRET:-change-me-loka-twin-searxng}"
+      SEARXNG_BASE_URL: "http://searxng:8080/"
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 volumes:
   pgdata:

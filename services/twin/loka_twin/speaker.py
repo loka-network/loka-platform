@@ -250,7 +250,10 @@ def utterance(
     tenths = int(round(confidence * 10))
     digits = t("utterance.tenths_digits")
     stake = t("utterance.stake", tenths=digits[10 - tenths] if 1 <= tenths <= 10 else "")
-    parts.append(t(f"utterance.{tone}", conclusion=conclusion, stake=stake))
+    # Asking "X, is that so?" while staking under half on X says the opposite of what it
+    # means. Below even odds the question is put as the doubt it is.
+    template = "utterance.ask_low" if tone == "ask" and confidence < 0.5 else f"utterance.{tone}"
+    parts.append(t(template, conclusion=conclusion, stake=stake))
 
     if basis:
         line = t("utterance.basis", basis=basis)

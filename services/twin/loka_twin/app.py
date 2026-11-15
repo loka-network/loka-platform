@@ -23,16 +23,22 @@ Three things this service deliberately does not do, so that they stay visible as
 from __future__ import annotations
 
 import os
+import threading
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from . import composer, growth, identity, incoming, selfcontext, settler, speaker
+from . import (
+    composer, growth, identity, incoming, learning, readers, research, selfcontext, settler,
+    speaker, voice,
+)
 from . import judge as judging
 from . import profile as profiling
 from .observers import git_observer
@@ -61,6 +67,9 @@ REPEAT_WINDOW_HOURS = 12
 #: reading someone's motive correctly today and predicting whether their work gets used in a
 #: month are different skills, and one calibration curve across both describes neither.
 LEARNING_DOMAIN: str = t("learning_ask.domain")
+
+#: When, in their clock, the day's summary is put together by the hourly tick.
+DIGEST_HOUR = 22
 
 #: Paths that answer without a token. ``/health`` so a load balancer can probe a service whose
 #: token it does not hold, and the docs so a new caller can read the shape before being given one.
@@ -124,6 +133,99 @@ def _stage_for(twin_id: str) -> growth.Stage:
         s["domain"]: (_store.get_calibration(twin_id, s["domain"]) or {}) for s in stats
     }
     return growth.stage_of(growth.settled_total(stats), growth.worst_ece(stats, calibrations))
+
+
+# ════════════════════════════════════════ the voice ══════════════════════════════════════
+#
+# The ledger decides what the twin thinks; ``voice`` decides how it says it. These helpers
+# gather what the voice is allowed to see: who the person is, what it has already read of
+# theirs, what it still thinks about their work, and the conversation so far.
+
+#: How many of its standing claims the voice is reminded of. A handful, newest first: enough
+#: for it to stay consistent with what it said, not so many that it recites them.
+STANDING_CLAIMS = 3
+
+
+#: Contexts that are not something it was shown: what they typed, what it wrote to itself on a
+#: tick, and the day's summary. Everything else -- a repository, a file, an observer's post --
+#: is material.
+_NOT_MATERIAL = ("told", "digest", None)
+
+#: How many of the things it learned from material the voice is reminded of.
+LEARNED_IN_PROMPT = 8
+
+
+def _is_material(context: dict[str, Any]) -> bool:
+    return (context.get("trigger") not in _NOT_MATERIAL
+            and not (context.get("features") or {}).get("self_written"))
+
+
+def _voice_system(twin_id: str, twin: dict[str, Any], now: datetime) -> str:
+    onto = _store.get_ontology(twin_id) or {}
+    observed = [c for c in _store.list_contexts(twin_id, limit=100) if _is_material(c)]
+    material = None
+    if observed:
+        learned = [item["text"] for c in reversed(observed)
+                   for item in ((c.get("features") or {}).get("learned") or [])
+                   if item.get("verdict") != "wrong"][:LEARNED_IN_PROMPT]
+        material = "\n".join([
+            str(observed[-1]["state_text"])[:600],
+            *(t("voice.learned_line", text=x) for x in learned),
+        ])
+
+    beliefs: list[tuple[str, float]] = []
+    for j in reversed(_store.list_judgments(twin_id, spoke=True)):
+        if j.get("domain") == LEARNING_DOMAIN or _store.get_settlement(j["judgment_id"]):
+            continue
+        if any(j["conclusion"] == b[0] for b in beliefs):
+            continue
+        beliefs.append((j["conclusion"], float(j["confidence"])))
+        if len(beliefs) >= STANDING_CLAIMS:
+            break
+
+    return voice.system_prompt(
+        name=twin.get("display_name"),
+        who=twin.get("resident_context") or "",
+        roles=onto.get("roles") or [],
+        material=material,
+        beliefs=beliefs,
+        zone=twin.get("timezone"),
+        now=now,
+    )
+
+
+def _history(twin_id: str) -> list[tuple[str, str]]:
+    """The thread as the voice reads it: who said what, oldest first."""
+    turns: list[tuple[str, str]] = []
+    for item in _thread_items(twin_id, limit=voice.HISTORY_TURNS * 2):
+        kind = item["kind"]
+        if kind == "said_by_user":
+            turns.append(("user", item["text"]))
+        elif kind in ("said_by_twin", "replied_by_twin"):
+            turns.append(("assistant", item["text"]))
+        elif kind == "asked_by_twin":
+            turns.append(("assistant", item["text"]))
+            if item.get("answer"):
+                turns.append(("user", str(item["answer"])))
+    return turns
+
+
+def _meter_voice(twin_id: str, ref_id: str, spoken: dict[str, Any] | None) -> None:
+    if not spoken:
+        return
+    _store.add_usage(
+        {
+            "entry_id": f"use_{uuid.uuid4().hex[:10]}",
+            "twin_id": twin_id,
+            "ref_id": ref_id,
+            "purpose": "voice",
+            "provider": getattr(_backend, "name", "chat"),
+            "model": getattr(_backend, "model", ""),
+            "tokens_in": spoken.get("tokens_in", 0),
+            "tokens_out": spoken.get("tokens_out", 0),
+            "state": "settled",
+        }
+    )
 
 
 def _learning_ask(
@@ -582,7 +684,9 @@ def set_grant(twin_id: str, body: Grant) -> dict[str, Any]:
 #: offers four switches while three of them feed nothing is asking for trust it has no use
 #: for, so the list is reported to the caller and shown rather than assumed. Add an entry
 #: here only when the observer exists and posts contexts; the screen reads this, not a plan.
-OBSERVERS: dict[str, str] = {"git": "git_observer"}
+OBSERVERS: dict[str, str] = {
+    "git": "git_observer", "mail": "file_reader", "chat": "file_reader", "docs": "file_reader",
+}
 
 
 @app.get("/v1/twins/{twin_id}/grants")
@@ -715,95 +819,316 @@ def list_sources(twin_id: str) -> dict[str, Any]:
     and the paragraph it kept.
     """
     _twin_or_404(twin_id)
-    seen = [c for c in _store.list_contexts(twin_id) if c.get("trigger") != "told"]
+    seen = [c for c in _store.list_contexts(twin_id) if _is_material(c)]
     seen.sort(key=lambda c: c["observed_at"], reverse=True)
     return {
         "twin_id": twin_id,
-        "sources": [
-            {
-                "at": c["observed_at"],
-                "kind": c.get("trigger") or "observed",
-                "summary": c["state_text"],
-                "facts": c.get("features") or {},
-            }
-            for c in seen
-        ],
+        "sources": [_public_source(c) for c in seen],
     }
 
 
+def _public_source(c: dict[str, Any]) -> dict[str, Any]:
+    """One thing it read, as the preview desk shows it: what, the words, what it learned."""
+    features = c.get("features") or {}
+    kind = features.get("kind") or ("git" if c.get("trigger") == "git_scan" else "observed")
+    return {
+        "context_id": c["context_id"],
+        "at": c["observed_at"],
+        "kind": kind,
+        "title": features.get("title") or t(f"readers.kind.{kind}") if kind != "observed"
+        else features.get("title") or c.get("trigger") or "",
+        "meta": features.get("meta") or "",
+        "summary": c["state_text"],
+        # The words themselves, for the desk. A repository has no words to show but its
+        # summary, so that is what it shows.
+        "excerpt": features.get("excerpt") or c["state_text"],
+        "learned": features.get("learned") or [],
+        # For something it read up on by itself: the pages, so the person can check them.
+        "links": features.get("sources") or [],
+        "facts": {k: v for k, v in features.items()
+                  if k not in ("excerpt", "learned", "title", "meta", "kind", "sources")},
+    }
+
+
+class Verdict(BaseModel):
+    context_id: str
+    index: int
+    verdict: str = Field(..., pattern="^(right|wrong)$")
+
+
+@app.post("/v1/twins/{twin_id}/learned")
+def mark_learned(twin_id: str, body: Verdict) -> dict[str, Any]:
+    """The person says whether something it learned is right. Wrong ones are never used again:
+    not in the voice's prompt, not in the day's summary."""
+    _twin_or_404(twin_id)
+    context = _store.get_context(body.context_id)
+    learned = list(((context or {}).get("features") or {}).get("learned") or [])
+    if context is None or context["twin_id"] != twin_id or not 0 <= body.index < len(learned):
+        raise HTTPException(404, t("learned.unknown"))
+    learned[body.index] = {**learned[body.index], "verdict": body.verdict}
+    _store.set_context_reply(body.context_id, {"learned": learned})
+    return {"context_id": body.context_id, "learned": learned}
+
+
+@app.get("/v1/twins/{twin_id}/digest")
+def get_digest(twin_id: str, refresh: bool = False) -> dict[str, Any]:
+    """What it learned today, in their clock. Built from the record each time it is asked."""
+    twin = _twin_or_404(twin_id)
+    return _digest(twin_id, twin, _now(), refresh=refresh)
+
+
+def _digest(twin_id: str, twin: dict[str, Any], now: datetime, *,
+            refresh: bool = False) -> dict[str, Any]:
+    day, start, end = learning.local_day(twin.get("timezone"), now)
+    contexts = _store.list_contexts(twin_id, limit=500)
+    today = [c for c in contexts if start <= _aware(c["observed_at"]) < end]
+    materials = []
+    skipped = 0
+    for c in today:
+        if not _is_material(c):
+            continue
+        src = _public_source(c)
+        skipped += int((c.get("features") or {}).get("skipped") or 0)
+        materials.append({**src, "learned": src["learned"]})
+
+    # What it took from today's conversation: learned once per day, again only when they have
+    # said more since. Kept on a context of its own so the person's verdicts on it stick.
+    said = [c["state_text"] for c in today if c.get("trigger") == "told"
+            and not (c.get("features") or {}).get("unjudgeable") == "read_material"]
+    holder = next((c for c in reversed(contexts) if c.get("trigger") == "digest"
+                   and (c.get("features") or {}).get("day") == day), None)
+    if holder is None:
+        holder = {"context_id": f"ctx_{uuid.uuid4().hex[:8]}", "twin_id": twin_id,
+                  "state_text": day, "trigger": "digest", "observed_at": now,
+                  "features": {"day": day, "said": 0, "learned": []}}
+        _store.add_context(holder)
+    features = holder.get("features") or {}
+    if said and (refresh or features.get("said") != len(said)):
+        fresh = learning.learn(_backend, who=twin.get("resident_context") or "",
+                             name=twin.get("display_name"),
+                               kind="conversation", excerpt="\n".join(said)[-4000:])
+        if fresh or refresh:
+            features = {**features, "said": len(said), "learned": fresh}
+            _store.set_context_reply(holder["context_id"], features)
+
+    built = learning.digest(day=day, materials=materials,
+                            from_chat=features.get("learned") or [], skipped=skipped,
+                            chat_context_id=holder["context_id"])
+    return {"twin_id": twin_id, **built}
+
+
+def _aware(moment: Any) -> datetime:
+    if isinstance(moment, str):
+        moment = datetime.fromisoformat(moment)
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
 @app.post("/v1/twins/{twin_id}/material")
-def add_material(twin_id: str, body: Material) -> dict[str, Any]:
-    """Take the repository they just handed over, read it, and judge on it.
+def add_material(twin_id: str, body: Material, background: BackgroundTasks) -> dict[str, Any]:
+    """Take something they handed over -- a repository, an exported email or chat, a note --
+    and study it in the background.
 
-    The twin asks for a repository and then has to be able to take one. It could not: a path
-    got "that is on your machine, I cannot reach it" and a URL got "that is a link, I cannot
-    open it", which is worse than never asking -- it is a request the person cannot satisfy by
-    any route, dressed as an invitation.
-
-    Both routes end in the same summary the standalone observer produces, and the same
-    pipeline. What is read is counts, directory names and which branches were abandoned; no
-    diffs, no file contents, no commit messages, no author names. A URL is cloned bare and
-    shallow into a temporary directory and deleted straight after, so nothing is kept but
-    the paragraph.
+    It used to read the thing during the request and answer with everything it found, which
+    is what a tool does. Someone handing a colleague a folder does not expect a report back
+    in the same breath; they expect it to be read, and to hear about it when there is
+    something worth saying. So this only checks that the thing can be read at all (a wrong
+    path is said at once, not discovered later), queues the reading, and returns. What it
+    learned shows up on the preview desk and in the day's summary; anything it concluded is
+    judged like any other situation it noticed by itself, so it speaks only past the usual
+    bar.
     """
     _twin_or_404(twin_id)
     source = body.source.strip()
     if not source:
         raise HTTPException(400, "empty source")
+    _check_readable(source)
+    job = _new_job(twin_id, source)
+    background.add_task(_study, twin_id, source, job)
+    return {"twin_id": twin_id, "queued": True, "job": job,
+            "reply": t("material.queued", name=job["name"])}
 
-    try:
-        if _looks_like_url(source):
-            summary = git_observer.summarise_remote(source)
-        else:
-            summary = git_observer.summarise(os.path.expanduser(source))
-    except git_observer.NotARepository as exc:
-        # 422 and not 500: nothing is broken, the thing they pointed at is not a repository.
-        # The message is the twin's to say, so it comes back as text for the screen.
-        raise HTTPException(422, str(exc)) from exc
 
-    # Opening the scope is implied by handing it over. Recorded as a grant like any other,
-    # so the authorisation screen shows what was actually opened rather than disagreeing
-    # with what the twin can plainly see.
-    _store.set_grant(twin_id, "git", True)
+#: Recent background readings per twin, newest last. In memory on purpose: a job is a
+#: progress indicator, and what it produced is on the record as contexts either way.
+_jobs: dict[str, list[dict[str, Any]]] = {}
+JOBS_KEPT = 20
 
-    # Invited: they just handed over the thing it asked for. A twin that asks for a
-    # repository, is given one, and then holds back because it is early days has answered a
-    # gesture of trust with a shrug.
-    judged = _run_pipeline(twin_id, summary["state_text"], summary["features"], "git_scan",
-                           invited=True)
 
-    # What it found, said back before anything is claimed about it. A twin that reads
-    # something and goes straight to a verdict gives the person no way to catch it having
-    # read the wrong repository, or the right one wrongly -- and the thing someone most
-    # wants from a twin that just learned something is to hear what it learned.
-    #
-    # Not sealed and not a judgment: it is a summary of facts, and there is nothing in it to
-    # be right or wrong about later. The judgment, if it made one, is separate and is.
-    spoken = judged.get("utterance") or judged.get("silence_reason") or ""
-    reply = t("material.read_it", summary=summary["state_text"], then=spoken)
-
-    # On the record, not just in this response. What the twin learned is the part someone
-    # scrolls back to, and a paragraph that exists only in the reply to the request that
-    # produced it is gone the moment the page reloads. Stored as a context, like every other
-    # thing said in the thread that is not a commitment -- there is nothing in a summary of
-    # facts to be right or wrong about later, so it is not sealed and never comes due.
-    _store.add_context(
-        {
-            "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
-            "twin_id": twin_id,
-            "state_text": source,
-            "features": {"unjudgeable": "read_material", "reply": reply},
-            "trigger": "told",
-            "observed_at": _now(),
-        }
-    )
-    return {
-        "twin_id": twin_id,
-        "read": summary["state_text"],
-        "facts": summary["features"],
-        "reply": reply,
-        **judged,
+def _new_job(twin_id: str, source: str, kind: str = "read") -> dict[str, Any]:
+    job = {
+        "job_id": f"job_{uuid.uuid4().hex[:8]}",
+        "kind": kind,
+        "source": source,
+        "name": (os.path.basename(source.rstrip("/")) or source) if kind == "read" else source,
+        "status": "reading",
+        "started_at": _now(),
+        "finished_at": None,
+        "context_id": None,
+        "learned": 0,
+        "error": None,
     }
+    _jobs.setdefault(twin_id, []).append(job)
+    del _jobs[twin_id][:-JOBS_KEPT]
+    return job
+
+
+class ResearchRequest(BaseModel):
+    #: What to read up on. Absent: it picks a topic itself from what it knows of them.
+    topic: str | None = None
+
+
+@app.post("/v1/twins/{twin_id}/research")
+def start_research(twin_id: str, body: ResearchRequest,
+                   background: BackgroundTasks) -> dict[str, Any]:
+    """Send it off to read up on something -- a topic, or one it picks itself."""
+    _twin_or_404(twin_id)
+    topic = (body.topic or "").strip() or None
+    job = _new_job(twin_id, topic or t("research.choosing"), kind="research")
+    background.add_task(_research, twin_id, topic, job)
+    return {"twin_id": twin_id, "queued": True, "job": job,
+            "reply": t("research.queued", topic=topic) if topic else t("research.queued_auto")}
+
+
+#: How often it goes off to learn on its own, at most: per day, and how long between two.
+RESEARCH_PER_DAY = 2
+RESEARCH_GAP_HOURS = 4
+
+
+def _research_contexts(twin_id: str) -> list[dict[str, Any]]:
+    return [c for c in _store.list_contexts(twin_id, limit=500) if c.get("trigger") == "research"]
+
+
+def _research(twin_id: str, topic: str | None, job: dict[str, Any]) -> None:
+    """Pick a topic if none was given, read up on it, and keep the notes as material."""
+    try:
+        twin = _twin_or_404(twin_id)
+        who = twin.get("resident_context") or ""
+        query = topic
+        if topic is None:
+            told = [c["state_text"] for c in _store.list_contexts(twin_id, trigger="told",
+                                                                     limit=12)]
+            learned = [item["text"] for c in _store.list_contexts(twin_id, limit=100)
+                       if _is_material(c)
+                       for item in ((c.get("features") or {}).get("learned") or [])
+                       if item.get("verdict") != "wrong"]
+            done = [str((c.get("features") or {}).get("title") or "")
+                    for c in _research_contexts(twin_id)]
+            picks = research.topics(_backend, who=who,
+                                    recent="\n".join([*told[-8:], *learned[-8:]]), done=done)
+            if not picks:
+                job.update(status="failed", error=t("research.found_nothing"))
+                return
+            topic, query = picks[0]["topic"], picks[0]["query"]
+        job.update(name=topic, source=topic)
+        notes = research.study(_backend, who=who, name=twin.get("display_name"),
+                               topic=topic, query=query)
+        if notes is None:
+            job.update(status="failed", error=t("research.found_nothing"))
+            return
+        system = _voice_system(twin_id, twin, _now())
+        history = _history(twin_id)
+        judged = _run_pipeline(
+            twin_id, notes["state_text"],
+            {**notes["features"], "kind": "web", "title": notes["title"], "meta": notes["meta"],
+             "excerpt": notes["excerpt"], "sources": notes["sources"],
+             "learned": notes["learned"], "query": notes["query"]},
+            "research",
+            render=lambda claim, confidence, _why: voice.opener(
+                _backend, system=system, history=history, claim=claim,
+                confidence=confidence, why=notes["state_text"],
+            ),
+        )
+        job.update(status="done", context_id=judged["context_id"], learned=len(notes["learned"]))
+    except Exception as exc:          # a background job must never take the service with it
+        job.update(status="failed", error=t("material.failed", reason=type(exc).__name__))
+    finally:
+        job["finished_at"] = _now()
+
+
+def _maybe_research(twin_id: str, now: datetime) -> None:
+    """On a tick: go and learn something on its own, if it has not lately.
+
+    A thread, not the request: a tick is called by a scheduler that should not wait a minute
+    for pages to load. Off without a model (nothing to pick a topic with) and off when
+    ``LOKA_RESEARCH_AUTO=0``.
+    """
+    if getattr(_backend, "name", "stub") == "stub" or os.getenv("LOKA_RESEARCH_AUTO") == "0":
+        return
+    if any(j["kind"] == "research" and j["status"] == "reading" for j in _jobs.get(twin_id, [])):
+        return
+    past = _research_contexts(twin_id)
+    if sum(1 for c in past if now - _aware(c["observed_at"]) < timedelta(days=1)) \
+            >= RESEARCH_PER_DAY:
+        return
+    if past and now - _aware(past[-1]["observed_at"]) < timedelta(hours=RESEARCH_GAP_HOURS):
+        return
+    job = _new_job(twin_id, t("research.choosing"), kind="research")
+    threading.Thread(target=_research, args=(twin_id, None, job), daemon=True).start()
+
+
+@app.get("/v1/twins/{twin_id}/jobs")
+def list_jobs(twin_id: str) -> dict[str, Any]:
+    """What it is reading in the background right now, and what it finished lately."""
+    _twin_or_404(twin_id)
+    return {"twin_id": twin_id, "jobs": list(reversed(_jobs.get(twin_id, [])))}
+
+
+def _check_readable(source: str) -> None:
+    """Fail now, in their words, rather than later in a background job nobody watches."""
+    if _looks_like_url(source):
+        return
+    path = os.path.expanduser(source)
+    if readers.can_read(path):
+        return
+    if not os.path.isdir(path):
+        raise HTTPException(422, t("git_observer.no_such_dir"))
+    if not os.path.exists(os.path.join(path, ".git")):
+        raise HTTPException(422, t("git_observer.not_a_repo"))
+
+
+def _study(twin_id: str, source: str, job: dict[str, Any]) -> None:
+    """The reading itself: read, learn what it says about them, judge it, keep it."""
+    try:
+        twin = _twin_or_404(twin_id)
+        path = os.path.expanduser(source)
+        if not _looks_like_url(source) and readers.can_read(path):
+            doc = readers.read(path)
+            scope, kind, trigger = doc["scope"], doc["kind"], f"read_{doc['kind']}"
+            state_text, excerpt = doc["state_text"], doc["excerpt"]
+            features = {**doc["features"], "kind": kind, "title": doc["title"],
+                        "meta": doc["meta"], "excerpt": excerpt}
+        else:
+            summary = (git_observer.summarise_remote(source) if _looks_like_url(source)
+                       else git_observer.summarise(path))
+            scope, kind, trigger = "git", "git", "git_scan"
+            state_text = excerpt = summary["state_text"]
+            features = {**summary["features"], "kind": "git", "title": source, "meta": ""}
+
+        # Handing it over opens the scope, recorded like any grant, so the authorisation
+        # screen agrees with what the twin can plainly see.
+        _store.set_grant(twin_id, scope, True)
+        learned = learning.learn(_backend, who=twin.get("resident_context") or "",
+                                 name=twin.get("display_name"), kind=kind, excerpt=excerpt)
+        system = _voice_system(twin_id, twin, _now())
+        history = _history(twin_id)
+        # Not invited: nobody is waiting on an answer, so it speaks only if what it concluded
+        # clears the same bar as anything else it noticed by itself.
+        judged = _run_pipeline(
+            twin_id, state_text, {**features, "learned": learned}, trigger,
+            render=lambda claim, confidence, _why: voice.opener(
+                _backend, system=system, history=history, claim=claim,
+                confidence=confidence, why=state_text,
+            ),
+        )
+        job.update(status="done", context_id=judged["context_id"], learned=len(learned))
+    except (readers.NotReadable, git_observer.NotARepository) as exc:
+        job.update(status="failed", error=str(exc))
+    except HTTPException as exc:
+        job.update(status="failed", error=str(exc.detail))
+    except Exception as exc:          # a background job must never take the service with it
+        job.update(status="failed", error=t("material.failed", reason=type(exc).__name__))
+    finally:
+        job["finished_at"] = _now()
 
 
 def _looks_like_url(source: str) -> bool:
@@ -818,8 +1143,15 @@ def _run_pipeline(
     observed_at: datetime | None = None,
     *,
     invited: bool = False,
+    render: Callable[[str, float, str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Everything after a situation exists, whoever noticed it.
+
+    ``render`` is how a claim it decided to say becomes a sentence: the voice, given the claim
+    and its confidence and the reason for the tone. Without one, or when the model cannot be
+    reached, the fixed template says it instead -- worse to read, but never silence where an
+    answer was owed. A render may answer *without* the claim (``claim_said: False``); the
+    claim then counts as held back, and the reply comes back as ``reply_unsaid``.
 
     Split out because a twin has two sources of situations and only one of them is a device.
     The other is its own record — a guess coming due, a claim it made that nothing has moved
@@ -942,15 +1274,18 @@ def _run_pipeline(
     # is what the person has already read.
     said_recently = tuple(str(j.get("utterance_text") or "") for j in recent)
 
+    spoken = render(conclusion, confidence, reason) if (render and tone != "silent") else None
+    unsaid = None
+    if spoken is not None and spoken.get("claim_said") is False:
+        unsaid, spoken = spoken, None
+        tone, reason = "silent", t("tone.below_bar")
     text = (
-        speaker.utterance(
+        spoken["text"] if spoken else speaker.utterance(
             tone=tone, conclusion=conclusion, confidence=confidence, rule_text=rule_text,
             basis=basis, due_at=due_at, calibrated=calibrated, repeating=repeating,
             said_recently=said_recently,
         )
-        if tone != "silent"
-        else None
-    )
+    ) if tone != "silent" else None
 
     judgment_id = f"j_{uuid.uuid4().hex[:10]}"
     sealed_payload = {
@@ -1004,11 +1339,20 @@ def _run_pipeline(
     # user set. Someone who turned the twin down to "record, do not speak" did not mean
     # "except when you are curious".
     asks_allowed = min(LEARNING_ASKS_PER_DAY, twin["daily_speak_cap"])
-    if not stage.can_assert and _store.asks_since(body.twin_id, _day_start(now)) < asks_allowed:
+    # Never as the answer to something they just said. Being spoken to and replying with a
+    # quiz about their motives is the twin changing the subject to itself; it asks when it
+    # is the one starting the conversation.
+    # Nor after something it read or looked up in the background: a quiz about their motives
+    # popping up because it finished reading a repository is a non sequitur.
+    background_read = (body.trigger or "") in ("git_scan", "research") \
+        or (body.trigger or "").startswith("read_")
+    if (not invited and not background_read and not stage.can_assert
+            and _store.asks_since(body.twin_id, _day_start(now)) < asks_allowed):
         learning = _learning_ask(
             body.twin_id, context_id, questions, results, onto_row["version"], now
         )
 
+    _meter_voice(body.twin_id, judgment_id, spoken or unsaid)
     _store.add_usage(
         {
             "entry_id": f"use_{uuid.uuid4().hex[:10]}",
@@ -1035,6 +1379,8 @@ def _run_pipeline(
         "tone": tone,
         "silence_reason": None if tone != "silent" else reason,
         "utterance": text,
+        "bubbles": spoken["bubbles"] if spoken else ([text] if text else []),
+        "reply_unsaid": unsaid,
         "seal_hash": seal_hash,
         "due_at": due_at,
         "ontology_version": onto_row["version"],
@@ -1057,7 +1403,7 @@ class Tell(BaseModel):
 
 
 @app.post("/v1/twins/{twin_id}/tell")
-def tell(twin_id: str, body: Tell) -> dict[str, Any]:
+def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any]:
     """Tell the twin what you are working on, after registration.
 
     This is what the "I will just tell you" option on a request for material does. Until now
@@ -1065,48 +1411,93 @@ def tell(twin_id: str, body: Tell) -> dict[str, Any]:
     skipped — and a twin whose only route to knowing anything was a screen the person clicked
     past is one that stays useless for as long as they do not reinstall.
 
-    Overwrites rather than accumulates. When someone says what they are working on now, the
-    thing they said last month is not additional context, it is a wrong answer.
+    Every message is a turn in a conversation and gets an answer written by the voice, which
+    reads the thread so far. Behind it, anything with a claim in it is judged and sealed like
+    always; the claim reaches the reply only as a hint the voice may or may not use.
+
+    What they are working on is updated by statements, not by questions: a question put to
+    it is not news about their work. Who they are is re-read from it only when they are
+    answering its request for material -- it used to be re-read on every message, which made
+    every new twin rewrite its own ontology, with an extra model call, on every line of chat.
     """
     twin = _twin_or_404(twin_id)
     text = body.text.strip()
     if not text:
         raise HTTPException(422, "nothing to tell")
+    now = _now()
 
     # Some messages have nothing in them to be right or wrong about. Answering them without
     # sealing anything is not the twin declining to work: a guess about an acknowledgement is a
     # row that can never be settled, and a guess about a path it cannot open claims it looked.
     kind = incoming.classify(text)
 
-    # A path or a link is the twin being handed the thing it asked for. It used to answer
-    # "that is on your machine, I cannot reach it" / "that is a link, I cannot open it",
-    # which turned its own request into one the person could not satisfy by any route. Try
-    # to read it; only if it is not a repository does it go back to saying so, and then with
-    # the reason rather than with a blanket refusal.
+    # A path or a link is the twin being handed the thing it asked for. Try to read it; only
+    # if it is not a repository does it go back to saying so, with the reason.
+    fixed: str | None = None
     if kind in ("path", "link"):
         try:
-            return {**add_material(twin_id, Material(source=text)), "judged": True}
+            _check_readable(text)
         except HTTPException as exc:
-            kind, reply = "cannot_read", str(exc.detail)
-    else:
-        reply = incoming.reply_for(kind)
+            kind, fixed = "cannot_read", str(exc.detail)
+        else:
+            # Handed something to read: say it was received and read it in the background.
+            # The reply is short on purpose -- what it learns comes later, on the desk and in
+            # the evening summary, not as a report in the same breath.
+            job = _new_job(twin_id, text)
+            background.add_task(_study, twin_id, text, job)
+            reply = t("material.queued", name=job["name"])
+            _store.add_context({
+                "context_id": f"ctx_{uuid.uuid4().hex[:8]}", "twin_id": twin_id,
+                "state_text": text, "trigger": "told", "observed_at": now,
+                "features": {"unjudgeable": "read_material", "reply": reply, "bubbles": [reply]},
+            })
+            return {"twin_id": twin_id, "reply": reply, "bubbles": [reply], "judged": False,
+                    "why_not": "queued", "job": job, "stage": _stage_for(twin_id).as_dict()}
+
+    # Asked to go and read up on something: say so, and go.
+    topic = incoming.research_topic(text) if kind not in ("path", "link", "cannot_read") else None
+    if topic:
+        job = _new_job(twin_id, topic, kind="research")
+        background.add_task(_research, twin_id, topic, job)
+        reply = t("research.queued", topic=topic)
+        _store.add_context({
+            "context_id": f"ctx_{uuid.uuid4().hex[:8]}", "twin_id": twin_id,
+            "state_text": text, "trigger": "told", "observed_at": now,
+            "features": {"unjudgeable": "research", "reply": reply, "bubbles": [reply]},
+        })
+        return {"twin_id": twin_id, "reply": reply, "bubbles": [reply], "judged": False,
+                "why_not": "research", "job": job, "stage": _stage_for(twin_id).as_dict()}
+
+    # Read before this message is stored, so the history ends where the new line begins.
+    system = _voice_system(twin_id, twin, now)
+    history = _history(twin_id)
+
+    def say(hint: tuple[str, float] | None = None) -> dict[str, Any] | None:
+        return voice.reply(_backend, system=system, history=history, said=text, hint=hint)
 
     if kind != "judgeable":
+        # A path it could not read gets the reason verbatim: that is a fact, not a mood.
+        spoken = None if fixed else say()
+        reply = spoken["text"] if spoken else (fixed or incoming.reply_for(kind) or "")
+        context_id = f"ctx_{uuid.uuid4().hex[:8]}"
         # Kept as a context so the thread still shows what they said, with the trigger naming
         # why nothing was judged. Contexts are evidence; only judgments are commitments.
         _store.add_context(
             {
-                "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
+                "context_id": context_id,
                 "twin_id": twin_id,
                 "state_text": text,
-                "features": {"unjudgeable": kind, "reply": reply},
+                "features": {"unjudgeable": kind, "reply": reply,
+                             "bubbles": spoken["bubbles"] if spoken else [reply]},
                 "trigger": "told",
-                "observed_at": _now(),
+                "observed_at": now,
             }
         )
+        _meter_voice(twin_id, context_id, spoken)
         return {
             "twin_id": twin_id,
             "reply": reply,
+            "bubbles": spoken["bubbles"] if spoken else [reply],
             "judged": False,
             "why_not": kind,
             "heard": profiling.heard(twin.get("profile") or {}),
@@ -1115,50 +1506,75 @@ def tell(twin_id: str, body: Tell) -> dict[str, Any]:
             "stage": _stage_for(twin_id).as_dict(),
         }
 
-    profile = {**(twin.get("profile") or {}), "current_thing": text}
-    _store.update_profile(twin_id, profile, profiling.resident_context(profile))
-
-    # Answer any open request for material: they just answered it, in the most direct way.
-    for ask in _store.open_asks(twin_id):
-        if (ask.get("meta") or {}).get("kind") == "material":
-            _store.answer_ask(ask["ask_id"], text)
-
-    # Re-read them, but only while nothing is riding on the old reading. Someone who tells a
-    # twin on day one what they are actually working on should get a twin that is about that;
-    # someone who says it after fifty settled judgments should not have their record
-    # retrospectively moved into a different domain to make the question fit better. The
-    # record outranks the question once there is a record.
+    profile = dict(twin.get("profile") or {})
     onto = _store.get_ontology(twin_id)
     version = onto["version"] if onto else 0
     rewrote = False
-    if onto is not None and growth.settled_total(_store.domain_stats(twin_id)) == 0:
-        extracted = profiling.extract_ontology(_backend, profile)
-        if extracted:
-            version = _store.put_ontology(
-                {
-                    "twin_id": twin_id, "state": "published",
-                    "roles": extracted["roles"], "rules": profiling.rules_for(extracted["roles"]),
-                    "permissions": onto["permissions"],
-                    "core": _keep_domain(onto, extracted["core"]),
-                    "source": "model_from_tell",
-                }
-            )
-            rewrote = True
 
-    # Then answer. This is a turn in a conversation, not a form submission, so what comes
-    # back is what the twin has to say about what they just told it — sealed and settled like
-    # anything else it says, because a reply that is not on the record is just chat.
+    # Answering its request for material in words: this is what they are working on.
+    material_asks = [a for a in _store.open_asks(twin_id)
+                     if (a.get("meta") or {}).get("kind") == "material"]
+    if material_asks or not text.rstrip().endswith(tuple(t("asked_us.marks"))):
+        profile["current_thing"] = text
+        _store.update_profile(twin_id, profile, profiling.resident_context(profile))
+    if material_asks:
+        for ask in material_asks:
+            _store.answer_ask(ask["ask_id"], text)
+
+        # Re-read them, but only while nothing is riding on the old reading. The record
+        # outranks the question once there is a record.
+        if onto is not None and growth.settled_total(_store.domain_stats(twin_id)) == 0:
+            extracted = profiling.extract_ontology(_backend, profile)
+            if extracted:
+                version = _store.put_ontology(
+                    {
+                        "twin_id": twin_id, "state": "published",
+                        "roles": extracted["roles"],
+                        "rules": profiling.rules_for(extracted["roles"]),
+                        "permissions": onto["permissions"],
+                        "core": _keep_domain(onto, extracted["core"]),
+                        "source": "model_from_tell",
+                    }
+                )
+                rewrote = True
+
+    def render(claim: str, confidence: float, why: str) -> dict[str, Any] | None:
+        # Asked, but holding the claim too weakly to put it in front of them: the old rule
+        # said it anyway ("you asked, so here it is, but I'm not sure"), because the claim was
+        # the only reply there was. With a voice the reply does not need it, so it stays
+        # sealed and unsaid. None (no model) falls through to that old rule.
+        if why == t("tone.answering_unsure"):
+            plain = say()
+            return {**plain, "claim_said": False} if plain else None
+        return say((claim, confidence))
+
+    # Then answer, with whatever it concluded as the hint. Sealed and settled like anything
+    # else it says, because the claim inside the reply is on the record.
     judged = _run_pipeline(
         twin_id, text,
         {"basis": t("tell.basis"), "no_intervention": t("tell.no_intervention")},
-        "told", invited=True,
+        "told", invited=True, render=render,
     )
+
+    reply = judged.get("utterance")
+    bubbles = judged.get("bubbles") or []
+    if not reply:
+        # Nothing it could be held to -- which is no reason not to answer. The claim stays
+        # unsaid and sealed; the person still gets a reply.
+        spoken = judged.get("reply_unsaid")
+        if spoken is None:
+            spoken = say()
+            _meter_voice(twin_id, judged["context_id"], spoken)
+        reply = spoken["text"] if spoken else (judged.get("silence_reason") or "")
+        bubbles = spoken["bubbles"] if spoken else [reply]
+        _store.set_context_reply(judged["context_id"], {"reply": reply, "bubbles": bubbles})
+
     return {
         **judged,
-        # The one line to put on screen. Named apart from ``utterance`` because a caller
-        # rendering a conversation should not have to know that being spoken to always gets an
-        # answer: ``utterance`` is null whenever the twin held back, and this never is.
-        "reply": judged.get("utterance") or judged.get("silence_reason") or "",
+        # The one line to put on screen. Never empty: being spoken to always gets an answer.
+        "reply": reply,
+        "bubbles": bubbles,
+        "judged": True,
         "heard": profiling.heard(profile),
         "resident_context": profiling.resident_context(profile),
         "ontology_version": version,
@@ -1210,8 +1626,19 @@ def tick(twin_id: str) -> dict[str, Any]:
     # scope they opened or something an observer actually posted — things the twin can read
     # and be wrong about, rather than a description it can only paraphrase back.
     grants = [g for g in _store.list_grants(twin_id) if not g.get("revoked_at")]
-    observed = [c for c in _store.list_contexts(twin_id) if c.get("trigger") != "told"]
+    observed = [c for c in _store.list_contexts(twin_id) if _is_material(c)]
     has_material = bool(grants) or bool(observed)
+
+    # The day's summary, once it is evening in their clock. Built here so that the scheduler
+    # that already calls tick every hour is all it takes for it to be waiting when they look.
+    try:
+        local_hour = now.astimezone(ZoneInfo(twin.get("timezone") or "UTC")).hour
+    except Exception:
+        local_hour = now.hour
+    if local_hour >= DIGEST_HOUR:
+        _digest(twin_id, twin, now)
+    # And go and read up on something by itself, now and then.
+    _maybe_research(twin_id, now)
 
     situation = selfcontext.build(
         twin, core, due=due, unanswered=unanswered, last_contact=last_contact,
@@ -1230,8 +1657,17 @@ def tick(twin_id: str) -> dict[str, Any]:
     if situation.get("kind") == "material":
         return _material_ask(twin_id, situation, now)
 
-    return _run_pipeline(twin_id, situation["state_text"], situation["features"],
-                         situation["trigger"])
+    system = _voice_system(twin_id, twin, now)
+    history = _history(twin_id)
+    return _run_pipeline(
+        twin_id, situation["state_text"], situation["features"], situation["trigger"],
+        # When it starts the conversation itself, the claim still comes out in its own words,
+        # with what made it bring this up now as the reason.
+        render=lambda claim, confidence, _why: voice.opener(
+            _backend, system=system, history=history, claim=claim, confidence=confidence,
+            why=situation["state_text"],
+        ),
+    )
 
 
 def _material_ask(twin_id: str, situation: dict[str, Any], now: datetime) -> dict[str, Any]:
@@ -1343,22 +1779,17 @@ def _public_ask(ask: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-@app.get("/v1/twins/{twin_id}/messages")
-def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
-    """The conversation, oldest first. This is what the main screen renders.
+def _thread_items(twin_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    """Every line of the conversation, oldest first, assembled from the ledger.
 
-    A thread rather than a daily digest. The twin speaks first and often — most of what is
-    here it raised itself — and the person can answer in words at any point, so what they are
-    looking at is a conversation that has been going on rather than today's summary of one.
-
-    Assembled from the ledger rather than stored separately. Every line is already a row
-    somewhere: what it said is a judgment, what it asked is an ask, what the person told it is
-    a context they wrote. Keeping a second copy for display would let the two drift, and the
-    thing on screen has to be the thing on the record.
+    A turn they started is one context (what they said) and at most one answer: the judgment
+    sealed for it when the reply carried a claim, otherwise the reply kept on the context. Both
+    are never shown, or the same answer appears twice.
     """
-    _twin_or_404(twin_id)
-
     items: list[dict[str, Any]] = []
+    judgments = _store.list_judgments(twin_id)
+    spoken_for = {j["context_id"] for j in judgments
+                  if j.get("spoke") and j.get("utterance_text")}
 
     for context in _store.list_contexts(twin_id, trigger="told", limit=limit):
         items.append({
@@ -1371,15 +1802,16 @@ def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
         # is the only row it has -- and it has to be carried, or the answer the person just
         # read vanishes the moment the thread reloads.
         features = context.get("features") or {}
-        if features.get("unjudgeable") and features.get("reply"):
+        if features.get("reply") and context["context_id"] not in spoken_for:
             items.append({
                 "kind": "replied_by_twin",
                 "at": context["observed_at"],
                 "text": features["reply"],
-                "why_not": features["unjudgeable"],
+                "bubbles": features.get("bubbles") or voice.bubbles(features["reply"]),
+                "why_not": features.get("unjudgeable"),
             })
 
-    for judgment in _store.list_judgments(twin_id):
+    for judgment in judgments:
         if not judgment.get("spoke") or not judgment.get("utterance_text"):
             continue
         settlement = _store.get_settlement(judgment["judgment_id"])
@@ -1387,14 +1819,9 @@ def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
             "kind": "said_by_twin",
             "at": judgment["created_at"],
             "text": judgment["utterance_text"],
-            # The claim on its own, beside the sentence it was spoken in.
-            #
-            # ``text`` is the whole utterance -- the rule that fired, the claim, the stake,
-            # what it was going on, the date, the caveat -- and read as one run-on paragraph
-            # nobody can find the part that is the judgment. The sentence stays exactly as it
-            # was said, because it is what was sealed and the seal is over the record, not
-            # over a display copy. This is the same claim, carried separately so a screen can
-            # lead with it and put the rest in the margin.
+            "bubbles": voice.bubbles(judgment["utterance_text"]),
+            # The claim on its own, beside the sentence it was spoken in. The sentence is what
+            # was said; the claim is what it is held to, and a screen shows it on demand.
             "conclusion": judgment["conclusion"],
             "judgment_id": judgment["judgment_id"],
             "tone": judgment["tone"],
@@ -1421,7 +1848,27 @@ def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
             "actions": (ask.get("meta") or {}).get("actions"),
         })
 
-    items.sort(key=lambda row: str(row["at"]))
+    # Ties broken so that what they said comes before the answer to it.
+    order = {"said_by_user": 0, "replied_by_twin": 1, "said_by_twin": 1, "asked_by_twin": 2}
+    items.sort(key=lambda row: (str(row["at"]), order.get(row["kind"], 3)))
+    return items[-limit:]
+
+
+@app.get("/v1/twins/{twin_id}/messages")
+def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
+    """The conversation, oldest first. This is what the main screen renders.
+
+    A thread rather than a daily digest. The twin speaks first and often — most of what is
+    here it raised itself — and the person can answer in words at any point, so what they are
+    looking at is a conversation that has been going on rather than today's summary of one.
+
+    Assembled from the ledger rather than stored separately. Every line is already a row
+    somewhere: what it said is a judgment, what it asked is an ask, what the person told it is
+    a context they wrote. Keeping a second copy for display would let the two drift, and the
+    thing on screen has to be the thing on the record.
+    """
+    _twin_or_404(twin_id)
+    items = _thread_items(twin_id, limit)
     held = _held_only(_store.list_judgments(twin_id, since=_day_start(_now()), spoke=False))
 
     # What it swallowed because they had asked not to be disturbed. Shown at the top of the

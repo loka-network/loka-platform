@@ -1,0 +1,47 @@
+# SearXNG for the twin: an internal search endpoint, JSON out, a handful of engines.
+#
+# Mounted read-only into the searxng service by infra/docker-compose.yml. Everything not set
+# here is SearXNG's own default.
+#
+# The secret key is NOT here: it comes from SEARXNG_SECRET in the compose file, so this file
+# can sit in git.
+
+use_default_settings:
+  engines:
+    # Only these. A host in mainland China reaches bing / baidu / sogou; google is left out
+    # because from there it times out on every query and slows every search down with it.
+    # A host abroad can add "google" and "brave" to this list.
+    keep_only:
+      - bing
+      - baidu
+      - sogou
+      - duckduckgo
+      - wikipedia
+      - github
+      - arxiv
+
+general:
+  instance_name: "loka-twin-search"
+  debug: false
+
+search:
+  # json is what the twin reads; html stays on so a person can still open it to debug.
+  formats:
+    - html
+    - json
+  safe_search: 0
+  default_lang: "auto"
+  autocomplete: ""
+
+server:
+  # Behind the compose network, called by one client. The limiter is for public instances
+  # and would start refusing the twin's own queries.
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+
+outgoing:
+  # One slow engine should not hold the whole answer hostage.
+  request_timeout: 4.0
+  max_request_timeout: 8.0

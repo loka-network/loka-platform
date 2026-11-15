@@ -167,6 +167,12 @@ class StubBackend:
         """
         return None
 
+    def converse(
+        self, messages: list[dict[str, str]], *, temperature: float = 0.7
+    ) -> tuple[str, int, int] | None:
+        """No model, so no voice: the caller falls back to the fixed wording and says so."""
+        return None
+
     def judge(self, state_text: str, questions: list[dict[str, Any]]) -> JudgeResult:
         skew = self._skew(state_text)
         results: dict[str, Any] = {}
@@ -255,7 +261,9 @@ class ChatBackend:
         self.model = model
         self._timeout = timeout
 
-    def _call(self, messages: list[dict[str, str]]) -> tuple[str, int, int]:
+    def _call(
+        self, messages: list[dict[str, str]], *, temperature: float = 0.0, max_tokens: int = 800
+    ) -> tuple[str, int, int]:
         import httpx
 
         response = httpx.post(
@@ -264,8 +272,8 @@ class ChatBackend:
             json={
                 "model": self.model,
                 "messages": messages,
-                "temperature": 0.0,
-                "max_tokens": 800,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
                 # Reasoning models spend the output budget on a chain of thought that is
                 # billed against max_tokens and then stripped, leaving content empty. The
                 # judgment is the only part we keep, so the thinking is pure cost here.
@@ -326,6 +334,22 @@ class ChatBackend:
                 [{"role": "system", "content": system}, {"role": "user", "content": user}]
             )
         except Exception:        # network, HTTP status, malformed body — all the same here
+            return None
+
+    def converse(
+        self, messages: list[dict[str, str]], *, temperature: float = 0.7
+    ) -> tuple[str, int, int] | None:
+        """A turn of conversation: the whole exchange so far in, the next line out.
+
+        Not ``complete``, because talking is the one job here that must not be deterministic:
+        at temperature zero the same sentence gets the same reply every time, which is the
+        exact thing that makes it read as a machine. Short budget, because what comes back is
+        a chat message and not an essay. None on any failure, so the caller can fall back to
+        the fixed wording rather than leave someone who spoke to it without an answer.
+        """
+        try:
+            return self._call(messages, temperature=temperature, max_tokens=300)
+        except Exception:
             return None
 
     def judge(self, state_text: str, questions: list[dict[str, Any]]) -> JudgeResult:
