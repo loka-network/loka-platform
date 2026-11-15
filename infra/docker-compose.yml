@@ -96,6 +96,11 @@ services:
       LOKA_TWIN_DSN: "postgresql://loka:loka@postgres:5432/loka"
       # Carried on every judgment; nothing is broadcast in v1.
       LOKA_NOSTR_RELAYS: "wss://relay.damus.io,wss://nos.lol"
+    # Our own model runs behind an SSH tunnel held open on the host, so the endpoint the
+    # container has to reach is the host's own loopback and not its own. Without this the
+    # container resolves 127.0.0.1 to itself and the judge silently falls back to the stub.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy
