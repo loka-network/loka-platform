@@ -42,7 +42,7 @@ def learn(
     )
     if reply is None:
         return []
-    return _validated(_parse_array(reply[0]), excerpt)
+    return _validated(_parse_array(reply[0]), excerpt, who=who)
 
 
 def _parse_array(text: str) -> list[Any]:
@@ -57,7 +57,25 @@ def _parse_array(text: str) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
-def _validated(items: list[Any], excerpt: str) -> list[dict[str, Any]]:
+#: A quote shorter than this proves nothing: two or three characters are on almost any page.
+MIN_QUOTE = 6
+
+
+def _validated(items: list[Any], excerpt: str, who: str = "") -> list[dict[str, Any]]:
+    """Keep only lines the material itself supports, by a quote that is really in it.
+
+    The model is told who the person is so it knows whom it is reading for, and a 9B model
+    then hands parts of that profile back as things it "learned" from the material -- "you
+    ship at 70 points", which they ticked at registration, filed under their repository. On
+    a screen whose whole claim is that every line has a source, that is the one failure that
+    cannot be allowed. The quote is the proof: a line without words on the page behind it is
+    dropped, not kept without a source.
+
+    A quote alone is not enough either: the model learned to attach a real quote to a line
+    whose substance is the profile ("you ship first and polish later" -- their own answer --
+    hung on a sentence about abandoned branches). So a line is also dropped when it uses
+    wording that is in the profile and nowhere in the material.
+    """
     out: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, dict):
@@ -65,15 +83,65 @@ def _validated(items: list[Any], excerpt: str) -> list[dict[str, Any]]:
         text = str(item.get("text") or "").strip()
         if not text or any(text == o["text"] for o in out):
             continue
-        quote = str(item.get("quote") or "").strip()
-        # Only words that are on the page get highlighted on the page.
-        if quote and quote not in excerpt:
-            quote = ""
+        quote = _locate(str(item.get("quote") or "").strip(), excerpt)
+        if quote is None or _borrowed(text, who, excerpt):
+            continue
         about = item.get("about") if item.get("about") in ABOUT else "work"
-        out.append({"text": text[:80], "quote": quote[:60], "about": about, "verdict": None})
+        out.append({"text": text[:80], "quote": quote, "about": about, "verdict": None})
         if len(out) >= MAX_ITEMS:
             break
     return out
+
+
+_HAN_RUN = re.compile(r"[\u4e00-\u9fff]{3,}")
+#: Names and technologies as they are written in a profile: "Web3", "Loka", "Kubernetes".
+#: Three characters, because two-letter words ("AI", "ML", "Go") are in half the sentences
+#: anyone writes and would drop lines that are genuinely about the material.
+_LATIN_WORD = re.compile(r"[A-Za-z][A-Za-z0-9.+#_-]{2,}")
+
+
+def _borrowed(text: str, who: str, excerpt: str) -> bool:
+    """Whether the line says something in the profile's words that the material never says.
+
+    Three-character runs of Chinese: short enough to catch a phrase lifted from the profile
+    (three characters of "ships first"), long enough that ordinary words do not trip it. The profile talks
+    about them in the third person and the lines address them as "you", so the shared
+    pronoun scaffolding does not match.
+
+    The same test for Latin words, which the Chinese run cannot see at all: a profile says
+    "founder of Loka Labs, builds Web3 infrastructure", and a line hanging "your changes at
+    Loka Labs" on a real quote about directories is the profile again, wearing the
+    material's source. Matched without case, since a model recasing a name has still taken
+    it from the profile.
+    """
+    if not who:
+        return False
+    for run in _HAN_RUN.findall(text):
+        for i in range(len(run) - 2):
+            gram = run[i:i + 3]
+            if gram in who and gram not in excerpt:
+                return True
+    who_lower, excerpt_lower = who.lower(), excerpt.lower()
+    for word in _LATIN_WORD.findall(text):
+        word = word.lower()
+        if word in who_lower and word not in excerpt_lower:
+            return True
+    return False
+
+
+def _locate(quote: str, excerpt: str) -> str | None:
+    """The words as they actually appear in the material, or None if they do not.
+
+    Exact first. Then ignoring whitespace, which the model adds and drops freely ("x/80%" for
+    "x/ 80%"), returning the span from the material so the desk can highlight it.
+    """
+    if len(re.sub(r"\s", "", quote)) < MIN_QUOTE:
+        return None
+    if quote in excerpt:
+        return quote[:60]
+    chars = [re.escape(c) for c in quote if not c.isspace()]
+    match = re.search(r"\s*".join(chars), excerpt)
+    return match.group(0)[:60] if match else None
 
 
 # ═══════════════════════════════════════ the day ═════════════════════════════════════════

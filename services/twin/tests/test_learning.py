@@ -78,14 +78,13 @@ def test_an_email_is_read_opened_and_learned_from(tmp_path: Path) -> None:
     # Received at once, read in the background: the reply is an acknowledgement, not a report.
     assert body["why_not"] == "queued" and "后台" in body["reply"]
     job = client.get(f"/v1/twins/{twin_id}/jobs").json()["jobs"][0]
-    assert job["status"] == "done" and job["learned"] == 2
+    # The line whose quote is not in the email is dropped, not kept without a source.
+    assert job["status"] == "done" and job["learned"] == 1
     sources = client.get(f"/v1/twins/{twin_id}/sources").json()["sources"]
     assert len(sources) == 1
     src = sources[0]
     assert src["kind"] == "mail" and "结算接口" in src["excerpt"]
-    # The quote that is on the page is kept; the one that is not is dropped, the line kept.
-    assert src["learned"][0]["quote"] == "周二晚上先给一个能跑的版本"
-    assert src["learned"][1]["quote"] == ""
+    assert [x["quote"] for x in src["learned"]] == ["周二晚上先给一个能跑的版本"]
 
     grants = {s["id"]: s["granted"] for s in
               client.get(f"/v1/twins/{twin_id}/grants").json()["may_request"]}
@@ -119,8 +118,8 @@ def test_a_wrong_line_never_comes_back(tmp_path: Path) -> None:
     mail = tmp_path / "wang.eml"
     mail.write_text(EML, encoding="utf-8")
     twin_id = _twin()
-    with _learning({"text": "老王是需求方", "quote": "", "about": "people"},
-                   {"text": "你讨厌开会", "quote": "", "about": "style"}):
+    with _learning({"text": "老王是需求方", "quote": "结算接口能不能周二晚上", "about": "people"},
+                   {"text": "你讨厌开会", "quote": "客户把演示挪到周三上午", "about": "style"}):
         client.post(f"/v1/twins/{twin_id}/tell", json={"text": str(mail)})
         src = client.get(f"/v1/twins/{twin_id}/sources").json()["sources"][0]
         marked = client.post(f"/v1/twins/{twin_id}/learned",
@@ -155,3 +154,61 @@ def test_what_it_cannot_read_says_why(tmp_path: Path) -> None:
     # A path that is not there at all is refused at once.
     missing = client.post(f"/v1/twins/{twin_id}/material", json={"source": "/no/such/x.eml"})
     assert missing.status_code == 422
+
+
+def test_what_they_told_it_is_not_passed_off_as_what_it_read(tmp_path: Path) -> None:
+    """They ticked "ship at 70 points" at registration; the model handed it back as something
+    it learned from their email, filed under the email. A line with no words in the material
+    behind it is not something it learned from the material."""
+    mail = tmp_path / "wang.eml"
+    mail.write_text(EML, encoding="utf-8")
+    twin_id = _twin()
+    with _learning(
+        {"text": "你倾向于 70 分就先上线", "quote": "", "about": "style"},
+        {"text": "你倾向于 70 分就先上线", "quote": "做到 70 分能上", "about": "style"},
+        {"text": "演示挪到了周三", "quote": "演示挪到周三上午了", "about": "work"},
+    ):
+        client.post(f"/v1/twins/{twin_id}/tell", json={"text": str(mail)})
+    learned = client.get(f"/v1/twins/{twin_id}/sources").json()["sources"][0]["learned"]
+    assert [x["text"] for x in learned] == ["演示挪到了周三"]
+
+
+def test_a_quote_is_found_despite_the_spaces_the_model_drops() -> None:
+    excerpt = "改动集中在：x/ 占 80%，utils/ 占 13%。"
+    items = [{"text": "你主要在改 x/", "quote": "x/占80%，utils/", "about": "work"},
+             {"text": "太短的引用不算", "quote": "x/", "about": "work"}]
+    kept = learning._validated(items, excerpt)
+    assert [k["quote"] for k in kept] == ["x/ 占 80%，utils/"]
+
+
+def test_a_real_quote_does_not_launder_the_profile() -> None:
+    """A real quote attached to a line whose substance is the profile is still the profile."""
+    who = "做区块链后端的。做事上：先交付再打磨。手头悬着：分身产品明天演示，后端还没部署"
+    excerpt = "近 365 天 166 个提交。分支 5 个：3 个合进来了，2 个开了之后 30 天以上没再动过。"
+    items = [
+        {"text": "你习惯先交付再打磨，有两个分支搁置了", "quote": "2 个开了之后 30 天以上没再动过"},
+        {"text": "你正在为分身产品做演示", "quote": "近 365 天 166 个提交"},
+        {"text": "你有两个分支开了一个月没再动", "quote": "2 个开了之后 30 天以上没再动过"},
+    ]
+    kept = learning._validated(items, excerpt, who=who)
+    assert [k["text"] for k in kept] == ["你有两个分支开了一个月没再动"]
+
+
+def test_a_name_from_the_profile_is_the_profile_in_any_script() -> None:
+    """The run of Chinese cannot see a Latin name, and a profile is mostly names.
+
+    Caught without case, because a model that recases a name has still taken it from the
+    profile. Two-letter words are left alone: dropping every line that says "AI" would throw
+    away lines that are genuinely about the material.
+    """
+    who = "做 Web3 和 AI 基础设施，Loka Labs 创始人"
+    excerpt = "改动集中在：x/ 占 80%，utils/ 占 13%。"
+    quote = "改动集中在：x/ 占 80%"
+    lifted = ["你在 Loka Labs 的改动集中在 x/", "你在 LOKA labs 的改动集中在 x/",
+              "你的 Web3 改动集中在 x/"]
+    for text in lifted:
+        assert learning._validated([{"text": text, "quote": quote}], excerpt, who=who) == []
+    kept = learning._validated(
+        [{"text": "你用 AI 改了 utils，改动集中在那", "quote": quote}], excerpt, who=who
+    )
+    assert [k["text"] for k in kept] == ["你用 AI 改了 utils，改动集中在那"]
