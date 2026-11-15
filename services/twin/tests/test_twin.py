@@ -898,3 +898,67 @@ def test_a_wrapping_window_belongs_to_the_day_it_started() -> None:
     assert speaker.in_quiet_hours(wednesday_night, "UTC", at(4, 23)) is True   # Wed 23:00
     assert speaker.in_quiet_hours(wednesday_night, "UTC", at(5, 1)) is True    # Thu 01:00
     assert speaker.in_quiet_hours(wednesday_night, "UTC", at(6, 1)) is False   # Fri 01:00
+
+
+def test_a_conclusion_that_ends_in_a_full_stop_does_not_collide_with_the_template() -> None:
+    """The model writes the conclusion, so it decides whether there is a stop at the end; every
+    template continues that sentence rather than following it. Without trimming, the screen
+    reads "…别急着认输。，是吗？" — which is the kind of seam that makes the whole thing look
+    machine-made, and it only appears against a live model."""
+    due = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    kwargs: dict[str, Any] = dict(
+        tone="ask", confidence=0.7, rule_text=None, basis=None, due_at=due, calibrated=True
+    )
+    with_stop = speaker.utterance(conclusion="没到 90 分别急着认输。", **kwargs)
+    without = speaker.utterance(conclusion="没到 90 分别急着认输", **kwargs)
+    assert "。，" not in with_stop
+    assert with_stop == without
+
+
+# ═════════════════════════════════════════ access ════════════════════════════════════════
+
+
+@contextmanager
+def _token(value: str | None) -> Iterator[None]:
+    import os
+
+    previous = os.environ.get("LOKA_TWIN_TOKEN")
+    if value is None:
+        os.environ.pop("LOKA_TWIN_TOKEN", None)
+    else:
+        os.environ["LOKA_TWIN_TOKEN"] = value
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("LOKA_TWIN_TOKEN", None)
+        else:
+            os.environ["LOKA_TWIN_TOKEN"] = previous
+
+
+def test_without_a_token_configured_everything_answers() -> None:
+    """The default is open so that a test run and a laptop need no setup. The cost is that
+    forgetting the variable in production is silent, which is why /health names the mode."""
+    with _token(None):
+        assert client.get("/v1/registration/form").status_code == 200
+        assert client.get("/health").json()["auth"] == "open"
+
+
+def test_with_a_token_configured_only_the_right_one_gets_in() -> None:
+    with _token("s3cret"):
+        assert client.get("/v1/registration/form").status_code == 401
+        assert client.get(
+            "/v1/registration/form", headers={"Authorization": "Bearer wrong"}
+        ).status_code == 401
+        assert client.get(
+            "/v1/registration/form", headers={"Authorization": "Bearer s3cret"}
+        ).status_code == 200
+
+
+def test_health_answers_without_a_token_so_a_probe_can_reach_it() -> None:
+    """A load balancer holds no credential of ours, and a service that cannot be probed is
+    reported as down."""
+    with _token("s3cret"):
+        body = client.get("/health").json()
+        assert body["status"] == "ok"
+        assert body["auth"] == "token"

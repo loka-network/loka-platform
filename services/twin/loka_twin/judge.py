@@ -230,6 +230,10 @@ class StubBackend:
         return [*t("stub.proposed"), ABSTAIN]
 
 
+class EmptyCompletion(RuntimeError):
+    """The endpoint answered, but with no text — usually a truncated chain of thought."""
+
+
 class ChatBackend:
     """Any OpenAI-compatible chat endpoint — vLLM, or a hosted model.
 
@@ -258,14 +262,25 @@ class ChatBackend:
                 "messages": messages,
                 "temperature": 0.0,
                 "max_tokens": 800,
+                # Reasoning models spend the output budget on a chain of thought that is
+                # billed against max_tokens and then stripped, leaving content empty. The
+                # judgment is the only part we keep, so the thinking is pure cost here.
+                # Servers that do not know this switch ignore it.
+                "chat_template_kwargs": {"enable_thinking": False},
             },
             timeout=self._timeout,
         )
         response.raise_for_status()
         body = response.json()
         usage = body.get("usage") or {}
+        content = (body["choices"][0]["message"].get("content") or "").strip()
+        if not content:
+            # An empty completion is not a judgment of "don't know" — it is the model
+            # failing to answer, and it must not reach the parser as if it were text.
+            reason = body["choices"][0].get("finish_reason") or "unknown"
+            raise EmptyCompletion(f"{self.model} returned no content (finish_reason={reason})")
         return (
-            body["choices"][0]["message"]["content"],
+            content,
             int(usage.get("prompt_tokens", 0)),
             int(usage.get("completion_tokens", 0)),
         )

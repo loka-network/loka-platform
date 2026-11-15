@@ -25,9 +25,11 @@ from __future__ import annotations
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
+from hmac import compare_digest
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from . import composer, growth, identity, selfcontext, settler, speaker
@@ -59,6 +61,10 @@ REPEAT_WINDOW_HOURS = 12
 #: month are different skills, and one calibration curve across both describes neither.
 LEARNING_DOMAIN: str = t("learning_ask.domain")
 
+#: Paths that answer without a token. ``/health`` so a load balancer can probe a service whose
+#: token it does not hold, and the docs so a new caller can read the shape before being given one.
+_OPEN_PATHS = frozenset({"/health", "/docs", "/redoc", "/openapi.json"})
+
 app = FastAPI(
     title="Loka Twin Backend",
     version=VERSION,
@@ -67,6 +73,27 @@ app = FastAPI(
 
 _store: Store = build_store()
 _backend = judging.build_backend()
+
+
+@app.middleware("http")
+async def require_token(request: Any, call_next: Any) -> Any:
+    """Reject every call that does not carry the shared token, when one is configured.
+
+    This is a shared secret, not identity: it keeps a deployed twin off the open internet, and
+    it is deliberately not a substitute for knowing *who* is calling. Every endpoint still takes
+    the twin id from the path, so anyone holding the token can read any twin — which is why this
+    is adequate for a demo host and not for anyone's real ledger.
+
+    Unset means open, so tests and local runs need no setup. The cost of that default is that
+    forgetting the variable in production is silent, so ``/health`` reports which mode it is in.
+    """
+    token = os.getenv("LOKA_TWIN_TOKEN")
+    if token and request.url.path not in _OPEN_PATHS:
+        header = request.headers.get("authorization") or ""
+        scheme, _, presented = header.partition(" ")
+        if scheme.lower() != "bearer" or not compare_digest(presented.strip(), token):
+            return JSONResponse({"detail": "unauthorized"}, status_code=401)
+    return await call_next(request)
 
 
 def _now() -> datetime:
@@ -338,6 +365,9 @@ def health() -> dict[str, Any]:
         "store": type(_store).__name__,
         "judge_backend": _backend.name,
         "judge_model": _backend.model,
+        # Open or not. Reported because the default is open and a forgotten token in production
+        # is otherwise silent — a deployment can only be checked for this if it says so.
+        "auth": "token" if os.getenv("LOKA_TWIN_TOKEN") else "open",
         # Which language this twin speaks, and which are installed. Reported because a
         # misconfigured locale otherwise shows up as the service failing to start, with the
         # cause three frames into an import.
@@ -881,6 +911,10 @@ def tell(twin_id: str, body: Tell) -> dict[str, Any]:
     )
     return {
         **judged,
+        # The one line to put on screen. Named apart from ``utterance`` because a caller
+        # rendering a conversation should not have to know that being spoken to always gets an
+        # answer: ``utterance`` is null whenever the twin held back, and this never is.
+        "reply": judged.get("utterance") or judged.get("silence_reason") or "",
         "heard": profiling.heard(profile),
         "resident_context": profiling.resident_context(profile),
         "ontology_version": version,

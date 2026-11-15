@@ -210,6 +210,12 @@ def utterance(
     is checkable rather than asserted; and the date, because a guess with a settlement day on it
     is the only kind that can ever be wrong out loud.
     """
+    # The conclusion is a sentence the model wrote, so it may or may not end in a full stop,
+    # while every template here continues it rather than following it. Trimming the terminator
+    # keeps the seam invisible instead of leaving a stop butted against a comma on screen.
+    # Which characters end a sentence is a property of the language, so the set lives with it.
+    conclusion = conclusion.rstrip().rstrip(t("utterance.sentence_enders"))
+
     # A twin tracks one question, so its claim is the same claim every time — which is the
     # point, and is also why saying the whole sentence twice in an hour reads as a fault. When
     # it has just said this and nothing has moved, it says that instead: shorter, and true.
