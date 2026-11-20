@@ -155,6 +155,8 @@ def _read_and_note(backend: Any, *, who: str, name: str | None, topic: str,
     ] if part)
     return {
         "title": topic,
+        "summary": summary,
+        "matters": matters,
         "meta": t("research.meta", pages=len(pages), results=len(results)),
         "excerpt": excerpt,
         "sources": sources,

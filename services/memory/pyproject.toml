@@ -1,0 +1,28 @@
+[project]
+name = "loka-memory"
+version = "0.1.0"
+description = "Loka twin memory layer: records, the sea of nodes, recall, self-study, consolidation"
+requires-python = ">=3.11"
+dependencies = [
+    # The sea's types and relations are an Ω ontology, checked by CΩ when it loads.
+    "loka-ontology",
+    "pyyaml>=6.0",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.1", "psycopg_pool>=3.2"]
+dev = ["pytest>=8.0", "ruff>=0.5"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["loka_memory*"]
+
+[tool.setuptools.package-data]
+loka_memory = ["migrations/*.sql", "twin_sea.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

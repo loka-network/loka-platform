@@ -173,6 +173,13 @@ class StubBackend:
         """No model, so no voice: the caller falls back to the fixed wording and says so."""
         return None
 
+    def complete_json(
+        self, system: str, user: str, schema: dict[str, Any]
+    ) -> tuple[str, int, int] | None:
+        """Whatever ``complete`` says -- which is how a test that replaces ``complete`` still
+        reaches the callers that ask for structured output."""
+        return self.complete(system, user)
+
     def judge(self, state_text: str, questions: list[dict[str, Any]]) -> JudgeResult:
         skew = self._skew(state_text)
         results: dict[str, Any] = {}
@@ -262,7 +269,8 @@ class ChatBackend:
         self._timeout = timeout
 
     def _call(
-        self, messages: list[dict[str, str]], *, temperature: float = 0.0, max_tokens: int = 800
+        self, messages: list[dict[str, str]], *, temperature: float = 0.0, max_tokens: int = 800,
+        extra: dict[str, Any] | None = None,
     ) -> tuple[str, int, int]:
         import httpx
 
@@ -270,6 +278,7 @@ class ChatBackend:
             f"{self._base}/chat/completions",
             headers={"Authorization": f"Bearer {self._key}"},
             json={
+                **(extra or {}),
                 "model": self.model,
                 "messages": messages,
                 "temperature": temperature,
@@ -335,6 +344,39 @@ class ChatBackend:
             )
         except Exception:        # network, HTTP status, malformed body — all the same here
             return None
+
+    #: Whether the endpoint takes a JSON schema. None until tried, False once it refused one,
+    #: so a server without structured output is asked exactly once and then left alone.
+    structured: bool | None = None
+
+    def complete_json(
+        self, system: str, user: str, schema: dict[str, Any]
+    ) -> tuple[str, int, int] | None:
+        """``complete``, with the reply held to a JSON schema by the server when it can.
+
+        vLLM (and any server with OpenAI-style structured output) then cannot return anything
+        but an object of that shape: no prose around it, no missing brace, no invented field.
+        That is the cheapest reliability a 9B model can be given. A server that refuses the
+        option (a 4xx) is remembered and asked plainly from then on; the caller parses either.
+        """
+        import httpx
+
+        if self.structured is not False:
+            try:
+                out = self._call(
+                    [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                    extra={"response_format": {"type": "json_schema", "json_schema": {
+                        "name": "reply", "schema": schema, "strict": True}}},
+                )
+                self.structured = True
+                return out
+            except httpx.HTTPStatusError as exc:
+                if not 400 <= exc.response.status_code < 500:
+                    return None
+                self.structured = False
+            except Exception:
+                return None
+        return self.complete(system, user)
 
     def converse(
         self, messages: list[dict[str, str]], *, temperature: float = 0.7

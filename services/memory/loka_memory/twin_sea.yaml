@@ -1,0 +1,132 @@
+# The sea: what a twin's memory may hold, how its parts may be linked, and what the twin may do
+# with it. An Ω ontology, checked by CΩ when it loads.
+#
+# This file is a contract, not a schema. The extractor is shown the node kinds and relations
+# listed here and nothing else, and whatever it proposes outside them is refused -- a 9B model
+# that invents `married_to` between a person and a repository is told no by this file, not by
+# a prompt it may or may not obey.
+#
+# Every kind is a subtype of SeaNode. Which layer a kind lives on (L1 episodes ... L4 the self)
+# is in layers.py, because a layer is about how fast a thing changes and who may change it,
+# which is behaviour rather than type.
+version: twin-sea-v1
+
+entities:
+  - type: SeaNode
+    properties:
+      - {name: label, type: string, required: true}
+      - {name: summary, type: string}
+      - {name: q, type: double, description: "how sure the twin is this is right"}
+      - {name: s, type: double, description: "significance"}
+      - {name: e, type: double, description: "emotional weight"}
+
+  # Things about the person and their world (L2)
+  - {type: Person, subtype_of: SeaNode}
+  - {type: Project, subtype_of: SeaNode}
+  - {type: Topic, subtype_of: SeaNode}
+  - type: Fact
+    subtype_of: SeaNode
+    properties:
+      - {name: slot, type: string, description: "subject:attribute; a newer value supersedes"}
+  - type: Concept
+    subtype_of: SeaNode
+    properties:
+      - {name: mastery, type: integer, description: "0 heard of .. 3 can apply it to their work"}
+  - type: Source
+    subtype_of: SeaNode
+    properties:
+      - {name: url, type: string}
+
+  # Episodes (L1)
+  - type: Event
+    subtype_of: SeaNode
+    properties:
+      - {name: happened_at, type: timestamp}
+
+  # Something promised, by them or to them, usually with a day attached (L1). It is what lets
+  # the twin remind rather than only remember.
+  - type: Promise
+    subtype_of: SeaNode
+    properties:
+      - {name: due_at, type: timestamp}
+
+  # Patterns (L3) and the self (L4)
+  - {type: Judgment, subtype_of: SeaNode}
+  - {type: Tendency, subtype_of: SeaNode}
+  - {type: Value, subtype_of: SeaNode}
+
+  # The frontier: something it knows it does not know
+  - type: Gap
+    subtype_of: SeaNode
+    properties:
+      - {name: priority, type: double}
+
+relations:
+  # people and work
+  - {name: works_on, from: Person, to: Project}
+  - {name: knows, from: Person, to: Person}
+  - {name: involved_in, from: Person, to: Event}
+  - {name: part_of, from: Project, to: Project}
+  - {name: part_of, from: Topic, to: Topic}
+  - {name: part_of, from: Concept, to: Concept}
+  # what a thing is about
+  - {name: concerns, from: Event, to: Project}
+  - {name: concerns, from: Event, to: Topic}
+  - {name: concerns, from: Event, to: Person}
+  - {name: concerns, from: Fact, to: Person}
+  - {name: concerns, from: Fact, to: Project}
+  - {name: concerns, from: Judgment, to: Project}
+  - {name: concerns, from: Judgment, to: Topic}
+  - {name: concerns, from: Tendency, to: Topic}
+  - {name: concerns, from: Project, to: Topic}
+  - {name: concerns, from: Promise, to: Person}
+  - {name: concerns, from: Promise, to: Project}
+  # knowledge
+  - {name: explains, from: Concept, to: Project}
+  - {name: explains, from: Concept, to: Topic}
+  - {name: explains, from: Concept, to: Concept}
+  - {name: caused, from: Event, to: Event}
+  - {name: contradicts, from: Fact, to: Fact}
+  - {name: contradicts, from: Source, to: Source}
+  # written by the twin itself, never by the extractor (see SYSTEM_RELATIONS in ontology.py)
+  - {name: learned_from, from: Concept, to: Source}
+  - {name: learned_from, from: Fact, to: Source}
+  - {name: fills, from: Concept, to: Gap}
+  - {name: gap_of, from: Gap, to: SeaNode}
+  - {name: sank_from, from: Tendency, to: Event}
+  - {name: sank_from, from: Tendency, to: Judgment}
+  - {name: sank_from, from: Value, to: Tendency}
+  - {name: co_occurs, from: SeaNode, to: SeaNode}
+
+verbs:
+  - {name: LEARN, class: factual}
+  - {name: RESEARCH, class: factual}
+  - {name: ASK, class: communicative}
+  - {name: DISCLOSE, class: communicative}
+  - {name: REVISE, class: institutional}
+
+actions:
+  - {name: study_gap, verb: RESEARCH, target: Gap}
+  - {name: ask_owner, verb: ASK, target: Gap}
+  - {name: disclose_to_contact, verb: DISCLOSE, target: SeaNode}
+  - {name: revise_value, verb: REVISE, target: Value}
+  - {name: sink_to_value, verb: REVISE, target: Value}
+  - {name: extend_sea, verb: REVISE, target: SeaNode}
+
+norms:
+  # What the person holds as their own is theirs to change. The twin may propose a value; it
+  # may never write one in, however strong the pattern behind it.
+  - name: twin_never_revises_a_value
+    action: revise_value
+    status: forbidden
+    rationale: "核心价值只有本人能改，分身只能提议"
+  - name: twin_never_sinks_a_value_unconfirmed
+    action: sink_to_value
+    status: forbidden
+    rationale: "倾向沉成价值必须本人确认"
+  # The vocabulary the sea is read in belongs to its owner. The twin may notice that a kind of
+  # thing keeps coming up that no type fits, and propose one; only the owner adds it.
+  - name: twin_never_extends_the_sea_itself
+    action: extend_sea
+    status: forbidden
+    rationale: "新的记忆类型只能由本人批准加入"

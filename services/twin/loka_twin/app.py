@@ -35,9 +35,12 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from loka_memory import Memory
+from loka_memory import build_store as build_memory_store
+
 from . import (
-    composer, growth, identity, incoming, learning, readers, research, search, selfcontext,
-    settler, speaker, voice,
+    composer, growth, identity, incoming, learning, readers, research, sea_api, search,
+    selfcontext, settler, speaker, voice,
 )
 from . import judge as judging
 from . import profile as profiling
@@ -83,6 +86,10 @@ app = FastAPI(
 
 _store: Store = build_store()
 _backend = judging.build_backend()
+#: The memory layer and its sea. Same database (its own schema), same model. Every call into it
+#: from the twin's own paths goes through ``_remember_safely``: memory failing must never cost
+#: someone their reply.
+_memory = Memory(build_memory_store(), _backend)
 
 
 @app.middleware("http")
@@ -112,6 +119,13 @@ def _now() -> datetime:
 
 def _day_start(moment: datetime) -> datetime:
     return moment.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _remember_safely(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    try:
+        return fn(*args, **kwargs)
+    except Exception:          # the memory layer is never allowed to take a reply down with it
+        return None
 
 
 def _twin_or_404(twin_id: str) -> dict[str, Any]:
@@ -176,7 +190,28 @@ def _note(twin_id: str, text: str, job: dict[str, Any] | None = None) -> None:
     })
 
 
-def _voice_system(twin_id: str, twin: dict[str, Any], now: datetime) -> str:
+def _voice_system(twin_id: str, twin: dict[str, Any], now: datetime,
+                  said: str | None = None) -> str:
+    system = _voice_system_base(twin_id, twin, now)
+    memory = _remember_safely(_memory_section, twin_id, said) if said else None
+    return f"{system}\n\n{memory}" if memory else system
+
+
+def _memory_section(twin_id: str, said: str) -> str | None:
+    """What comes to mind about what they just said, worded by how sure it is.
+
+    Recall, not search: it reads the sea, lights what is connected, and hands the voice four to
+    six lines at most, each with its hedge. The stable part (values, what they are working on,
+    habits) rides along so the voice knows who it is talking to even when nothing matched.
+    """
+    scene = _memory.scene(twin_id, said)
+    parts = [p for p in (scene["profile"], scene["recall"]) if p]
+    if not parts:
+        return None
+    return t("voice.memory_lead") + "\n".join(parts)
+
+
+def _voice_system_base(twin_id: str, twin: dict[str, Any], now: datetime) -> str:
     onto = _store.get_ontology(twin_id) or {}
     observed = [c for c in _store.list_contexts(twin_id, limit=100) if _is_material(c)]
     material = None
@@ -479,6 +514,9 @@ class ResolveRole(BaseModel):
     role_id: str | None = None
 
 
+app.include_router(sea_api.router(_memory, _twin_or_404))
+
+
 # ═════════════════════════════════════════ health ════════════════════════════════════════
 
 
@@ -511,6 +549,9 @@ def health() -> dict[str, Any]:
         # The one number grade.py asks for. Non-zero means commitments have come due with
         # nothing said about them, which is the failure this whole ledger exists to prevent.
         "overdue_unsettled": _store.overdue_unsettled(now),
+        # The memory layer: which sea ontology, whether recall has a vector channel, and
+        # whether the extractor is still in shadow mode (writing nothing).
+        "memory": _memory.health(),
     }
 
 
@@ -587,6 +628,8 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
             "source": source,
         }
     )
+    # The first nodes of the sea, from what they just wrote: day one is not an empty sea.
+    _remember_safely(_memory.seed, twin_id, profile, name=body.display_name, core=core)
     if extracted:
         _store.add_usage(
             {
@@ -1017,8 +1060,15 @@ def _research_contexts(twin_id: str) -> list[dict[str, Any]]:
     return [c for c in _store.list_contexts(twin_id, limit=500) if c.get("trigger") == "research"]
 
 
-def _research(twin_id: str, topic: str | None, job: dict[str, Any]) -> None:
-    """Pick a topic if none was given, read up on it, and keep the notes as material."""
+def _research(twin_id: str, topic: str | None, job: dict[str, Any],
+              gap_id: str | None = None) -> None:
+    """Pick a topic if none was given, read up on it, and keep the notes as material.
+
+    Left to itself it studies the top of the frontier -- what it knows it does not know about
+    this person's world -- and only when the frontier is empty does it ask the model for ideas.
+    What it read goes into the sea as its own knowledge, and it tests itself on it.
+    """
+    asked = topic is not None
     try:
         twin = _twin_or_404(twin_id)
         who = twin.get("resident_context") or ""
@@ -1026,7 +1076,13 @@ def _research(twin_id: str, topic: str | None, job: dict[str, Any]) -> None:
         # Asked by them, or its own idea. It reports back on what they asked for either way;
         # on its own ideas only when it has something to show, the way nobody announces the
         # things they went looking for and did not find.
-        asked = topic is not None
+        if topic is None:
+            plan = _remember_safely(_memory.decide, twin_id, twin.get("timezone")) or []
+            study = next((a for a in plan if a["do"] == "study"), None)
+            if study is not None:
+                topic, query, gap_id = study["topic"], study["topic"], study["gap_id"]
+        if gap_id:
+            _remember_safely(_memory.begin_study, twin_id, gap_id)
         if topic is None:
             told = [c["state_text"] for c in _store.list_contexts(twin_id, trigger="told",
                                                                      limit=12)]
@@ -1045,6 +1101,8 @@ def _research(twin_id: str, topic: str | None, job: dict[str, Any]) -> None:
         job.update(name=topic, source=topic)
         notes = research.study(_backend, who=who, name=twin.get("display_name"),
                                topic=topic, query=query)
+        _remember_safely(_memory.finish_study, twin_id, gap_id, _notes_for_memory(notes),
+                         who=who, topic=topic)
         if notes is None:
             job.update(status="failed", error=t("research.found_nothing"))
             if asked:
@@ -1074,6 +1132,19 @@ def _research(twin_id: str, topic: str | None, job: dict[str, Any]) -> None:
             _note(twin_id, t("research.failed_note", topic=topic), job)
     finally:
         job["finished_at"] = _now()
+
+
+def _notes_for_memory(notes: dict[str, Any] | None) -> dict[str, Any] | None:
+    """research.study's notes in the shape the sea takes: points tied to their page."""
+    if notes is None:
+        return None
+    urls = [s["url"] for s in notes.get("sources") or []]
+    points = [{"text": x["text"],
+               "source": urls.index(x["source_url"]) + 1 if x.get("source_url") in urls else 0}
+              for x in notes.get("learned") or []]
+    return {"title": notes.get("title"), "summary": notes.get("summary") or "",
+            "matters": notes.get("matters") or "", "points": points,
+            "sources": notes.get("sources") or [], "excerpt": notes.get("excerpt") or ""}
 
 
 def _maybe_research(twin_id: str, now: datetime) -> None:
@@ -1140,6 +1211,9 @@ def _study(twin_id: str, source: str, job: dict[str, Any]) -> None:
         _store.set_grant(twin_id, scope, True)
         learned = learning.learn(_backend, who=twin.get("resident_context") or "",
                                  name=twin.get("display_name"), kind=kind, excerpt=excerpt)
+        _remember_safely(_memory.absorb_material, twin_id, learned,
+                         title=str(features.get("title") or source), excerpt=excerpt,
+                         owner_name=twin.get("display_name"))
         system = _voice_system(twin_id, twin, _now())
         history = _history(twin_id)
         # Not invited: nobody is waiting on an answer, so it speaks only if what it concluded
@@ -1468,6 +1542,13 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
     # row that can never be settled, and a guess about a path it cannot open claims it looked.
     kind = incoming.classify(text)
 
+    # Everything they say goes into memory -- the record always, the sea when the extractor
+    # finds something in their own words. In the background: it is a model call, and the
+    # reply must not wait on it. A path or a link is not something they said about themselves.
+    if kind not in ("path", "link"):
+        background.add_task(_remember_safely, _memory.ingest, twin_id, text,
+                            owner_name=twin.get("display_name"), zone=twin.get("timezone"))
+
     # A path or a link is the twin being handed the thing it asked for. Try to read it; only
     # if it is not a repository does it go back to saying so, with the reason.
     fixed: str | None = None
@@ -1495,7 +1576,8 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
     topic = incoming.research_topic(text) if kind not in ("path", "link", "cannot_read") else None
     if topic:
         job = _new_job(twin_id, topic, kind="research")
-        background.add_task(_research, twin_id, topic, job)
+        gap = _remember_safely(_memory.ask_to_study, twin_id, topic, said=text)
+        background.add_task(_research, twin_id, topic, job, gap["node_id"] if gap else None)
         reply = t("research.queued", topic=topic)
         _store.add_context({
             "context_id": f"ctx_{uuid.uuid4().hex[:8]}", "twin_id": twin_id,
@@ -1506,7 +1588,7 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
                 "why_not": "research", "job": job, "stage": _stage_for(twin_id).as_dict()}
 
     # Read before this message is stored, so the history ends where the new line begins.
-    system = _voice_system(twin_id, twin, now)
+    system = _voice_system(twin_id, twin, now, said=text)
     history = _history(twin_id)
 
     def say(hint: tuple[str, float] | None = None) -> dict[str, Any] | None:
@@ -1683,6 +1765,9 @@ def tick(twin_id: str) -> dict[str, Any]:
         _digest(twin_id, twin, now)
     # And go and read up on something by itself, now and then.
     _maybe_research(twin_id, now)
+    # The memory layer's own heartbeat: the night's consolidation, and coming back to ask
+    # about something it tried and failed to learn.
+    _memory_heartbeat(twin_id, twin)
 
     situation = selfcontext.build(
         twin, core, due=due, unanswered=unanswered, last_contact=last_contact,
@@ -1712,6 +1797,32 @@ def tick(twin_id: str) -> dict[str, Any]:
             why=situation["state_text"],
         ),
     )
+
+
+def _memory_heartbeat(twin_id: str, twin: dict[str, Any]) -> None:
+    plan = _remember_safely(_memory.decide, twin_id, twin.get("timezone")) or []
+    for action in plan:
+        if action["do"] == "consolidate":
+            threading.Thread(target=_remember_safely, args=(_memory.consolidate, twin_id),
+                             daemon=True).start()
+        elif action["do"] == "rehearse":
+            # Predictions only: nothing is said to anyone, and nothing enters memory.
+            threading.Thread(target=_remember_safely, args=(_memory.rehearse, twin_id),
+                             daemon=True).start()
+        elif action["do"] == "purge":
+            _remember_safely(_memory.purge_raw, twin_id)
+        elif action["do"] == "remind":
+            # Once per promise and day: the reminder is the point of remembering it at all.
+            when = str(action.get("due_at") or "").replace("T", " ")
+            _note(twin_id, t("memory.remind", label=action["label"], when=when))
+            _remember_safely(_memory.mark_reminded, twin_id, action["node_id"])
+        elif action["do"] == "ask":
+            gap = _memory.store.get_node(action["gap_id"])
+            if gap is None:
+                continue
+            gap["attrs"]["asked_owner"] = True
+            _memory.store.put_node(gap)
+            _note(twin_id, t("memory.ask_gap", topic=action["topic"]))
 
 
 def _material_ask(twin_id: str, situation: dict[str, Any], now: datetime) -> dict[str, Any]:

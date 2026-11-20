@@ -2,10 +2,11 @@
 #   docker build -f infra/Dockerfile.twin -t loka-twin .
 #   docker run -p 8100:8100 loka-twin
 #
-# Deliberately not built on Dockerfile.api: the twin backend depends on no other Loka package,
-# so its image is a few tens of megabytes and starts in a second. It talks to the model side
-# over HTTP like any other client, which is what keeps "the model is still a document" from
-# being a reason this cannot ship.
+# Deliberately not built on Dockerfile.api. The twin depends on three other Loka packages only:
+# the memory layer (services/memory), the ontology engine it checks the sea against
+# (services/ontology), and the schemas package that engine imports on load (libs/loka-schemas;
+# it is not in the engine's declared dependencies, so pip will not pull it in). All are small
+# and pure Python, so the image stays a few tens of megabytes and starts in a second.
 FROM python:3.11-slim
 
 # git is not in the slim image, and the observer shells out to it for every repository it is
@@ -16,9 +17,15 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+COPY libs/loka-schemas /app/libs/loka-schemas
+COPY services/ontology /app/services/ontology
+COPY services/memory /app/services/memory
 COPY services/twin /app/services/twin
 
-RUN pip install --no-cache-dir "./services/twin[postgres]"
+# In dependency order: the twin requires loka-memory, which requires loka-ontology, which
+# imports loka-schemas; none of them is on PyPI.
+RUN pip install --no-cache-dir ./libs/loka-schemas ./services/ontology "./services/memory[postgres]" \
+    && pip install --no-cache-dir "./services/twin[postgres]"
 
 # Without LOKA_TWIN_DSN the service runs on an in-memory store — fine for a demo, and it loses
 # everything on restart. A deployment that is meant to keep a record must set it.
