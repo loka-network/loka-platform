@@ -503,3 +503,12 @@ def test_a_role_card_carries_names_head_objects_and_its_changes() -> None:
     quote = next(o for o in card["objects"] if o["name"] == "Quote")
     assert {a["name"]: a["doc"] for a in quote["attributes"]}["discount_pct"] == "折扣"
     assert card["published_at"] and any("张三" in h for h in card["changes"])
+
+
+def test_a_browser_on_another_origin_may_call_it() -> None:
+    client = _client()
+    r = client.options("/v1/orgs/acme/ontology/roles/Sales", headers={
+        "Origin": "http://localhost:5173", "Access-Control-Request-Method": "GET",
+        "Access-Control-Request-Headers": "authorization"})
+    assert r.status_code == 200 and r.headers["access-control-allow-origin"] in ("*",
+                                                                                 "http://localhost:5173")

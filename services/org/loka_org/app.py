@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
 from loka_ontology import (
     AGENT_READER,
     ORG_OWNER,
@@ -191,6 +192,12 @@ def create_app(
 
     app = FastAPI(title="Loka Organisation Ontology", version="0.1.0")
     app.state.store = store
+    # Front ends on another origin call this from the browser. Tokens travel in the
+    # Authorization header, never in cookies, so no credentials mode is needed. Comma-separated
+    # origins in LOKA_ORG_CORS_ORIGINS narrow it; unset means any origin (internal use).
+    origins = [o.strip() for o in os.getenv("LOKA_ORG_CORS_ORIGINS", "*").split(",") if o.strip()]
+    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["*"],
+                       allow_headers=["*"])
 
     # ── helpers ─────────────────────────────────────────────────────────────────────────
 
