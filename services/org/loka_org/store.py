@@ -46,6 +46,14 @@ class Store(ABC):
     def token(self, token_hash: str) -> Row | None: ...
 
     @abstractmethod
+    def department_tokens(self, org_id: str, department: str) -> list[Row]:
+        """Who holds tokens for a department: label and created_at, never the hash."""
+
+    @abstractmethod
+    def revoke_department(self, org_id: str, department: str) -> int:
+        """Revoke every token of a department; how many there were."""
+
+    @abstractmethod
     def draft(self, org_id: str) -> Row | None: ...
 
     @abstractmethod
@@ -97,6 +105,19 @@ class MemoryStore(Store):
     def token(self, token_hash: str) -> Row | None:
         row = self._tokens.get(token_hash)
         return dict(row) if row else None
+
+    def department_tokens(self, org_id: str, department: str) -> list[Row]:
+        return [{"label": r["label"], "created_at": r["created_at"]}
+                for r in self._tokens.values()
+                if r["org_id"] == org_id and r["department"] == department]
+
+    def revoke_department(self, org_id: str, department: str) -> int:
+        with self._lock:
+            gone = [h for h, r in self._tokens.items()
+                    if r["org_id"] == org_id and r["department"] == department]
+            for h in gone:
+                del self._tokens[h]
+            return len(gone)
 
     def draft(self, org_id: str) -> Row | None:
         for row in self._ontologies.values():
@@ -218,6 +239,17 @@ class PostgresStore(Store):
     def token(self, token_hash: str) -> Row | None:
         rows = self._q("SELECT * FROM org_tokens WHERE token_hash = %s", (token_hash,))
         return rows[0] if rows else None
+
+    def department_tokens(self, org_id: str, department: str) -> list[Row]:
+        return self._q(
+            "SELECT label, created_at FROM org_tokens WHERE org_id = %s AND department = %s "
+            "ORDER BY created_at",
+            (org_id, department),
+        )
+
+    def revoke_department(self, org_id: str, department: str) -> int:
+        return self._x("DELETE FROM org_tokens WHERE org_id = %s AND department = %s",
+                       (org_id, department))
 
     def draft(self, org_id: str) -> Row | None:
         rows = self._q(

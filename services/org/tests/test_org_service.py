@@ -240,7 +240,7 @@ def test_a_member_must_belong_to_a_declared_department() -> None:
     assert r.status_code == 400
 
 
-@pytest.mark.parametrize("bad", ["", "v 1", "../v1"])
+@pytest.mark.parametrize("bad", ["v 1", "../v1"])
 def test_version_names_are_checked(bad: str) -> None:
     client = _client()
     org, admin, _ = _generated(client)
@@ -346,3 +346,160 @@ def test_agent_is_not_a_department_code() -> None:
     r = client.post("/v1/orgs/acme/ontology/generate", headers=_auth(admin), json={
         "departments": [{"code": "agent", "roles": [{"code": "Bot"}]}]})
     assert r.status_code == 400
+
+
+def test_publish_numbers_versions_when_none_is_given() -> None:
+    client = _client()
+    org, admin, _ = _generated(client)
+    r = client.post(f"/v1/orgs/{org}/ontology/publish", json={}, headers=_auth(admin))
+    assert r.json()["version"] == "v1"
+    client.post(f"/v1/orgs/{org}/ontology/draft", headers=_auth(admin))
+    r = client.post(f"/v1/orgs/{org}/ontology/publish", json={}, headers=_auth(admin))
+    assert r.json()["version"] == "v2"
+
+
+def test_a_department_has_one_head_until_the_administrator_replaces_them() -> None:
+    client = _client()
+    org, admin, _ = _generated(client)
+    first = client.post(f"/v1/orgs/{org}/members", json={"department": "sales", "label": "张三"},
+                        headers=_auth(admin)).json()["token"]
+    r = client.post(f"/v1/orgs/{org}/members", json={"department": "sales", "label": "李四"},
+                    headers=_auth(admin))
+    assert r.status_code == 409 and "张三" in r.json()["detail"]
+    draft = client.get(f"/v1/orgs/{org}/ontology/draft", headers=_auth(admin)).json()
+    assert draft["departments"]["sales"]["head_person"] == "张三"
+    r = client.post(f"/v1/orgs/{org}/members",
+                    json={"department": "sales", "label": "李四", "replace": True},
+                    headers=_auth(admin))
+    assert r.status_code == 201 and r.json()["revoked"] == 1
+    assert client.get(f"/v1/orgs/{org}/me", headers=_auth(first)).status_code == 401
+
+
+# ── a department's permissions from a sentence ─────────────────────────────────────────────
+
+ROLES_ORG = {"departments": [
+    {"code": "sales", "name": "销售", "roles": [{"code": "Sales", "name": "销售", "head": True}]},
+    {"code": "recruiting", "name": "招聘",
+     "roles": [{"code": "Recruiter", "name": "招聘", "head": True}]},
+]}
+
+SALES_ANSWER = {
+    "objects": [{"name": "Quote", "attributes": [
+        {"name": "quote_id", "type": "string", "doc": "报价单号"},
+        {"name": "discount_pct", "type": "double", "doc": "折扣"},
+        {"name": "credit_score", "type": "integer", "doc": "客户信用分"}]}],
+    "actions": [{"name": "offer_quote", "role": "Sales", "object": "Quote",
+                 "act": "communicative", "condition": "discount_pct <= 15",
+                 "effect": "向客户发出报价"}],
+    "rules": [{"name": "NoQuoteForPoorCredit", "action": "offer_quote", "kind": "forbidden",
+               "when": "credit_score < 60", "why": "信用分低于 60 的客户不报价"}],
+}
+
+
+def _roles_org(answers: list[Any]) -> tuple[TestClient, str, str, list[str]]:
+    seen: list[str] = []
+
+    def complete(system: str, user: str) -> str:
+        seen.append(user)
+        a = answers.pop(0)
+        return a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
+
+    client = _client(complete)
+    org, admin = _org(client)
+    client.post(f"/v1/orgs/{org}/ontology/generate", json=ROLES_ORG, headers=_auth(admin))
+    return client, org, admin, seen
+
+
+def test_a_head_proposes_confirms_and_the_administrator_publishes() -> None:
+    client, org, admin, seen = _roles_org([SALES_ANSWER])
+    head = _member(client, org, admin, "sales")
+    r = client.post(f"/v1/orgs/{org}/ontology/sections/Sales/propose", headers=_auth(head),
+                    json={"description": "销售可以报价，折扣不超过 15%，信用差的客户不报价",
+                          "documents": [{"name": "岗位说明.txt", "text": "负责报价"}]})
+    assert r.status_code == 200, r.text
+    p = r.json()
+    assert p["department"] == "sales" and "负责报价" in seen[0]
+    assert {c["name"] for c in p["changes"]} == {"Quote", "OfferQuote", "NoQuoteForPoorCredit"}
+    # nothing saved until confirmed
+    draft = client.get(f"/v1/orgs/{org}/ontology/draft", headers=_auth(head)).json()
+    assert draft["revision"] == p["base_revision"] and "Quote" not in draft["ontology_yaml"]
+    r = client.put(f"/v1/orgs/{org}/ontology/draft", headers=_auth(head),
+                   json={"ontology_yaml": p["proposal_yaml"], "base_revision": p["base_revision"]})
+    assert r.status_code == 200, r.text
+    assert client.post(f"/v1/orgs/{org}/ontology/publish", json={},
+                       headers=_auth(admin)).json()["version"] == "v1"
+    out = _check(client, org, admin, role="Sales", action="offer_quote",
+                 values={"discount_pct": 10, "credit_score": 40})
+    assert out["verdict"] == "refused" and out["reasons"][0]["name"] == "NoQuoteForPoorCredit"
+
+
+def test_a_rejected_answer_is_sent_back_with_the_error() -> None:
+    bad = {**SALES_ANSWER, "actions": [{**SALES_ANSWER["actions"][0],
+                                        "condition": "discount_pct <= 15 and amount > 0"}]}
+    client, org, admin, seen = _roles_org(["not json at all", bad, SALES_ANSWER])
+    r = client.post(f"/v1/orgs/{org}/ontology/sections/sales/propose", headers=_auth(admin),
+                    json={"description": "销售报价"})
+    assert r.status_code == 200 and r.json()["attempts"] == 3
+    assert "one numeric comparison" in seen[2]
+
+
+def test_a_head_may_not_propose_for_another_department() -> None:
+    client, org, admin, _ = _roles_org([SALES_ANSWER])
+    head = _member(client, org, admin, "recruiting")
+    r = client.post(f"/v1/orgs/{org}/ontology/sections/sales/propose", headers=_auth(head),
+                    json={"description": "x"})
+    assert r.status_code == 403
+
+
+def test_the_model_may_not_write_another_departments_role() -> None:
+    wrong = {**SALES_ANSWER, "actions": [{**SALES_ANSWER["actions"][0], "role": "Recruiter"}],
+             "rules": []}
+    client, org, admin, _ = _roles_org([wrong, wrong, wrong])
+    r = client.post(f"/v1/orgs/{org}/ontology/sections/sales/propose", headers=_auth(admin),
+                    json={"description": "x"})
+    assert r.status_code == 502 and "not one of" in r.json()["detail"]
+
+
+def test_proposing_after_publication_starts_the_next_draft() -> None:
+    client, org, admin, _ = _roles_org([SALES_ANSWER])
+    client.post(f"/v1/orgs/{org}/ontology/publish", json={}, headers=_auth(admin))
+    r = client.post(f"/v1/orgs/{org}/ontology/sections/sales/propose", headers=_auth(admin),
+                    json={"description": "销售报价"})
+    assert r.status_code == 200, r.text
+    assert client.get(f"/v1/orgs/{org}/ontology/draft", headers=_auth(admin)).status_code == 200
+
+
+def test_replace_rewrites_the_section_and_keeps_its_roles() -> None:
+    other = {"objects": [{"name": "Lead", "attributes": [{"name": "lead_id", "type": "string"}]}],
+             "actions": [{"name": "call_lead", "role": "Sales", "object": "Lead",
+                          "act": "communicative", "condition": "", "effect": "打电话"}],
+             "rules": []}
+    client, org, admin, _ = _roles_org([SALES_ANSWER, other])
+    p = client.post(f"/v1/orgs/{org}/ontology/sections/sales/propose", headers=_auth(admin),
+                    json={"description": "x"}).json()
+    client.put(f"/v1/orgs/{org}/ontology/draft", headers=_auth(admin),
+               json={"ontology_yaml": p["proposal_yaml"], "base_revision": p["base_revision"]})
+    r = client.post(f"/v1/orgs/{org}/ontology/sections/sales/propose", headers=_auth(admin),
+                    json={"description": "y", "mode": "replace"})
+    assert r.status_code == 200, r.text
+    y = r.json()["proposal_yaml"]
+    assert "Lead:" in y and "Quote:" not in y and "Sales:" in y
+
+
+def test_a_role_card_carries_names_head_objects_and_its_changes() -> None:
+    client, org, admin, _ = _roles_org([SALES_ANSWER])
+    head = client.post(f"/v1/orgs/{org}/members", json={"department": "sales", "label": "张三"},
+                       headers=_auth(admin)).json()["token"]
+    p = client.post(f"/v1/orgs/{org}/ontology/sections/sales/propose", headers=_auth(head),
+                    json={"description": "x"}).json()
+    client.put(f"/v1/orgs/{org}/ontology/draft", headers=_auth(head),
+               json={"ontology_yaml": p["proposal_yaml"], "base_revision": p["base_revision"]})
+    client.post(f"/v1/orgs/{org}/ontology/publish", json={}, headers=_auth(admin))
+    card = client.get(f"/v1/orgs/{org}/ontology/roles/Sales", headers=_auth(admin)).json()
+    assert (card["role_name"], card["department_name"], card["head_person"]) == \
+        ("销售", "销售", "张三")
+    assert card["may_do"][0]["act_label"] == "沟通"
+    assert card["red_lines"][0]["name"] == "NoQuoteForPoorCredit" and card["obligations"] == []
+    quote = next(o for o in card["objects"] if o["name"] == "Quote")
+    assert {a["name"]: a["doc"] for a in quote["attributes"]}["discount_pct"] == "折扣"
+    assert card["published_at"] and any("张三" in h for h in card["changes"])

@@ -9,6 +9,9 @@ The flow it serves, in order:
     3. POST /v1/orgs/{org}/members                 a token for each department head
     4. GET/PUT /v1/orgs/{org}/ontology/draft       each head edits their own section of the
                                                    same draft; the administrator edits anything
+       POST .../ontology/sections/{dept}/propose   or: a sentence / text documents -> that
+                                                   section's permissions, as a proposal the
+                                                   head confirms with PUT .../draft
     5. POST /v1/orgs/{org}/ontology/publish        the administrator freezes it as a version
     6. GET /v1/orgs/{org}/ontology                 the current version, for everyone and every
        GET /v1/orgs/{org}/ontology/roles/{role}    agent; what one role may do under it
@@ -45,6 +48,7 @@ from loka_ontology import (
 from pydantic import BaseModel, Field
 
 from .llm import Complete, build_completer
+from .role_gen import propose_section
 from .skeleton import OrgSpec, SpecError, add_tables, build_skeleton, propose_spec, render
 from .store import Conflict, Frozen, MemoryStore, PostgresStore, Row, Store
 
@@ -80,7 +84,20 @@ class EditDraft(BaseModel):
 
 
 class Publish(BaseModel):
-    version: str
+    version: str | None = None  # default: v1, v2, ... after the versions already published
+
+
+class Document(BaseModel):
+    name: str = ""
+    text: str = Field(min_length=1, max_length=200_000)
+
+
+class ProposeSection(BaseModel):
+    """A department's permissions from a sentence and/or plain-text documents (needs a model)."""
+
+    description: str = ""
+    documents: list[Document] = Field(default_factory=list)
+    mode: str = "merge"  # merge: add to the section; replace: rewrite it (its roles stay)
 
 
 class CheckAction(BaseModel):
@@ -94,7 +111,10 @@ class AddMember(BaseModel):
     # A department code of this organisation (its head), "org" (another administrator), or
     # "agent" (a workflow or agent: reads published versions and checks acts, edits nothing).
     department: str
-    label: str = ""  # who it is for, e.g. a name; shown in the draft's history
+    label: str = ""
+    # A department has one head. Issuing a second token for it is refused unless this is set,
+    # which revokes the current head's token first.
+    replace: bool = False  # who it is for, e.g. a name; shown in the draft's history
 
 
 # ─────────────────────────────────────── app ─────────────────────────────────────────────
@@ -194,7 +214,10 @@ def create_app(
             "provenance": row.get("provenance") or {},
             "history": row.get("history") or [],
             "departments": {
-                d.code: {"name": d.name, "head": d.head, "roles": dict(d.roles)}
+                d.code: {"name": d.name, "head": d.head, "roles": dict(d.roles),
+                         "head_person": next((t["label"] or "unnamed" for t in
+                                              store.department_tokens(row["org_id"], d.code)),
+                                             None)}
                 for d in onto.departments.values()
             },
             "sections": secs,
@@ -254,6 +277,17 @@ def create_app(
             raise HTTPException(
                 400, f"{body.department!r} is not a department of this organisation's ontology"
             )
+        revoked = 0
+        if body.department not in (ORG_OWNER, AGENT_READER):
+            holders = store.department_tokens(org_id, body.department)
+            if holders and not body.replace:
+                raise HTTPException(
+                    409,
+                    f"{body.department} already has a head ({holders[0]['label'] or 'unnamed'});"
+                    " only they may edit it. Pass replace=true to hand it to someone else",
+                )
+            if holders:
+                revoked = store.revoke_department(org_id, body.department)
         token = _new_token()
         store.add_token(_hash(token), org_id, body.department, body.label)
         return {
@@ -261,6 +295,7 @@ def create_app(
             "department": body.department,
             "label": body.label,
             "token": token,
+            "revoked": revoked,
             "note": "shown once; only its hash is kept",
         }
 
@@ -379,6 +414,10 @@ def create_app(
 
     @app.post("/v1/orgs/{org_id}/ontology/draft", status_code=201)
     def start_next_version(org_id: str, who: Admin) -> dict[str, Any]:
+        _draft_from_published(org_id, who)
+        return view(draft_or_404(org_id), who)
+
+    def _draft_from_published(org_id: str, who: Row) -> None:
         current = store.published(org_id)
         if current is None:
             raise HTTPException(404, "nothing is published yet; generate a draft instead")
@@ -396,21 +435,68 @@ def create_app(
             store.insert_draft(row)
         except Conflict as exc:
             raise HTTPException(409, str(exc)) from exc
-        return view(draft_or_404(org_id), who)
+
+    @app.post("/v1/orgs/{org_id}/ontology/sections/{section}/propose")
+    def propose(org_id: str, section: str, body: ProposeSection,
+                who: Editor) -> dict[str, Any]:
+        """A department's permissions from a sentence or documents — proposed, not saved.
+
+        ``section`` is a department code, or one of its roles. Only that department's head or
+        the administrator may ask. When nothing is in draft, the next draft is started from
+        the published version. Confirm by sending ``proposal_yaml`` back with PUT .../draft
+        and ``base_revision``; then the administrator publishes.
+        """
+        if complete is None:
+            raise HTTPException(503, "no model is configured, so permissions cannot be "
+                                     "generated; edit the draft directly instead")
+        if not body.description.strip() and not body.documents:
+            raise HTTPException(400, "give a description, documents, or both")
+        if store.draft(org_id) is None:
+            _draft_from_published(org_id, who)
+        row = draft_or_404(org_id)
+        onto = load_ontology_str(row["yaml"])
+        dept = section if section in onto.departments else next(
+            (d.code for d in onto.departments.values()
+             if section in {r for r, _ in d.roles}), None)
+        if dept is None:
+            raise HTTPException(404, f"no department or role {section}")
+        if who["department"] not in (ORG_OWNER, dept):
+            raise HTTPException(403, f"only the head of {dept} or the administrator may "
+                                     "propose its permissions")
+        try:
+            proposal = propose_section(
+                row["yaml"], dept, body.description,
+                [d.model_dump() for d in body.documents], complete, mode=body.mode,
+            )
+        except SpecError as exc:
+            raise HTTPException(502, f"the model's answer was unusable: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - the model being down is reported, not hidden
+            raise HTTPException(502, f"the model call failed: {exc}") from exc
+        return {
+            "department": dept,
+            "base_revision": row["revision"],
+            "changes": proposal["changes"],
+            "notes": proposal["notes"],
+            "attempts": proposal["attempts"],
+            "proposal_yaml": proposal["yaml"],
+            "next": "review, then PUT .../ontology/draft with ontology_yaml=proposal_yaml "
+                    "and base_revision; the administrator then publishes",
+        }
 
     @app.post("/v1/orgs/{org_id}/ontology/publish")
     def publish(org_id: str, body: Publish, who: Admin) -> dict[str, Any]:
-        if not _VERSION.match(body.version):
+        version = body.version or f"v{len(store.versions(org_id)) + 1}"
+        if not _VERSION.match(version):
             raise HTTPException(400, "version must be letters, digits, '.', '_' or '-'")
         row = draft_or_404(org_id)
-        yaml_text, n = re.subn(r"(?m)^version:.*$", f"version: {body.version}", row["yaml"],
+        yaml_text, n = re.subn(r"(?m)^version:.*$", f"version: {version}", row["yaml"],
                                count=1)
         if n == 0:
-            yaml_text = f"version: {body.version}\n" + yaml_text
+            yaml_text = f"version: {version}\n" + yaml_text
         load_ontology_str(yaml_text)  # unchanged but for the version; checked all the same
         try:
-            saved = store.publish(row["ontology_id"], body.version, yaml_text,
-                                  f"published as {body.version} by "
+            saved = store.publish(row["ontology_id"], version, yaml_text,
+                                  f"published as {version} by "
                                   f"{who['label'] or who['department']}")
         except (Conflict, Frozen) as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -447,9 +533,20 @@ def create_app(
         if row is None:
             raise HTTPException(404, "no published version to read a role from")
         try:
-            return role_contract(load_ontology_str(row["yaml"]), role)
+            out = role_contract(load_ontology_str(row["yaml"]), role)
         except KeyError as exc:
             raise HTTPException(404, f"no role {role} in version {row['version']}") from exc
+        dept = out["department"]
+        holders = store.department_tokens(org_id, dept) if dept else []
+        out["head_person"] = (holders[0]["label"] or "unnamed") if holders else None
+        out["published_at"] = row.get("published_at")
+        # This version's history, narrowed to entries about this role's department: those its
+        # head made, and the administrator's that name something in its section.
+        mine = {dept} | {x["action"] for x in out["may_do"]} | {o["name"] for o in out["objects"]
+                                                             if o["owner"] == dept}
+        out["changes"] = [h for h in row.get("history") or []
+                          if dept and (f"({dept})" in h or any(n in h for n in mine))]
+        return out
 
     @app.post("/v1/orgs/{org_id}/ontology/check")
     def check(org_id: str, body: CheckAction, who: Caller) -> dict[str, Any]:

@@ -46,10 +46,10 @@ def build_completer() -> tuple[Complete | None, str | None]:
                     {"role": "user", "content": user},
                 ],
                 "temperature": 0.0,
-                "max_tokens": 1500,
+                "max_tokens": 3000,
                 "chat_template_kwargs": {"enable_thinking": False},
             },
-            timeout=60.0,
+            timeout=120.0,
         )
         response.raise_for_status()
         content = (response.json()["choices"][0]["message"].get("content") or "").strip()
