@@ -232,14 +232,64 @@ def role_contract(onto: Ontology, role: str) -> dict[str, Any]:
         for n in onto.norms
         if n.action in names
     ]
-    department = next(
-        (d.code for d in onto.departments.values() if role in {r for r, _ in d.roles}), None
+    dept = next(
+        (d for d in onto.departments.values() if role in {r for r, _ in d.roles}), None
     )
+    role_names = {r: label for d in onto.departments.values() for r, label in d.roles}
+
+    # What each act is, in words a page can show next to it.
+    for e in (*allowed, *others):
+        verb = onto.verbs.get(next(a.verb for a in onto.actions if a.name == e["action"]))
+        e["act"] = verb.verb_class.value if verb else None
+        e["act_label"] = _ACT_LABEL.get(e["act"] or "", "")
+
+    # The objects this role works on: what its acts are done to or about, and what its
+    # department owns. Roles themselves are not objects of the work.
+    role_types = set(role_names) | {"Role"}
+    touched: list[str] = []
+    for a in onto.actions:
+        if a.name in names:
+            touched += [a.target] + ([a.complement] if a.complement else [])
+    if dept is not None:
+        touched += [e.name for e in onto.entities.values()
+                    if e.owner == dept.code and e.name not in role_types]
+    objects = [
+        {
+            "name": name,
+            "owner": onto.entities[name].owner,
+            "attributes": [
+                {"name": p.name, "type": p.base_type.value, "doc": p.description}
+                for p in onto.entities[name].properties
+            ],
+        }
+        for name in dict.fromkeys(touched)
+        if name in onto.entities and name not in role_types
+    ]
+
+    # Who else acts on the same objects: the hand-offs around this role's work.
+    mine_objects = {o["name"] for o in objects}
+    collaborators = [
+        {"action": e["action"], "object": e["target"], "by": e["may_be_done_by"],
+         "by_names": [role_names.get(r, r) for r in e["may_be_done_by"]],
+         "guard": e["guard"], "effect": e["effect"]}
+        for e in others if e["target"] in mine_objects
+    ]
+
     return {
         "role": role,
-        "department": department,
+        "role_name": role_names.get(role, role),
+        "department": dept.code if dept else None,
+        "department_name": dept.name if dept else None,
+        "head_role": dept.head if dept else None,
         "version": onto.version,
         "may_do": allowed,
         "may_not_do": others,
         "norms": norms,
+        "red_lines": [n for n in norms if n["status"] == NormStatus.FORBIDDEN.value],
+        "obligations": [n for n in norms if n["status"] == NormStatus.MANDATORY.value],
+        "objects": objects,
+        "collaborators": collaborators,
     }
+
+
+_ACT_LABEL = {"factual": "执行", "communicative": "沟通", "institutional": "审批"}
