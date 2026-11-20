@@ -1,0 +1,35 @@
+# The model gateway: one address and one key per person in front of our own model.
+#
+# The model itself (vLLM on the GPU box) has no key and listens on that box's loopback only; the
+# host reaches it through the SSH tunnel (deploy/model-tunnel.service) at
+# host.docker.internal:18000. Everything that wants the model -- the twin, the org service,
+# anyone in the company -- comes through here instead, with a key of its own, so each caller
+# can be rate-limited, seen in the usage log, and cut off without touching anyone else.
+#
+# Keys are issued with deploy/gateway-key.sh, never written in this file.
+
+model_list:
+  - model_name: qwen3.5-9b
+    litellm_params:
+      # openai/ = "an OpenAI-compatible server"; the part after the slash is the name vLLM
+      # serves it under (--served-model-name in the GPU box's serve_vllm.sh).
+      model: openai/qwen3.5-9b
+      api_base: http://host.docker.internal:18000/v1
+      api_key: EMPTY
+      # One H100 shared by everybody: past this, requests queue here instead of piling onto
+      # vLLM and slowing every caller down at once.
+      max_parallel_requests: 16
+      timeout: 120
+
+litellm_settings:
+  # Callers send OpenAI parameters vLLM may not know; drop them instead of failing the call.
+  drop_params: true
+  # Nothing about our traffic leaves this host.
+  telemetry: false
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  # Keep who-called-what (tokens, latency) but not the prompts and replies themselves.
+  disable_spend_logs: false
+  store_prompts_in_spend_logs: false
