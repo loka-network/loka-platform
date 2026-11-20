@@ -512,3 +512,31 @@ def test_a_browser_on_another_origin_may_call_it() -> None:
         "Access-Control-Request-Headers": "authorization"})
     assert r.status_code == 200 and r.headers["access-control-allow-origin"] in ("*",
                                                                                  "http://localhost:5173")
+
+
+def test_a_front_end_starts_from_the_organisation_and_its_roles() -> None:
+    client, org, admin, _ = _roles_org([])
+    client.post(f"/v1/orgs/{org}/ontology/publish", json={}, headers=_auth(admin))
+    agent = _member(client, org, admin, "agent")
+    o = client.get(f"/v1/orgs/{org}", headers=_auth(agent)).json()
+    assert o["version"] == "v1" and o["pending_changes"] is False
+    assert [(r["role"], r["role_name"], r["head_person"]) for r in o["roles"]] == [
+        ("Sales", "销售", None), ("Recruiter", "招聘", None)]
+
+
+def test_a_head_is_registered_from_the_front_end_once() -> None:
+    client, org, admin, _ = _roles_org([])
+    client.post(f"/v1/orgs/{org}/ontology/publish", json={}, headers=_auth(admin))
+    agent = _member(client, org, admin, "agent")
+    r = client.post(f"/v1/orgs/{org}/departments/Sales/head", json={"name": "张三"},
+                    headers=_auth(agent))
+    assert r.status_code == 201 and r.json()["department"] == "sales"
+    head = r.json()["token"]
+    assert client.get(f"/v1/orgs/{org}/me", headers=_auth(head)).json()["department"] == "sales"
+    again = client.post(f"/v1/orgs/{org}/departments/sales/head", json={"name": "李四"},
+                        headers=_auth(agent))
+    assert again.status_code == 409 and "张三" in again.json()["detail"]
+    assert client.post(f"/v1/orgs/{org}/departments/recruiting/head", json={"name": "王五"},
+                       headers=_auth(head)).status_code == 403
+    o = client.get(f"/v1/orgs/{org}", headers=_auth(agent)).json()
+    assert o["roles"][0]["head_person"] == "张三"

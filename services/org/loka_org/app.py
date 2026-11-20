@@ -88,6 +88,10 @@ class Publish(BaseModel):
     version: str | None = None  # default: v1, v2, ... after the versions already published
 
 
+class ClaimHead(BaseModel):
+    name: str = Field(min_length=1, max_length=100)  # who the head is, as the page shows it
+
+
 class Document(BaseModel):
     name: str = ""
     text: str = Field(min_length=1, max_length=200_000)
@@ -276,6 +280,75 @@ def create_app(
     @app.get("/v1/orgs/{org_id}/me")
     def me(org_id: str, who: Caller) -> dict[str, Any]:
         return {"org_id": org_id, "department": who["department"], "label": who["label"]}
+
+    @app.get("/v1/orgs/{org_id}")
+    def overview(org_id: str, who: Caller) -> dict[str, Any]:
+        """The entry point for a front end: the organisation, its roles and who heads each.
+
+        Read from the published version, which is what agents act on; ``pending_changes`` says
+        whether a confirmed edit is waiting to be published.
+        """
+        org = store.get_org(org_id)
+        if org is None:
+            raise HTTPException(404, f"no organisation {org_id}")
+        row = store.published(org_id)
+        draft = store.draft(org_id)
+        source = row or draft
+        roles: list[dict[str, Any]] = []
+        if source is not None:
+            onto = load_ontology_str(source["yaml"])
+            for d in onto.departments.values():
+                holders = store.department_tokens(org_id, d.code)
+                for code, name in d.roles:
+                    card = role_contract(onto, code)
+                    roles.append({
+                        "role": code,
+                        "role_name": name,
+                        "department": d.code,
+                        "department_name": d.name,
+                        "head_person": (holders[0]["label"] or "unnamed") if holders else None,
+                        "may_do": len(card["may_do"]),
+                        "red_lines": len(card["red_lines"]),
+                    })
+        return {
+            "org_id": org_id,
+            "name": org["name"],
+            "version": row["version"] if row else None,
+            "published_at": row["published_at"] if row else None,
+            "pending_changes": bool(draft and (row is None or draft["revision"] > 1)),
+            "roles": roles,
+        }
+
+    @app.post("/v1/orgs/{org_id}/departments/{section}/head", status_code=201)
+    def claim_head(org_id: str, section: str, body: ClaimHead, who: Caller) -> dict[str, Any]:
+        """Register a role's head from the front end — only while it has none.
+
+        The administrator or the agent token (the front end's) may call it. Once a head is
+        registered only that person edits the role, so a second registration is refused here;
+        handing a role to someone else stays with the administrator (POST .../members with
+        replace=true).
+        """
+        if who["department"] not in (ORG_OWNER, AGENT_READER):
+            raise HTTPException(403, "only the administrator or the agent token may register "
+                                     "a head")
+        row = store.published(org_id) or store.draft(org_id)
+        if row is None:
+            raise HTTPException(404, "this organisation has no ontology yet")
+        onto = load_ontology_str(row["yaml"])
+        dept = section if section in onto.departments else next(
+            (d.code for d in onto.departments.values()
+             if section in {r for r, _ in d.roles}), None)
+        if dept is None:
+            raise HTTPException(404, f"no department or role {section}")
+        holders = store.department_tokens(org_id, dept)
+        if holders:
+            raise HTTPException(409, f"{dept} already has a head "
+                                     f"({holders[0]['label'] or 'unnamed'}); ask the "
+                                     "administrator to hand it over")
+        token = _new_token()
+        store.add_token(_hash(token), org_id, dept, body.name)
+        return {"org_id": org_id, "department": dept, "head_person": body.name, "token": token,
+                "note": "shown once; only its hash is kept"}
 
     @app.post("/v1/orgs/{org_id}/members", status_code=201)
     def add_member(org_id: str, body: AddMember, who: Admin) -> dict[str, Any]:
