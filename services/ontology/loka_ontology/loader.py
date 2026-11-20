@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 from .model import (
+    AGENT_READER,
     ORG_OWNER,
     ActionType,
     BaseType,
@@ -202,10 +203,10 @@ def _parse_departments(block: Any) -> dict[str, Department]:
             raise OntologyLoadError(
                 f"department code {code!r} must be lower-case letters, digits and underscores"
             )
-        if code == ORG_OWNER:
+        if code in (ORG_OWNER, AGENT_READER):
             raise OntologyLoadError(
-                f"{ORG_OWNER!r} is reserved for what the whole organisation owns; "
-                "it cannot be a department code"
+                f"{code!r} is reserved ({ORG_OWNER!r}: what the whole organisation owns; "
+                f"{AGENT_READER!r}: read-only access for agents); it cannot be a department code"
             )
         body = body or {}
         roles = body.get("roles") or {}

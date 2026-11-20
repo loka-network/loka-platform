@@ -136,8 +136,17 @@ step("部门负责人不能发布", status == 403)
 status, pub = call("POST", f"/v1/orgs/{org}/ontology/publish", admin, {"version": "v1"})
 need("管理员发布 v1", status == 200, pub if status != 200 else "")
 
-# ── 6. what an agent does ───────────────────────────────────────────────────────────────────
-status, contract = call("GET", f"/v1/orgs/{org}/ontology/roles/{doer}", lead)
+# ── 6. what an agent does, with a read-only agent token ─────────────────────────────────────
+status, issued = call("POST", f"/v1/orgs/{org}/members", admin,
+                      {"department": "agent", "label": "冒烟测试 agent"})
+need("发 agent 令牌（只读）", status == 201, issued if status != 201 else "")
+bot = issued["token"]
+status, _ = call("GET", f"/v1/orgs/{org}/ontology", bot)
+step("agent 令牌能读已发布版本", status == 200)
+status, _ = call("POST", f"/v1/orgs/{org}/ontology/publish", bot, {"version": "v9"})
+step("agent 令牌不能发布", status == 403)
+
+status, contract = call("GET", f"/v1/orgs/{org}/ontology/roles/{doer}", bot)
 step(f"agent 读角色 {doer} 能做什么", status == 200, contract if status != 200 else {
     "能做": [a["action"] for a in contract["may_do"]],
     "不能做": [a["action"] for a in contract["may_not_do"]],
@@ -145,7 +154,7 @@ step(f"agent 读角色 {doer} 能做什么", status == 200, contract if status !
 
 
 def check(values: dict[str, Any], want: str, title: str) -> None:
-    status, out = call("POST", f"/v1/orgs/{org}/ontology/check", lead,
+    status, out = call("POST", f"/v1/orgs/{org}/ontology/check", bot,
                        {"role": doer, "action": "offer_smoke_quote", "values": values})
     ok = status == 200 and out.get("verdict") == want
     shown = out if status != 200 else {k: out[k] for k in ("verdict", "reasons", "needs",

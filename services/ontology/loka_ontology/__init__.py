@@ -40,6 +40,7 @@ from .infer_tables import (
 )
 from .loader import OntologyLoadError, load_ontology, load_ontology_str
 from .model import (
+    AGENT_READER,
     ORG_OWNER,
     ActionType,
     BaseType,
@@ -66,6 +67,7 @@ from .staged_builder import (
 )
 
 __all__ = [
+    "AGENT_READER",
     "ORG_OWNER",
     "Department",
     "Change",

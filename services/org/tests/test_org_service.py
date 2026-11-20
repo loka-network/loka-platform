@@ -318,3 +318,31 @@ def test_check_reads_only_published_versions() -> None:
     r = client.post(f"/v1/orgs/{org}/ontology/check",
                     json={"role": "SalesRep", "action": "fly_to_moon"}, headers=_auth(admin))
     assert r.status_code == 404
+
+
+def test_an_agent_token_reads_and_checks_but_sees_no_draft() -> None:
+    client = _client()
+    org, admin = _published_acme(client)
+    agent = client.post(f"/v1/orgs/{org}/members", json={"department": "agent"},
+                        headers=_auth(admin)).json()["token"]
+    assert _check(client, org, agent, role="SalesRep", action="offer_discount",
+                  values={"discount_pct": 10})["verdict"] == "allowed"
+    assert client.get(f"/v1/orgs/{org}/ontology/roles/SalesRep",
+                      headers=_auth(agent)).status_code == 200
+    client.post(f"/v1/orgs/{org}/ontology/draft", headers=_auth(admin))
+    draft = client.get(f"/v1/orgs/{org}/ontology/draft", headers=_auth(admin)).json()
+    assert client.get(f"/v1/orgs/{org}/ontology/draft", headers=_auth(agent)).status_code == 403
+    r = client.put(f"/v1/orgs/{org}/ontology/draft", headers=_auth(agent),
+                   json={"ontology_yaml": draft["ontology_yaml"],
+                         "base_revision": draft["revision"]})
+    assert r.status_code == 403
+    assert client.post(f"/v1/orgs/{org}/ontology/publish", json={"version": "v2"},
+                       headers=_auth(agent)).status_code == 403
+
+
+def test_agent_is_not_a_department_code() -> None:
+    client = _client()
+    _, admin = _org(client)
+    r = client.post("/v1/orgs/acme/ontology/generate", headers=_auth(admin), json={
+        "departments": [{"code": "agent", "roles": [{"code": "Bot"}]}]})
+    assert r.status_code == 400

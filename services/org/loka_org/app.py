@@ -32,6 +32,7 @@ from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from loka_ontology import (
+    AGENT_READER,
     ORG_OWNER,
     OntologyLoadError,
     changes,
@@ -90,7 +91,9 @@ class CheckAction(BaseModel):
 
 
 class AddMember(BaseModel):
-    department: str  # a department code of this organisation, or "org" for another admin
+    # A department code of this organisation (its head), "org" (another administrator), or
+    # "agent" (a workflow or agent: reads published versions and checks acts, edits nothing).
+    department: str
     label: str = ""  # who it is for, e.g. a name; shown in the draft's history
 
 
@@ -142,6 +145,18 @@ def _admin(who: Caller) -> Row:
     if who["department"] != ORG_OWNER:
         raise HTTPException(403, "only the organisation administrator may do this")
     return who
+
+
+def _editor(who: Caller) -> Row:
+    """Anyone who fills in the draft: the administrator or a department head, not an agent."""
+    if who["department"] == AGENT_READER:
+        raise HTTPException(
+            403, "an agent token reads published versions and checks acts; it sees no draft"
+        )
+    return who
+
+
+Editor = Annotated[Row, Depends(_editor)]
 
 
 Admin = Annotated[Row, Depends(_admin)]
@@ -234,7 +249,8 @@ def create_app(
 
     @app.post("/v1/orgs/{org_id}/members", status_code=201)
     def add_member(org_id: str, body: AddMember, who: Admin) -> dict[str, Any]:
-        if body.department != ORG_OWNER and body.department not in departments_of(org_id):
+        if body.department not in (ORG_OWNER, AGENT_READER) \
+                and body.department not in departments_of(org_id):
             raise HTTPException(
                 400, f"{body.department!r} is not a department of this organisation's ontology"
             )
@@ -317,11 +333,11 @@ def create_app(
         return out
 
     @app.get("/v1/orgs/{org_id}/ontology/draft")
-    def get_draft(org_id: str, who: Caller) -> dict[str, Any]:
+    def get_draft(org_id: str, who: Editor) -> dict[str, Any]:
         return view(draft_or_404(org_id), who)
 
     @app.put("/v1/orgs/{org_id}/ontology/draft")
-    def edit_draft(org_id: str, body: EditDraft, who: Caller) -> dict[str, Any]:
+    def edit_draft(org_id: str, body: EditDraft, who: Editor) -> dict[str, Any]:
         row = draft_or_404(org_id)
         # Staleness first. Compared against a draft someone else has since saved, an edit made
         # on the older copy reads as undoing their change — and would be refused as touching

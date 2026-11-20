@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from loka_ontology import (
+    AGENT_READER,
     ORG_OWNER,
     Cardinality,
     Department,
@@ -71,10 +72,10 @@ class OrgSpec:
             if not isinstance(d, Mapping):
                 raise SpecError(f"a department must be an object, got {d!r}")
             code = str(d.get("code", "")).strip()
-            if not _DEPT_CODE.match(code) or code == ORG_OWNER:
+            if not _DEPT_CODE.match(code) or code in (ORG_OWNER, AGENT_READER):
                 raise SpecError(
                     f"department code {code!r} must be lower-case letters, digits and "
-                    f"underscores, and not {ORG_OWNER!r}"
+                    f"underscores, and not {ORG_OWNER!r} or {AGENT_READER!r} (reserved)"
                 )
             if code in seen_depts:
                 raise SpecError(f"department {code} is listed twice")

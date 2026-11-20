@@ -187,6 +187,10 @@ class Norm:
 #: department: the skeleton, objects several departments share, and organisation-wide norms.
 ORG_OWNER = "org"
 
+#: Not an owner: the access level of a workflow or agent that reads published versions and
+#: checks acts against them, and edits nothing. Reserved so no department can take the name.
+AGENT_READER = "agent"
+
 
 @dataclass(frozen=True)
 class Department:
