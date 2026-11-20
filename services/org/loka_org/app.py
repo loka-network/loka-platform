@@ -307,8 +307,19 @@ def create_app(
                         "department": d.code,
                         "department_name": d.name,
                         "head_person": (holders[0]["label"] or "unnamed") if holders else None,
-                        "may_do": len(card["may_do"]),
-                        "red_lines": len(card["red_lines"]),
+                        "may_do": [
+                            {"action": a["action"], "act_label": a["act_label"],
+                             "guard": a["guard"], "effect": a["effect"]}
+                            for a in card["may_do"]
+                        ],
+                        "red_lines": [
+                            {"name": n["name"], "when": n["when"], "why": n["why"]}
+                            for n in card["red_lines"]
+                        ],
+                        "obligations": [
+                            {"name": n["name"], "when": n["when"], "why": n["why"]}
+                            for n in card["obligations"]
+                        ],
                     })
         return {
             "org_id": org_id,

@@ -540,3 +540,16 @@ def test_a_head_is_registered_from_the_front_end_once() -> None:
                        headers=_auth(head)).status_code == 403
     o = client.get(f"/v1/orgs/{org}", headers=_auth(agent)).json()
     assert o["roles"][0]["head_person"] == "张三"
+
+
+def test_the_organisation_lists_each_roles_rules_not_just_counts() -> None:
+    client, org, admin, _ = _roles_org([SALES_ANSWER])
+    p = client.post(f"/v1/orgs/{org}/ontology/sections/sales/propose", headers=_auth(admin),
+                    json={"description": "x"}).json()
+    client.put(f"/v1/orgs/{org}/ontology/draft", headers=_auth(admin),
+               json={"ontology_yaml": p["proposal_yaml"], "base_revision": p["base_revision"]})
+    client.post(f"/v1/orgs/{org}/ontology/publish", json={}, headers=_auth(admin))
+    sales = client.get(f"/v1/orgs/{org}", headers=_auth(admin)).json()["roles"][0]
+    assert sales["may_do"] == [{"action": "OfferQuote", "act_label": "沟通",
+                                "guard": "discount_pct <= 15", "effect": "向客户发出报价"}]
+    assert sales["red_lines"][0]["why"] == "信用分低于 60 的客户不报价"
