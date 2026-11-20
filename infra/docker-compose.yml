@@ -126,6 +126,83 @@ services:
       searxng:
         condition: service_started
 
+  # The organisation ontology service: one ontology per organisation, generated from a sentence
+  # or tables, filled in by each department in its own section, published by the administrator.
+  #
+  #   docker compose -f infra/docker-compose.yml up -d --build org
+  #   curl localhost:8200/health
+  #
+  # A separate service from the twin; they share the Postgres server and nothing else (its
+  # tables are orgs / org_tokens / org_ontologies). The model settings are read from twin.env;
+  # org.env (see org.env.example), if present, overrides them -- with the gateway up, give the
+  # org service its own key there. Without a model, generating from a sentence is refused and
+  # structured departments still work.
+  org:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.org
+    ports:
+      - "8200:8200"
+    env_file:
+      - path: twin.env
+        required: false
+      - path: org.env
+        required: false
+    environment:
+      LOKA_ORG_DSN: "postgresql://loka:loka@postgres:5432/loka"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8200/health',timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # The model gateway: our own model behind one address, with a key per caller.
+  #
+  #   cp infra/gateway.env.example infra/gateway.env && $EDITOR infra/gateway.env
+  #   docker compose -f infra/docker-compose.yml up -d gateway
+  #   infra/deploy/gateway-key.sh new zhangsan          # prints the key once
+  #
+  # Callers use http://<this host>:4000/v1 as an OpenAI endpoint, model "qwen3.5-9b", with their
+  # own key. The vLLM behind it has no key at all, which is why nothing but this service talks
+  # to the tunnel. Usage per key: http://<this host>:4000/ui (log in with the master key).
+  #
+  # It keeps its keys and usage log in the shared Postgres, in a schema of its own ("litellm"),
+  # so none of its tables sit next to the twin's.
+  gateway:
+    image: "${LITELLM_IMAGE:-ghcr.io/berriai/litellm-database:main-stable}"
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      - "4000:4000"
+    env_file:
+      # LITELLM_MASTER_KEY and LITELLM_SALT_KEY. Required: without a master key every request
+      # would be let through, which is exactly what this service exists to prevent.
+      - path: gateway.env
+        required: true
+    environment:
+      DATABASE_URL: "postgresql://loka:loka@postgres:5432/loka?schema=litellm"
+      STORE_MODEL_IN_DB: "False"
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+    # Same reason as the twin: the tunnel is on the host's loopback, not the container's.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness',timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   # The search the twin uses to learn on its own: a metasearch engine that asks Bing, Baidu,
   # DuckDuckGo, Wikipedia, GitHub, arXiv... and returns JSON. No API key, no account.
   #

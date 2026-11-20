@@ -22,6 +22,7 @@ from .concept_discovery import (
     discover_concepts,
     extract_terms,
 )
+from .conduct import check_action
 from .engine import BindingCheck, OntologyEngine
 from .infer import (
     guess_primary_key,
@@ -39,9 +40,11 @@ from .infer_tables import (
 )
 from .loader import OntologyLoadError, load_ontology, load_ontology_str
 from .model import (
+    ORG_OWNER,
     ActionType,
     BaseType,
     Cardinality,
+    Department,
     EntityType,
     Norm,
     NormStatus,
@@ -52,6 +55,7 @@ from .model import (
     Verb,
     VerbClass,
 )
+from .ownership import Change, changes, check_edit, role_contract, sections
 from .souffle_checker import SouffleTypeChecker, SouffleUnavailable, souffle_available
 from .staged_builder import (
     PARADIGMS,
@@ -62,6 +66,14 @@ from .staged_builder import (
 )
 
 __all__ = [
+    "ORG_OWNER",
+    "Department",
+    "Change",
+    "changes",
+    "check_action",
+    "check_edit",
+    "role_contract",
+    "sections",
     "OntologyEngine",
     "BindingCheck",
     "build",

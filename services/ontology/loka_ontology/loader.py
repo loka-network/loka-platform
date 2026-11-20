@@ -13,9 +13,11 @@ from typing import Any
 import yaml
 
 from .model import (
+    ORG_OWNER,
     ActionType,
     BaseType,
     Cardinality,
+    Department,
     EntityType,
     Norm,
     NormStatus,
@@ -85,6 +87,7 @@ def _parse(raw: dict[str, Any]) -> Ontology:
             subtype_of=item.get("subtype_of"),
             properties=_parse_properties(name, item.get("properties", []) or []),
             backing=item.get("backing"),
+            owner=item.get("owner"),
         )
 
     verbs: dict[str, Verb] = {}
@@ -117,6 +120,7 @@ def _parse(raw: dict[str, Any]) -> Ontology:
                 to_type=item["to"],
                 cardinality=cardinality,
                 via=item.get("via"),
+                owner=item.get("owner"),
             )
         )
 
@@ -143,6 +147,7 @@ def _parse(raw: dict[str, Any]) -> Ontology:
                 effect=item.get("effect", ""),
                 controllable=bool(item.get("controllable", True)),
                 complement=item.get("complement"),
+                owner=item.get("owner"),
             )
         )
 
@@ -163,6 +168,7 @@ def _parse(raw: dict[str, Any]) -> Ontology:
                 status=status,
                 when=str(item.get("when", "")),
                 rationale=str(item.get("rationale", "")),
+                owner=item.get("owner"),
             )
         )
 
@@ -174,9 +180,44 @@ def _parse(raw: dict[str, Any]) -> Ontology:
         constraints=constraints,
         actions=actions,
         norms=norms,
+        departments=_parse_departments(raw.get("departments")),
     )
     _validate_references(onto)
     return onto
+
+
+_DEPT_CODE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def _parse_departments(block: Any) -> dict[str, Department]:
+    """``departments:`` — the sections of an organisation ontology, keyed by department code."""
+    if not block:
+        return {}
+    if not isinstance(block, dict):
+        raise OntologyLoadError("departments must be a mapping of department code to its details")
+    out: dict[str, Department] = {}
+    for code, body in block.items():
+        code = str(code)
+        if not _DEPT_CODE.match(code):
+            raise OntologyLoadError(
+                f"department code {code!r} must be lower-case letters, digits and underscores"
+            )
+        if code == ORG_OWNER:
+            raise OntologyLoadError(
+                f"{ORG_OWNER!r} is reserved for what the whole organisation owns; "
+                "it cannot be a department code"
+            )
+        body = body or {}
+        roles = body.get("roles") or {}
+        if not isinstance(roles, dict):
+            raise OntologyLoadError(f"department {code}: roles must map role type to its name")
+        out[code] = Department(
+            code=code,
+            name=str(body.get("name", "")),
+            head=body.get("head"),
+            roles=tuple((str(k), str(v or "")) for k, v in roles.items()),
+        )
+    return out
 
 
 def _parse_properties(entity: str, items: list[dict[str, Any]]) -> tuple[Property, ...]:
@@ -235,6 +276,63 @@ def _validate_references(onto: Ontology) -> None:
     _check_relation_keys(onto)
     _check_norms(onto)
     _check_conditions(onto)
+    _check_owners(onto)
+
+
+def _owned_items(onto: Ontology) -> list[tuple[str, str, str | None]]:
+    """Every part of Ω that has an owner, as (kind, name, owner)."""
+    items: list[tuple[str, str, str | None]] = []
+    items += [("entity", e.name, e.owner) for e in onto.entities.values()]
+    items += [("relation", r.name, r.owner) for r in onto.relations]
+    items += [("action", a.name, a.owner) for a in onto.actions]
+    items += [("norm", n.name, n.owner) for n in onto.norms]
+    return items
+
+
+def _check_owners(onto: Ontology) -> None:
+    """Sections of an organisation ontology must be unambiguous (CΩ R13).
+
+    An organisation has one ontology and each department edits its own part of it. That only
+    works if every part says whose it is: an entity with no owner is one nobody may change but
+    the administrator, and nobody notices that until a department head is refused an edit to it.
+    So once ``departments`` is declared, every entity, relation, action and norm must name an
+    owner, and the owner must be ``org`` or a declared department.
+
+    An ontology that declares no departments is not an organisation ontology; it may leave
+    owners out, and may only name ``org`` if it names any.
+    """
+    allowed = {ORG_OWNER, *onto.departments}
+    missing: list[str] = []
+    for kind, name, owner in _owned_items(onto):
+        if owner is None:
+            if onto.departments:
+                missing.append(f"{kind} {name}")
+        elif owner not in allowed:
+            known = ", ".join(sorted(allowed))
+            raise OntologyLoadError(
+                f"{kind} {name} has owner {owner!r}, which is not a declared department "
+                f"(expected one of: {known})"
+            )
+    if missing:
+        raise OntologyLoadError(
+            "every part of an organisation ontology must name its owner; these do not: "
+            + ", ".join(missing)
+        )
+    for dept in onto.departments.values():
+        role_types = [r for r, _ in dept.roles]
+        if dept.head is not None and dept.head not in onto.entities:
+            raise OntologyLoadError(
+                f"department {dept.code} has head {dept.head}, which is not a declared entity"
+            )
+        if dept.head is not None and role_types and dept.head not in role_types:
+            raise OntologyLoadError(
+                f"department {dept.code} has head {dept.head}, which is not one of its roles"
+            )
+        for role in role_types:
+            if role not in onto.entities:
+                raise OntologyLoadError(
+                    f"department {dept.code} lists role {role}, which is not a declared entity"
+                )
 
 
 def _check_norms(onto: Ontology) -> None:

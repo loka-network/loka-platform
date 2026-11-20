@@ -1,0 +1,31 @@
+[project]
+name = "loka-org"
+version = "0.1.0"
+description = "Loka organisation ontology service: generate, edit by department, publish"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "httpx>=0.27",
+    # The ontology engine. A monorepo package, installed from services/ontology (and the
+    # loka-schemas it imports) before this one; see infra/Dockerfile.org.
+    "loka-ontology",
+]
+
+[project.optional-dependencies]
+# Reached only when LOKA_ORG_DSN is set; the in-memory store needs neither.
+postgres = ["psycopg[binary]>=3.1", "psycopg_pool>=3.2"]
+dev = ["pytest>=8.0", "httpx>=0.27", "ruff>=0.5"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["loka_org*"]
+
+[tool.setuptools.package-data]
+loka_org = ["migrations/*.sql"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

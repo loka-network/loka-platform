@@ -56,6 +56,9 @@ class EntityType:
     properties: tuple[Property, ...] = ()
     # the adapter/table this object type is derived from (Palantir-style)
     backing: str | None = None
+    #: Who may edit this part of the ontology: ``"org"`` or a department code declared in
+    #: ``Ontology.departments``. ``None`` in an ontology that declares no departments.
+    owner: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +97,7 @@ class Relation:
     # a declared many-to-many is an answer. Use ``effective_cardinality`` when enforcing.
     cardinality: Cardinality | None = None
     via: str | None = None
+    owner: str | None = None
 
     @property
     def effective_cardinality(self) -> Cardinality:
@@ -145,6 +149,7 @@ class ActionType:
     #: guard has to be written against the target, where the attribute does not exist, and the
     #: act then never becomes available. See ``_check_conditions`` in the loader.
     complement: str | None = None
+    owner: str | None = None
 
 
 class NormStatus(StrEnum):
@@ -175,6 +180,28 @@ class Norm:
     status: NormStatus
     when: str = ""
     rationale: str = ""
+    owner: str | None = None
+
+
+#: The owner of everything that belongs to the organisation as a whole rather than to one
+#: department: the skeleton, objects several departments share, and organisation-wide norms.
+ORG_OWNER = "org"
+
+
+@dataclass(frozen=True)
+class Department:
+    """One department of an organisation ontology, and the part of the document it may edit.
+
+    An organisation has one ontology, not one per department. Departments are sections of it:
+    every entity, relation, action and norm names its ``owner``, and a department's head may
+    change only what that department owns. ``roles`` maps each role type of the department to
+    its display name; ``head`` is the role whose holder fills the section in.
+    """
+
+    code: str
+    name: str = ""
+    head: str | None = None
+    roles: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass
@@ -198,3 +225,5 @@ class Ontology:
     constraints: list[TypingConstraint] = field(default_factory=list)
     actions: list[ActionType] = field(default_factory=list)
     norms: list[Norm] = field(default_factory=list)
+    #: Sections of an organisation ontology, by department code. Empty for any other ontology.
+    departments: dict[str, Department] = field(default_factory=dict)

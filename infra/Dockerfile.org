@@ -1,0 +1,25 @@
+# Loka organisation ontology service.
+#   docker build -f infra/Dockerfile.org -t loka-org .
+#   docker run -p 8200:8200 loka-org
+#
+# A service of its own, deployed beside the twin and sharing nothing with it but the Postgres
+# server (its own tables). It needs the ontology engine and the schemas package that engine
+# imports; both are small and pure Python.
+FROM python:3.11-slim
+
+WORKDIR /app
+COPY libs/loka-schemas /app/libs/loka-schemas
+COPY services/ontology /app/services/ontology
+COPY services/org /app/services/org
+
+# In dependency order; none of them is on PyPI.
+RUN pip install --no-cache-dir ./libs/loka-schemas ./services/ontology \
+    && pip install --no-cache-dir "./services/org[postgres]"
+
+# Without LOKA_ORG_DSN the service runs on an in-memory store and loses everything on restart.
+ENV LOKA_ORG_DSN=""
+# Without LOKA_LLM_BASE_URL, generating from a sentence is refused; structured departments work.
+ENV LOKA_LLM_BASE_URL=""
+
+EXPOSE 8200
+CMD ["uvicorn", "loka_org.app:app", "--host", "0.0.0.0", "--port", "8200"]

@@ -43,3 +43,7 @@ examples/supply_full/
 
 # The twin backend's model endpoint and key. Copy infra/twin.env.example to create it.
 infra/twin.env
+# The model gateway's master and salt keys. Copy infra/gateway.env.example to create it.
+infra/gateway.env
+# The org service's own model key, if it has one. Copy infra/org.env.example to create it.
+infra/org.env

@@ -82,6 +82,8 @@ def to_classic(raw: dict[str, Any]) -> dict[str, Any]:
     out["constraints"] = constraints
     out["actions"] = actions
     out["norms"] = _norms(raw.get("norms") or [], actions, predicates)
+    if raw.get("departments"):
+        out["departments"] = raw["departments"]
     return out
 
 
@@ -95,6 +97,8 @@ def _entities(block: dict[str, Any]) -> list[dict[str, Any]]:
             item["subtype_of"] = body["is"]
         if body.get("backing"):
             item["backing"] = body["backing"]
+        if body.get("owner"):
+            item["owner"] = body["owner"]
 
         props: list[dict[str, Any]] = []
         for attr, spec in (body.get("has") or {}).items():
@@ -183,6 +187,8 @@ def _verbs(
             # silently widened to the unconstrained one. Review needs to see the difference.
             if item.get("each"):
                 rel["cardinality"] = item["each"]
+            if item.get("owner"):
+                rel["owner"] = item["owner"]
             relations.append(rel)
             continue
 
@@ -226,6 +232,8 @@ def _verbs(
             action["effect"] = item["effect"]
         if "controllable" in item:
             action["controllable"] = item["controllable"]
+        if item.get("owner"):
+            action["owner"] = item["owner"]
         actions.append(action)
 
     return verbs, relations, constraints, actions
@@ -291,6 +299,8 @@ def _norms(
             norm["when"] = condition
         if isinstance(item, dict) and item.get("why"):
             norm["rationale"] = item["why"]
+        if isinstance(item, dict) and item.get("owner"):
+            norm["owner"] = item["owner"]
         norms.append(norm)
     return norms
 
@@ -307,10 +317,28 @@ def to_verb_syntax(onto: Ontology) -> str:
     would be this module's invention, and a reviewer reading ``p1(x)`` learns less than one
     reading ``delivered_lines < 20``. Names belong to whoever writes them by hand.
     """
-    lines = [f"version: {onto.version}", "", "entities:", ""]
+    lines = [f"version: {onto.version}", ""]
+
+    if onto.departments:
+        lines.append("departments:")
+        for d in onto.departments.values():
+            lines.append(f"  {d.code}:")
+            if d.name:
+                lines.append(f"    name: {_quote(d.name)}")
+            if d.head:
+                lines.append(f"    head: {d.head}")
+            if d.roles:
+                lines.append("    roles:")
+                for role, label in d.roles:
+                    lines.append(f"      {role}: {_quote(label)}")
+        lines.append("")
+
+    lines += ["entities:", ""]
 
     for e in onto.entities.values():
         lines.append(f"  {e.name}:")
+        if e.owner:
+            lines.append(f"    owner: {e.owner}")
         if e.subtype_of:
             lines.append(f"    is: {e.subtype_of}")
         if e.backing:
@@ -338,6 +366,8 @@ def to_verb_syntax(onto: Ontology) -> str:
     named_by_relation: set[str] = set()
     for r in onto.relations:
         lines.append(f'  - sig:  "{r.name}(subject: {r.from_type}, object: {r.to_type})"')
+        if r.owner:
+            lines.append(f"    owner: {r.owner}")
         if r.name.upper() in verb_class:
             lines.append(f"    act:  {verb_class[r.name.upper()]}")
             named_by_relation.add(r.name.upper())
@@ -353,6 +383,8 @@ def to_verb_syntax(onto: Ontology) -> str:
         if a.complement:
             roles.append(f"complement: {a.complement}")
         lines.append(f'  - sig:    "{a.verb.lower()}({", ".join(roles)})"')
+        if a.owner:
+            lines.append(f"    owner:  {a.owner}")
         lines.append(f"    act:    {verb_class.get(a.verb, 'factual')}")
         if a.name != _camel(a.verb.lower()):
             lines.append(f"    as:     {a.name}")
@@ -386,6 +418,8 @@ def to_verb_syntax(onto: Ontology) -> str:
                 rule += f" when {n.when}"
             lines.append(f'  - rule: "{rule}"')
             lines.append(f"    name: {n.name}")
+            if n.owner:
+                lines.append(f"    owner: {n.owner}")
             if n.rationale:
                 lines.append(f"    why:  {_quote(n.rationale.strip())}")
             lines.append("")

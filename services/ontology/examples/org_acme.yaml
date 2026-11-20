@@ -1,0 +1,242 @@
+# 示例组织「Acme」的组织 Ontology —— 一份文件，按部门分块归属
+#
+# 归属规则（owner）：
+#   org        组织管理员管：部门、角色骨架、跨部门共用的对象、全组织红线
+#   sales      销售负责人管
+#   rnd        研发负责人管
+#   marketing  市场负责人管
+# 一个动作归它的「对象」所属的部门管。比如销售能提需求，但「需求」是研发的对象，
+# 所以「谁能提、提的时候要满足什么」由研发决定。
+version: acme-org-v1
+
+departments:
+  sales:     {name: 销售部, head: SalesManager, roles: {SalesRep: 销售代表, SalesManager: 销售经理}}
+  rnd:       {name: 研发部, head: TechLead, roles: {Engineer: 工程师, TechLead: 技术负责人}}
+  marketing: {name: 市场部, head: MarketingManager, roles: {Marketer: 市场专员, MarketingManager: 市场经理}}
+
+# ═════════════════════ 对象 ═════════════════════
+entities:
+
+  # ── org：组织骨架（生成时就有，部门负责人不能改） ──
+  Department:
+    owner: org
+    has:
+      dept_id:   {type: string, required: true, doc: "部门编号：sales / rnd / marketing"}
+      dept_name: {type: string, doc: "部门名称"}
+
+  Role:
+    owner: org
+    has:
+      role_id: {type: string, required: true, doc: "角色编号"}
+      dept_id: {type: string, doc: "属于哪个部门"}
+
+  Employee:
+    owner: org
+    has:
+      employee_id: {type: string, required: true, doc: "员工编号"}
+      dept_id:     {type: string, doc: "所在部门"}
+      role_id:     {type: string, doc: "担任的角色"}
+
+  OrgAdmin:
+    owner: org
+    is: Role
+
+  # 跨部门共用：销售要用，市场要用，研发也要看。只能由组织管理员改
+  Customer:
+    owner: org
+    has:
+      customer_id:  {type: string,  required: true, doc: "客户编号，全公司唯一"}
+      company_name: {type: string,  doc: "公司名称"}
+      industry:     {type: string,  doc: "行业"}
+      credit_score: {type: integer, doc: "信用分 0-100，由财务给出"}
+
+  # ── sales：销售部 ──
+  SalesRep:
+    owner: sales
+    is: Role
+  SalesManager:
+    owner: sales
+    is: Role
+
+  Contract:
+    owner: sales
+    has:
+      contract_id:  {type: string, required: true, doc: "合同编号"}
+      customer_id:  {type: string, doc: "签约客户"}
+      amount:       {type: double, doc: "合同金额"}
+      discount_pct: {type: double, doc: "折扣，百分比"}
+      status:       {type: string, doc: "草稿 / 待审批 / 已签署"}
+
+  # ── rnd：研发部 ──
+  Engineer:
+    owner: rnd
+    is: Role
+  TechLead:
+    owner: rnd
+    is: Role
+
+  Project:
+    owner: rnd
+    has:
+      project_id:    {type: string,  required: true, doc: "项目编号"}
+      project_name:  {type: string,  doc: "项目名称"}
+      open_blockers: {type: integer, doc: "未解决的阻塞问题数"}
+
+  FeatureRequest:
+    owner: rnd
+    has:
+      request_id:  {type: string,  required: true, doc: "需求编号"}
+      customer_id: {type: string,  doc: "哪个客户提的"}
+      project_id:  {type: string,  doc: "排进了哪个项目"}
+      priority:    {type: integer, doc: "优先级 1-5"}
+      status:      {type: string,  doc: "待评估 / 已排期 / 已拒绝 / 已上线"}
+
+  # ── marketing：市场部 ──
+  Marketer:
+    owner: marketing
+    is: Role
+  MarketingManager:
+    owner: marketing
+    is: Role
+
+  Campaign:
+    owner: marketing
+    has:
+      campaign_id: {type: string, required: true, doc: "活动编号"}
+      channel:     {type: string, doc: "渠道：展会 / 广告 / 邮件"}
+      budget:      {type: double, doc: "预算"}
+      status:      {type: string, doc: "策划中 / 进行中 / 已结束"}
+
+  Lead:
+    owner: marketing
+    has:
+      lead_id:     {type: string,  required: true, doc: "线索编号"}
+      campaign_id: {type: string,  doc: "来自哪个活动"}
+      customer_id: {type: string,  doc: "转化后对应的客户；未转化为空"}
+      lead_score:  {type: integer, doc: "线索评分 0-100"}
+      consent:     {type: integer, doc: "是否同意接收营销信息：1 同意 / 0 不同意"}
+
+# ═════════════════════ 关系 + 动作 ═════════════════════
+verbs:
+
+  # ── org：骨架关系 ──
+  - sig:   "works_in(subject: Employee, object: Department)"
+    owner: org
+    via:   dept_id
+    each:  many_to_one
+
+  - sig:   "role_of(subject: Role, object: Department)"
+    owner: org
+    via:   dept_id
+    each:  many_to_one
+
+  # ── 跨部门关系（这几条把三个部门连起来，由组织管理员维护） ──
+  - sig:   "converted_to(subject: Lead, object: Customer)"
+    owner: org
+    via:   customer_id
+    each:  many_to_one
+
+  - sig:   "signed_with(subject: Contract, object: Customer)"
+    owner: org
+    via:   customer_id
+    each:  many_to_one
+
+  - sig:   "requested_by(subject: FeatureRequest, object: Customer)"
+    owner: org
+    via:   customer_id
+    each:  many_to_one
+
+  # ── marketing ──
+  - sig:   "generated_by(subject: Lead, object: Campaign)"
+    owner: marketing
+    via:   campaign_id
+    each:  many_to_one
+
+  - sig:    "launch_campaign(subject: MarketingManager, object: Campaign)"
+    owner:  marketing
+    act:    factual
+    guard:  "budget <= 50000"
+    effect: "活动状态变为「进行中」；预算超过 5 万不能由市场经理自己启动"
+
+  - sig:    "send_outreach(subject: Marketer, object: Lead)"
+    owner:  marketing
+    act:    communicative
+    effect: "给线索发营销信息，留下发送记录"
+
+  # 交接：市场把线索交给销售。线索是市场的对象，所以门槛（多少分才能交）由市场定
+  - sig:    "hand_over_lead(subject: Marketer, object: Lead)"
+    owner:  marketing
+    act:    communicative
+    guard:  "lead_score >= 60"
+    effect: "线索进入销售的跟进队列"
+
+  # ── sales ──
+  - sig:    "convert_lead(subject: SalesRep, object: Lead)"
+    owner:  sales
+    act:    factual
+    effect: "新建或关联一个客户，线索的 customer_id 被填上"
+
+  - sig:    "offer_discount(subject: SalesRep, object: Contract)"
+    owner:  sales
+    act:    communicative
+    guard:  "discount_pct <= 15"
+    effect: "向客户报出折扣；超过 15% 要销售经理来"
+
+  - sig:    "approve_discount(subject: SalesManager, object: Contract)"
+    owner:  sales
+    act:    institutional
+    guard:  "discount_pct <= 30"
+    effect: "批准折扣，合同状态变为「待签署」"
+
+  - sig:    "sign_contract(subject: SalesManager, object: Contract, complement: Customer)"
+    owner:  sales
+    act:    institutional
+    effect: "合同状态变为「已签署」"
+
+  # ── rnd ──
+  - sig:   "planned_in(subject: FeatureRequest, object: Project)"
+    owner: rnd
+    via:   project_id
+    each:  many_to_one
+
+  # 销售能提需求，但「需求」是研发的对象，所以这条动作归研发管
+  - sig:    "submit_request(subject: SalesRep, object: FeatureRequest)"
+    owner:  rnd
+    act:    communicative
+    effect: "新建需求，状态为「待评估」"
+
+  - sig:    "schedule_request(subject: TechLead, object: FeatureRequest)"
+    owner:  rnd
+    act:    institutional
+    guard:  "priority >= 3"
+    effect: "需求排进项目，状态变为「已排期」"
+
+  - sig:    "ship_release(subject: TechLead, object: Project)"
+    owner:  rnd
+    act:    factual
+    guard:  "open_blockers <= 0"
+    effect: "发布上线，相关需求状态变为「已上线」"
+
+# ═════════════════════ 规则红线 ═════════════════════
+predicates:
+  - "no_consent(l)  := consent <= 0"
+  - "poor_credit(c) := credit_score < 60"
+
+norms:
+
+  # 全组织红线：组织管理员定，部门不能放松
+  - rule:  "Forbidden(send_outreach(m, l)) when no_consent(l)"
+    owner: org
+    name:  NoOutreachWithoutConsent
+    why:   "个人信息保护法：没有同意，不能发营销信息。"
+
+  - rule:  "Forbidden(sign_contract(s, k)) when poor_credit(c)"
+    owner: org
+    name:  NoContractWithPoorCredit
+    why:   "信用分低于 60 的客户不签合同，要先走财务评估。"
+
+  # 部门自己的规则：部门负责人定
+  - rule:  "Forbidden(hand_over_lead(m, l)) when no_consent(l)"
+    owner: marketing
+    name:  NoHandoverWithoutConsent
+    why:   "没同意联系的线索不交给销售，免得销售打电话被投诉。"
