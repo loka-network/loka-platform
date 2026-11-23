@@ -217,6 +217,7 @@ def _parse_departments(block: Any) -> dict[str, Department]:
             name=str(body.get("name", "")),
             head=body.get("head"),
             roles=tuple((str(k), str(v or "")) for k, v in roles.items()),
+            description=str(body.get("description") or ""),
         )
     return out
 

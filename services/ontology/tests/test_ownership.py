@@ -204,3 +204,16 @@ def test_an_action_always_forbidden_is_a_red_line_not_something_the_role_may_do(
     assert [a["action"] for a in card["may_do"]] == ["DraftMessage"]
     assert [(n["name"], n["action"]) for n in card["red_lines"]] == [
         ("AskBeforeSending", "SendMessage")]
+
+
+def test_a_rule_says_who_takes_it_shared_or_not_and_whether_it_can_be_handed_over() -> None:
+    text = _SHARED.replace('why: "要先问你"', 'why: "不能直接发出去，要先问你（可放权）"')
+    [line] = role_contract(load_ontology_str(text), "Salesperson")["red_lines"]
+    assert (line["shared"], line["handling"], line["delegable"]) == (True, "ask_first", True)
+
+
+def test_a_department_description_survives_a_round_trip() -> None:
+    text = _SHARED.replace('    head: Salesperson\n',
+                           '    head: Salesperson\n    description: "销售岗找客户"\n')
+    again = load_ontology_str(to_verb_syntax(load_ontology_str(text)))
+    assert role_contract(again, "Salesperson")["description"] == "销售岗找客户"

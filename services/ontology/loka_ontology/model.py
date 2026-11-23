@@ -206,6 +206,7 @@ class Department:
     name: str = ""
     head: str | None = None
     roles: tuple[tuple[str, str], ...] = ()
+    description: str = ""  # one line on what the department's roles are for
 
 
 @dataclass

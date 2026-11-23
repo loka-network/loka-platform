@@ -228,10 +228,14 @@ def role_contract(onto: Ontology, role: str) -> dict[str, Any]:
             "when": n.when,
             "why": n.rationale,
             "owner": n.owner,
+            "shared": n.owner == ORG_OWNER,
+            **_handling(n.rationale or ""),
         }
         for n in onto.norms
         if n.action in names
     ]
+    for e in allowed:
+        e["shared"] = e["owner"] == ORG_OWNER
     dept = next(
         (d for d in onto.departments.values() if role in {r for r, _ in d.roles}), None
     )
@@ -288,6 +292,7 @@ def role_contract(onto: Ontology, role: str) -> dict[str, Any]:
         "department": dept.code if dept else None,
         "department_name": dept.name if dept else None,
         "head_role": dept.head if dept else None,
+        "description": dept.description if dept else "",
         "version": onto.version,
         "may_do": allowed,
         "may_not_do": others,
@@ -300,3 +305,20 @@ def role_contract(onto: Ontology, role: str) -> dict[str, Any]:
 
 
 _ACT_LABEL = {"factual": "执行", "communicative": "沟通", "institutional": "审批"}
+
+
+def _handling(why: str) -> dict[str, Any]:
+    """Who takes a forbidden thing instead, read off the rule's own sentence.
+
+    Rules are written the way the people who own them write them: "…，要先问你（可放权）",
+    "…，交给你", and anything saying neither is never done. Reading the sentence keeps that
+    one wording the only place the handling is stated.
+    """
+    if "交给你" in why:
+        handling = "hand_over"
+    elif "先问你" in why:
+        handling = "ask_first"
+    else:
+        handling = "never"
+    return {"handling": handling,
+            "delegable": "可放权" in why and "不可放权" not in why}

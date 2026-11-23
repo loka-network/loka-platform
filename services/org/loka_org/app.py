@@ -307,18 +307,22 @@ def create_app(
                         "department": d.code,
                         "department_name": d.name,
                         "head_person": (holders[0]["label"] or "unnamed") if holders else None,
+                        "description": card["description"],
                         "may_do": [
                             {"action": a["action"], "act_label": a["act_label"],
-                             "guard": a["guard"], "effect": a["effect"]}
+                             "guard": a["guard"], "effect": a["effect"],
+                             "shared": a["shared"]}
                             for a in card["may_do"]
                         ],
                         "red_lines": [
                             {"name": n["name"], "action": n["action"], "when": n["when"],
-                             "why": n["why"]}
+                             "why": n["why"], "shared": n["shared"],
+                             "handling": n["handling"], "delegable": n["delegable"]}
                             for n in card["red_lines"]
                         ],
                         "obligations": [
-                            {"name": n["name"], "when": n["when"], "why": n["why"]}
+                            {"name": n["name"], "when": n["when"], "why": n["why"],
+                             "shared": n["shared"]}
                             for n in card["obligations"]
                         ],
                     })

@@ -327,6 +327,8 @@ def to_verb_syntax(onto: Ontology) -> str:
                 lines.append(f"    name: {_quote(d.name)}")
             if d.head:
                 lines.append(f"    head: {d.head}")
+            if d.description:
+                lines.append(f"    description: {_quote(d.description)}")
             if d.roles:
                 lines.append("    roles:")
                 for role, label in d.roles:
