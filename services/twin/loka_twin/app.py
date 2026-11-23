@@ -45,6 +45,7 @@ from . import (
 from . import judge as judging
 from . import profile as profiling
 from .observers import git_observer
+from . import connectors
 from . import text as text_module
 from .store import Store, build_store
 from .text import t
@@ -739,7 +740,145 @@ def set_grant(twin_id: str, body: Grant) -> dict[str, Any]:
         # cannot open `move_money` by naming it, because naming it is all it would take.
         raise HTTPException(400, f"unknown scope: {body.scope}")
     _store.set_grant(twin_id, body.scope, body.granted)
+    if not body.granted:
+        # Closing a scope also forgets how to reach it: a revoked source is not fetched again.
+        connectors.drop(twin_id, body.scope)
     return list_grants(twin_id)
+
+
+class Connect(BaseModel):
+    """What the person pasted on a source's connect screen. Which fields matter depends on
+    the source: a token for GitHub, an address and app password for mail, a link for a
+    calendar. Held in memory only -- see connectors.py."""
+
+    scope: str
+    token: str | None = Field(default=None, max_length=400)
+    provider: str | None = Field(default=None, max_length=20)
+    host: str | None = Field(default=None, max_length=120)
+    user: str | None = Field(default=None, max_length=200)
+    password: str | None = Field(default=None, max_length=200)
+    url: str | None = Field(default=None, max_length=1000)
+
+
+def _fetcher(scope: str, config: dict[str, Any]) -> Callable[[], dict[str, Any]]:
+    if scope == "git":
+        return lambda: connectors.github_fetch(config["token"])
+    if scope == "mail":
+        return lambda: connectors.mail_fetch(config["provider"], config.get("host"),
+                                             config["user"], config["password"])
+    if scope == "calendar":
+        return lambda: connectors.calendar_fetch(config["url"])
+    raise HTTPException(400, t("connectors.cannot_connect", scope=scope))
+
+
+def _sync(twin_id: str, scope: str, job: dict[str, Any]) -> None:
+    """Fetch from a connected source and learn from it, like anything handed over."""
+    h = connectors.held(twin_id, scope)
+    if h is None:
+        job.update(status="failed", error=t("connectors.not_connected"))
+        job["finished_at"] = _now()
+        return
+    fetch = _fetcher(scope, h["config"])
+    count = {"items": 0}
+
+    def read() -> tuple[str, str, str, str, dict[str, Any]]:
+        doc = fetch()
+        count["items"] = sum(int(v) for k, v in doc["features"].items()
+                             if k in ("repos", "messages", "ahead", "past")
+                             and isinstance(v, int))
+        return _from_doc(doc, f"read_{doc['kind']}")
+
+    _learn(twin_id, job, read, job["name"])
+    if job["status"] == "done":
+        connectors.mark_synced(twin_id, scope, count["items"])
+
+
+@app.post("/v1/twins/{twin_id}/connect")
+def connect_source(twin_id: str, body: Connect, background: BackgroundTasks) -> dict[str, Any]:
+    """Check the credential at once (a wrong token is said now, not in a background job),
+    hold it, open the scope, and start the first fetch."""
+    _twin_or_404(twin_id)
+    scope = body.scope
+    try:
+        if scope == "git":
+            if not body.token:
+                raise connectors.ConnectError(t("connectors.need_token"))
+            config = {"method": "token", "token": body.token.strip()}
+            account = "GitHub · " + connectors.github_check(config["token"])
+        elif scope == "mail":
+            if not (body.user and body.password and body.provider):
+                raise connectors.ConnectError(t("connectors.need_mail"))
+            config = {"method": "imap", "provider": body.provider, "host": body.host,
+                      "user": body.user, "password": body.password}
+            account = connectors.mail_check(body.provider, body.host, body.user, body.password)
+        elif scope == "calendar":
+            if not body.url:
+                raise connectors.ConnectError(t("connectors.need_url"))
+            config = {"method": "ical", "url": body.url}
+            connectors.calendar_fetch(body.url)        # the link has to be a calendar at all
+            account = "iCal"
+        else:
+            raise HTTPException(400, t("connectors.cannot_connect", scope=scope))
+    except connectors.ConnectError as exc:
+        raise HTTPException(422, str(exc)) from None
+    connectors.hold(twin_id, scope, config, account)
+    _store.set_grant(twin_id, scope, True)
+    job = _new_job(twin_id, account, kind="sync")
+    background.add_task(_sync, twin_id, scope, job)
+    return {**list_grants(twin_id), "job": job}
+
+
+@app.post("/v1/twins/{twin_id}/connect/{scope}/sync")
+def sync_source(twin_id: str, scope: str, background: BackgroundTasks) -> dict[str, Any]:
+    """Fetch again now."""
+    _twin_or_404(twin_id)
+    h = connectors.held(twin_id, scope)
+    if h is None:
+        raise HTTPException(409, t("connectors.not_connected"))
+    job = _new_job(twin_id, h["account"], kind="sync")
+    background.add_task(_sync, twin_id, scope, job)
+    return {**list_grants(twin_id), "job": job}
+
+
+@app.delete("/v1/twins/{twin_id}/connect/{scope}")
+def disconnect_source(twin_id: str, scope: str) -> dict[str, Any]:
+    """Forget the credential and close the scope. What was already learned stays, and can be
+    corrected or deleted on the sea like anything else."""
+    _twin_or_404(twin_id)
+    connectors.drop(twin_id, scope)
+    _store.set_grant(twin_id, scope, False)
+    return list_grants(twin_id)
+
+
+class UploadFile(BaseModel):
+    name: str = Field(max_length=300)
+    text: str = Field(max_length=2_000_000)
+
+
+class Upload(BaseModel):
+    """Files the browser read from a folder or a file the person picked. Their computer is
+    not this server's disk, so the page reads them and sends the text."""
+
+    scope: str
+    name: str = Field(max_length=200)
+    files: list[UploadFile] = Field(max_length=200)
+
+
+@app.post("/v1/twins/{twin_id}/upload")
+def upload_files(twin_id: str, body: Upload, background: BackgroundTasks) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    if body.scope not in ("docs", "work_dir", "chat", "mail"):
+        raise HTTPException(400, t("connectors.cannot_upload", scope=body.scope))
+    try:
+        doc = connectors.files_doc(body.scope, body.name,
+                                   [{"name": f.name, "text": f.text} for f in body.files])
+    except (connectors.ConnectError, readers.NotReadable) as exc:
+        raise HTTPException(422, str(exc)) from None
+    _store.set_grant(twin_id, body.scope, True)
+    job = _new_job(twin_id, body.name, kind="sync")
+    background.add_task(_learn, twin_id, job,
+                        lambda: _from_doc(doc, f"read_{doc['kind']}"), body.name)
+    return {**list_grants(twin_id), "job": job}
 
 
 #: Which scopes something actually reads today, and what reads them. A grant screen that
@@ -747,7 +886,8 @@ def set_grant(twin_id: str, body: Grant) -> dict[str, Any]:
 #: for, so the list is reported to the caller and shown rather than assumed. Add an entry
 #: here only when the observer exists and posts contexts; the screen reads this, not a plan.
 OBSERVERS: dict[str, str] = {
-    "git": "git_observer", "mail": "file_reader", "chat": "file_reader", "docs": "file_reader",
+    "git": "github", "mail": "imap", "chat": "file_upload", "docs": "folder_upload",
+    "calendar": "ical", "work_dir": "folder_upload",
 }
 
 
@@ -775,6 +915,9 @@ def list_grants(twin_id: str) -> dict[str, Any]:
                     and not (rows.get(item["id"]) or {}).get("revoked_at")
                 ),
                 "observer": OBSERVERS.get(item["id"]),
+                # Live connections only: what it is connected as and when it last fetched.
+                # Never the credential.
+                "connection": connectors.status(twin_id, item["id"]),
             }
             for item in profiling.MAY_REQUEST
         ],
@@ -1190,21 +1333,34 @@ def _check_readable(source: str) -> None:
 
 def _study(twin_id: str, source: str, job: dict[str, Any]) -> None:
     """The reading itself: read, learn what it says about them, judge it, keep it."""
-    try:
-        twin = _twin_or_404(twin_id)
+    def read() -> tuple[str, str, str, str, dict[str, Any]]:
         path = os.path.expanduser(source)
         if not _looks_like_url(source) and readers.can_read(path):
             doc = readers.read(path)
-            scope, kind, trigger = doc["scope"], doc["kind"], f"read_{doc['kind']}"
-            state_text, excerpt = doc["state_text"], doc["excerpt"]
-            features = {**doc["features"], "kind": kind, "title": doc["title"],
-                        "meta": doc["meta"], "excerpt": excerpt}
-        else:
-            summary = (git_observer.summarise_remote(source) if _looks_like_url(source)
-                       else git_observer.summarise(path))
-            scope, kind, trigger = "git", "git", "git_scan"
-            state_text = excerpt = summary["state_text"]
-            features = {**summary["features"], "kind": "git", "title": source, "meta": ""}
+            return _from_doc(doc, f"read_{doc['kind']}")
+        summary = (git_observer.summarise_remote(source) if _looks_like_url(source)
+                   else git_observer.summarise(path))
+        return ("git", "git", "git_scan", summary["state_text"],
+                {**summary["features"], "kind": "git", "title": source, "meta": "",
+                 "excerpt": summary["state_text"]})
+
+    _learn(twin_id, job, read, source)
+
+
+def _from_doc(doc: dict[str, Any], trigger: str) -> tuple[str, str, str, str, dict[str, Any]]:
+    """A reader's or connector's document as (scope, kind, trigger, state_text, features)."""
+    return (doc["scope"], doc["kind"], trigger, doc["state_text"],
+            {**doc["features"], "kind": doc["kind"], "title": doc["title"],
+             "meta": doc["meta"], "excerpt": doc["excerpt"]})
+
+
+def _learn(twin_id: str, job: dict[str, Any],
+           read: Callable[[], tuple[str, str, str, str, dict[str, Any]]], source: str) -> None:
+    """Read (whatever ``read`` does), learn what it says about them, judge it, keep it."""
+    try:
+        twin = _twin_or_404(twin_id)
+        scope, kind, trigger, state_text, features = read()
+        excerpt = features["excerpt"]
 
         # Handing it over opens the scope, recorded like any grant, so the authorisation
         # screen agrees with what the twin can plainly see.
@@ -1230,7 +1386,7 @@ def _study(twin_id: str, source: str, job: dict[str, Any]) -> None:
         if not judged.get("spoke"):
             _note(twin_id, t("material.done", name=job["name"], count=len(learned))
                   if learned else t("material.done_nothing", name=job["name"]), job)
-    except (readers.NotReadable, git_observer.NotARepository) as exc:
+    except (readers.NotReadable, git_observer.NotARepository, connectors.ConnectError) as exc:
         job.update(status="failed", error=str(exc))
     except HTTPException as exc:
         job.update(status="failed", error=str(exc.detail))

@@ -1,0 +1,396 @@
+"""Connecting a source so the twin fetches from it itself, instead of being handed a file.
+
+Each connector turns what the person pasted in on the connect screen -- a GitHub token, a mail
+app password, a calendar's private iCal link -- into the same document the file readers make
+(``scope, kind, title, meta, excerpt, state_text, features``), so everything after it (learning,
+the sea, the preview desk) is unchanged.
+
+No OAuth app is needed for any of them: each provider lets a person mint a read-only credential
+in their own settings, and the connect screen walks them through where. That is slower for the
+person than a "Sign in with Google" button and much faster to ship; an OAuth connector can
+produce the same document later without anything downstream changing.
+
+Credentials are held in this process only (``_held``). They are never written to the database
+or a log: a restart forgets them and the screen asks to connect again. What is kept is the fact
+of the connection -- the grant row -- and what was read through it, as contexts.
+"""
+
+from __future__ import annotations
+
+import email
+import imaplib
+import ipaddress
+import re
+import socket
+from datetime import date, datetime, timedelta, timezone
+from email import policy
+from typing import Any
+
+import httpx
+
+from . import readers
+from .search import Unsafe, check_url
+from .text import t
+
+#: How much of everything fetched is kept as the excerpt the preview desk shows and the model
+#: learns from. The same cap the file readers use.
+EXCERPT_CHARS = readers.EXCERPT_CHARS
+TIMEOUT = 20.0
+
+
+class ConnectError(RuntimeError):
+    """Something the person can fix: a wrong token, IMAP not turned on. Said to them as is."""
+
+
+# ══════════════════════════════════════ held credentials ═════════════════════════════════
+
+#: (twin_id, scope) -> {"config": what they pasted, "account": who it is, "synced_at": ...}
+_held: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def hold(twin_id: str, scope: str, config: dict[str, Any], account: str) -> None:
+    _held[(twin_id, scope)] = {"config": config, "account": account, "synced_at": None,
+                               "items": 0}
+
+
+def held(twin_id: str, scope: str) -> dict[str, Any] | None:
+    return _held.get((twin_id, scope))
+
+
+def drop(twin_id: str, scope: str) -> None:
+    _held.pop((twin_id, scope), None)
+
+
+def status(twin_id: str, scope: str) -> dict[str, Any] | None:
+    """What the screen may show about a connection: never the credential itself."""
+    h = _held.get((twin_id, scope))
+    if h is None:
+        return None
+    return {"account": h["account"], "synced_at": h["synced_at"], "items": h["items"],
+            "method": h["config"].get("method")}
+
+
+def mark_synced(twin_id: str, scope: str, items: int) -> None:
+    h = _held.get((twin_id, scope))
+    if h is not None:
+        h["synced_at"] = datetime.now(timezone.utc).isoformat()
+        h["items"] = items
+
+
+# ══════════════════════════════════════════ GitHub ═══════════════════════════════════════
+
+GITHUB = "https://api.github.com"
+REPOS = 8
+COMMITS = 5
+
+
+def _gh(client: httpx.Client, path: str, **params: Any) -> Any:
+    r = client.get(f"{GITHUB}{path}", params=params)
+    if r.status_code == 401:
+        raise ConnectError(t("connectors.gh_bad_token"))
+    if r.status_code == 403:
+        raise ConnectError(t("connectors.gh_forbidden"))
+    r.raise_for_status()
+    return r.json()
+
+
+def github_check(token: str) -> str:
+    """Who the token belongs to. Raises ConnectError if it does not work."""
+    with _gh_client(token) as client:
+        return str(_gh(client, "/user").get("login") or "")
+
+
+def _gh_client(token: str) -> httpx.Client:
+    return httpx.Client(timeout=TIMEOUT, headers={
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "loka-twin",
+    })
+
+
+def github_fetch(token: str) -> dict[str, Any]:
+    """Their most recently pushed repositories: what each is, and what they did in it lately."""
+    with _gh_client(token) as client:
+        login = str(_gh(client, "/user").get("login") or "")
+        repos = _gh(client, "/user/repos", sort="pushed", per_page=REPOS,
+                    affiliation="owner,collaborator,organization_member")
+        blocks, langs, commits_seen = [], set(), 0
+        for repo in repos[:REPOS]:
+            full = repo["full_name"]
+            lang = repo.get("language")
+            if lang:
+                langs.add(lang)
+            head = f"## {full}" + (f"（{lang}）" if lang else "")
+            lines = [head]
+            if repo.get("description"):
+                lines.append(repo["description"])
+            pushed = (repo.get("pushed_at") or "")[:10]
+            if pushed:
+                lines.append(t("connectors.gh_pushed", day=pushed))
+            try:
+                mine = _gh(client, f"/repos/{full}/commits", author=login, per_page=COMMITS)
+            except (ConnectError, httpx.HTTPError):
+                mine = []
+            for c in mine[:COMMITS]:
+                msg = (c.get("commit", {}).get("message") or "").splitlines()[0][:120]
+                day = (c.get("commit", {}).get("author", {}).get("date") or "")[:10]
+                if msg:
+                    lines.append(f"- {day} {msg}")
+                    commits_seen += 1
+            try:
+                r = client.get(f"{GITHUB}/repos/{full}/readme",
+                               headers={"Accept": "application/vnd.github.raw"})
+                if r.status_code == 200:
+                    lines.append("README：" + re.sub(r"\s+", " ", r.text)[:400])
+            except httpx.HTTPError:
+                pass
+            blocks.append("\n".join(lines))
+    excerpt = "\n\n".join(blocks)[:EXCERPT_CHARS]
+    if not excerpt:
+        raise ConnectError(t("connectors.gh_no_repos"))
+    return {
+        "scope": "git", "kind": "git",
+        "title": f"GitHub · {login}",
+        "meta": t("connectors.gh_meta", repos=len(repos), commits=commits_seen),
+        "excerpt": excerpt,
+        "state_text": t("connectors.gh_state", login=login, excerpt=excerpt[:2000]),
+        "features": {"repos": len(repos), "commits": commits_seen,
+                     "languages": sorted(langs)},
+        "account": login,
+    }
+
+
+# ════════════════════════════════════════════ mail ═══════════════════════════════════════
+
+#: Providers whose IMAP host the screen offers. A custom host is allowed but must be public.
+IMAP_HOSTS = {
+    "gmail": "imap.gmail.com",
+    "qq": "imap.qq.com",
+    "163": "imap.163.com",
+    "126": "imap.126.com",
+    "icloud": "imap.mail.me.com",
+    "feishu": "imap.feishu.cn",
+}
+MAILS = 30
+
+
+def _imap_host(provider: str, host: str | None) -> str:
+    if provider in IMAP_HOSTS:
+        return IMAP_HOSTS[provider]
+    host = (host or "").strip()
+    if not host or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+        raise ConnectError(t("connectors.imap_bad_host"))
+    try:
+        infos = socket.getaddrinfo(host, 993, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise ConnectError(t("connectors.imap_no_host")) from exc
+    for info in infos:
+        if not ipaddress.ip_address(info[4][0]).is_global:
+            raise ConnectError(t("connectors.imap_private"))
+    return host
+
+
+def _imap_login(provider: str, host: str | None, user: str, password: str) -> imaplib.IMAP4_SSL:
+    server = _imap_host(provider, host)
+    try:
+        box = imaplib.IMAP4_SSL(server, 993, timeout=TIMEOUT)
+    except OSError as exc:
+        raise ConnectError(t("connectors.imap_unreachable", server=server)) from exc
+    try:
+        box.login(user.strip(), password.replace(" ", ""))
+    except imaplib.IMAP4.error as exc:
+        raise ConnectError(t("connectors.imap_login")) from exc
+    if provider == "163" or provider == "126":
+        # NetEase refuses SELECT from a client that has not said who it is.
+        try:
+            imaplib.Commands["ID"] = ("AUTH", "SELECTED")
+            box._simple_command("ID", '("name" "loka" "version" "1.0")')
+        except Exception:
+            pass
+    return box
+
+
+def mail_check(provider: str, host: str | None, user: str, password: str) -> str:
+    box = _imap_login(provider, host, user, password)
+    try:
+        box.logout()
+    except Exception:
+        pass
+    return user.strip()
+
+
+def mail_fetch(provider: str, host: str | None, user: str, password: str) -> dict[str, Any]:
+    """The most recent mail in the inbox, read-only, through the same filters as an export."""
+    box = _imap_login(provider, host, user, password)
+    try:
+        ok, _ = box.select("INBOX", readonly=True)
+        if ok != "OK":
+            raise ConnectError(t("connectors.imap_no_inbox"))
+        ok, data = box.search(None, "ALL")
+        ids = (data[0] or b"").split()[-MAILS:] if ok == "OK" else []
+        messages = []
+        for mid in ids:
+            ok, parts = box.fetch(mid, "(BODY.PEEK[])")
+            if ok != "OK" or not parts or not isinstance(parts[0], tuple):
+                continue
+            messages.append(email.message_from_bytes(parts[0][1], policy=policy.default))
+    finally:
+        try:
+            box.logout()
+        except Exception:
+            pass
+    if not messages:
+        raise ConnectError(t("connectors.imap_empty"))
+    doc = readers._mail(messages, t("connectors.mail_name", user=user.strip()))
+    doc["account"] = user.strip()
+    return doc
+
+
+# ══════════════════════════════════════════ calendar ═════════════════════════════════════
+
+PAST_DAYS = 14
+AHEAD_DAYS = 30
+
+
+def _ics_url(url: str) -> str:
+    url = url.strip()
+    if url.startswith("webcal://"):
+        url = "https://" + url[len("webcal://"):]
+    try:
+        check_url(url)
+    except Unsafe as exc:
+        raise ConnectError(t("connectors.ics_bad_url")) from exc
+    return url
+
+
+def _unfold(text: str) -> list[str]:
+    out: list[str] = []
+    for line in text.splitlines():
+        if line[:1] in (" ", "\t") and out:
+            out[-1] += line[1:]
+        else:
+            out.append(line)
+    return out
+
+
+def _when(value: str) -> datetime | None:
+    value = value.strip()
+    for fmt in ("%Y%m%dT%H%M%SZ", "%Y%m%dT%H%M%S", "%Y%m%d"):
+        try:
+            moment = datetime.strptime(value, fmt)
+        except ValueError:
+            continue
+        return moment.replace(tzinfo=timezone.utc) if fmt.endswith("Z") else moment
+    return None
+
+
+def _events(text: str) -> list[dict[str, Any]]:
+    events, cur = [], None
+    for line in _unfold(text):
+        if line == "BEGIN:VEVENT":
+            cur = {}
+        elif line == "END:VEVENT" and cur is not None:
+            events.append(cur)
+            cur = None
+        elif cur is not None and ":" in line:
+            key, value = line.split(":", 1)
+            name = key.split(";", 1)[0].upper()
+            if name in ("SUMMARY", "LOCATION", "DTSTART", "RRULE"):
+                cur[name] = value.replace("\\,", ",").replace("\\n", " ").strip()
+    return events
+
+
+def calendar_fetch(url: str) -> dict[str, Any]:
+    """Two weeks back and a month ahead: what they did and what they have coming."""
+    url = _ics_url(url)
+    try:
+        r = httpx.get(url, timeout=TIMEOUT, follow_redirects=False,
+                      headers={"User-Agent": "loka-twin"})
+    except httpx.HTTPError as exc:
+        raise ConnectError(t("connectors.ics_unreachable")) from exc
+    if r.status_code != 200 or "BEGIN:VCALENDAR" not in r.text:
+        raise ConnectError(t("connectors.ics_not_calendar"))
+    today = date.today()
+    lo, hi = today - timedelta(days=PAST_DAYS), today + timedelta(days=AHEAD_DAYS)
+    rows, recurring = [], []
+    for ev in _events(r.text):
+        when = _when(ev.get("DTSTART", ""))
+        title = ev.get("SUMMARY") or t("connectors.ics_untitled")
+        if ev.get("RRULE"):
+            recurring.append(title)
+            continue
+        if when is None or not (lo <= when.date() <= hi):
+            continue
+        rows.append((when, title, ev.get("LOCATION") or ""))
+    rows.sort(key=lambda x: x[0].replace(tzinfo=None))
+    past = [x for x in rows if x[0].date() < today]
+    ahead = [x for x in rows if x[0].date() >= today]
+
+    def fmt(x: tuple[datetime, str, str]) -> str:
+        stamp = x[0].strftime("%m-%d %H:%M") if (x[0].hour or x[0].minute) \
+            else x[0].strftime("%m-%d")
+        return f"- {stamp} {x[1]}" + (f"（{x[2]}）" if x[2] else "")
+
+    parts = []
+    if ahead:
+        parts.append(t("connectors.ics_ahead") + "\n" + "\n".join(fmt(x) for x in ahead[:40]))
+    if past:
+        parts.append(t("connectors.ics_past") + "\n" + "\n".join(fmt(x) for x in past[-30:]))
+    if recurring:
+        parts.append(t("connectors.ics_recurring") + "、".join(dict.fromkeys(recurring[:15])))
+    excerpt = "\n\n".join(parts)[:EXCERPT_CHARS]
+    if not excerpt:
+        raise ConnectError(t("connectors.ics_empty"))
+    return {
+        "scope": "calendar", "kind": "calendar",
+        "title": t("connectors.ics_title"),
+        "meta": t("connectors.ics_meta", ahead=len(ahead), past=len(past)),
+        "excerpt": excerpt,
+        "state_text": t("connectors.ics_state", excerpt=excerpt[:2000]),
+        "features": {"ahead": len(ahead), "past": len(past), "recurring": len(recurring)},
+        "account": "iCal",
+    }
+
+
+# ═══════════════════════════════════════ folder / files ══════════════════════════════════
+
+UPLOAD_KINDS = (".md", ".markdown", ".txt", ".json", ".eml", ".mbox")
+MAX_FILES = 40
+
+
+def files_doc(scope: str, name: str, files: list[dict[str, str]]) -> dict[str, Any]:
+    """Files the browser read from a folder (or one exported file) they picked.
+
+    A single export -- a Telegram result.json, a chat .txt, an .eml or .mbox -- goes through the
+    file readers exactly as if it had been pasted as a path. Several notes become one document,
+    each under its own path.
+    """
+    files = [f for f in files if str(f.get("name", "")).lower().endswith(UPLOAD_KINDS)
+             and str(f.get("text", "")).strip()][:MAX_FILES]
+    if not files:
+        raise ConnectError(t("connectors.files_none"))
+    if len(files) == 1 and files[0]["name"].lower().endswith((".json", ".eml", ".mbox", ".txt")):
+        import os
+        import tempfile
+
+        suffix = os.path.splitext(files[0]["name"])[1]
+        with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(files[0]["text"])
+            path = fh.name
+        try:
+            doc = readers.read(path)
+        finally:
+            os.unlink(path)
+        doc["title"] = files[0]["name"]
+        if scope in ("docs", "work_dir") and doc["kind"] == "docs":
+            doc["scope"] = scope
+        return doc
+    body = "\n\n".join(f"## {f['name']}\n{f['text'].strip()}" for f in files)
+    doc = readers._doc(body, name)
+    doc["scope"] = scope
+    doc["title"] = name
+    doc["meta"] = t("connectors.files_meta", count=len(files))
+    doc["features"] = {**doc.get("features", {}), "files": len(files)}
+    return doc

@@ -134,42 +134,42 @@
       {
         "id": "mail",
         "label": "邮箱",
-        "via": "导出的 .eml / .mbox",
+        "via": "QQ / 163 / Gmail / iCloud 等 · 授权码连接，也可上传 .eml / .mbox",
         "why": "它要知道谁在找你、你答应了什么",
-        "will": "你导出给它的邮件：发件人、主题、正文",
-        "wont": "验证码、账单、银行邮件；附件和图片"
+        "will": "收件箱最近 30 封邮件：发件人、主题、正文",
+        "wont": "验证码、账单、银行邮件；附件和图片；不会发信、删信、标已读"
       },
       {
         "id": "chat",
         "label": "聊天记录",
-        "via": "Telegram 导出 · 微信导出的 txt",
+        "via": "上传 Telegram 导出的 result.json · 微信导出的 txt",
         "why": "它要知道你在和谁商量什么",
-        "will": "你导出给它的那几个对话",
-        "wont": "你没导出的人和群；图片和语音"
+        "will": "你上传的那几个对话",
+        "wont": "你没上传的人和群；图片和语音；不读微信本地数据库"
       },
       {
         "id": "calendar",
         "label": "日历",
-        "via": "还没接上",
+        "via": "Google / Outlook / iCloud 日历的 iCal 链接",
         "why": "它要知道你什么时候忙",
-        "will": "什么时候忙、会和谁开",
-        "wont": "会议内容和附件"
+        "will": "最近两周和接下来一个月的日程：时间、标题、地点",
+        "wont": "日程附件；不会新建、修改或删除日程"
       },
       {
         "id": "git",
         "label": "代码仓库",
-        "via": "本机目录 · 公开仓库链接",
+        "via": "GitHub 只读 token · 也可以贴本机目录或公开仓库链接",
         "why": "它要看你做过哪些决定",
-        "will": "提交统计、改了哪些目录、哪些分支没合回来",
-        "wont": "代码内容、提交说明、作者"
+        "will": "最近推送的 8 个仓库：简介、语言、你自己的最近提交说明、README 开头",
+        "wont": "代码文件内容、私钥和配置；不会推送、建 issue 或改任何东西"
       },
       {
         "id": "docs",
         "label": "文档和笔记",
-        "via": ".md / .txt 文件",
+        "via": "选择笔记文件夹（Obsidian、Typora…）",
         "why": "它要知道你在想什么",
-        "will": "你给它的那份文档",
-        "wont": "别的文件"
+        "will": "你选的文件夹里的 .md / .txt（最多 40 个）",
+        "wont": "文件夹以外的文件；图片和二进制文件"
       },
       {
         "id": "reading",
@@ -182,10 +182,10 @@
       {
         "id": "work_dir",
         "label": "工作目录的文件",
-        "via": "还没接上",
+        "via": "选择工作目录",
         "why": "它要看你在改什么",
-        "will": "你指定目录里文件的变化",
-        "wont": "目录以外的东西"
+        "will": "你选的目录里的 .md / .txt 文本",
+        "wont": "目录以外的东西；代码以外的二进制文件"
       }
     ],
     "never": [
@@ -870,7 +870,8 @@
       "docs": "文档",
       "git": "代码仓库",
       "conversation": "今天的聊天",
-      "web": "网上查的"
+      "web": "网上查的",
+      "calendar": "日历"
     },
     "mail": {
       "quote_header": "^(On .+wrote:|在 .+写道[:：]|-{2,}\\s*原始邮件|-{2,}\\s*Original Message)",
@@ -976,5 +977,40 @@
     "done_note": "查完「{topic}」了，记了 {count} 条在预览台。最要紧的一条：{first}",
     "done_note_auto": "我自己去查了查「{topic}」，记了 {count} 条在预览台。比如：{first}",
     "failed_note": "「{topic}」我查了一圈，没找到靠谱的资料。换个说法，我再去试试？"
+  },
+  "connectors": {
+    "gh_bad_token": "GitHub 不认这个 token：可能复制错了，或者已经过期。",
+    "gh_forbidden": "GitHub 拒绝了：token 没有读取仓库的权限，或者请求太频繁。",
+    "gh_pushed": "最近推送：{day}",
+    "gh_no_repos": "这个 GitHub 账号下没有能读到的仓库。",
+    "gh_meta": "{repos} 个仓库 · {commits} 条最近提交",
+    "gh_state": "他的 GitHub（{login}）最近在推的仓库和他自己的提交：\n{excerpt}",
+    "imap_bad_host": "IMAP 服务器地址不对。",
+    "imap_no_host": "找不到这个 IMAP 服务器。",
+    "imap_private": "这个 IMAP 服务器不是公网地址。",
+    "imap_unreachable": "连不上 {server}。",
+    "imap_login": "邮箱登录失败：检查邮箱地址，以及填的是不是授权码 / 应用专用密码（不是登录密码），IMAP 有没有开启。",
+    "imap_no_inbox": "打不开收件箱。",
+    "imap_empty": "收件箱是空的。",
+    "mail_name": "邮箱 · {user}",
+    "ics_bad_url": "日历链接不对：要一个 https 开头的公网 iCal 地址。",
+    "ics_unreachable": "打不开这个日历链接。",
+    "ics_not_calendar": "这个链接返回的不是日历（iCal）内容。",
+    "ics_untitled": "（无标题）",
+    "ics_ahead": "接下来的安排：",
+    "ics_past": "最近两周做过的：",
+    "ics_recurring": "固定的例会 / 重复日程：",
+    "ics_empty": "这个日历在最近两周和接下来一个月里没有日程。",
+    "ics_title": "日历",
+    "ics_meta": "接下来 {ahead} 项 · 最近 {past} 项",
+    "ics_state": "他的日历：\n{excerpt}",
+    "files_none": "这里面没有能读的文件（.md / .txt / .json / .eml / .mbox）。",
+    "files_meta": "{count} 个文件",
+    "cannot_connect": "{scope} 不能这样连接",
+    "not_connected": "还没连接，或者服务重启后需要重新连接。",
+    "need_token": "请填 GitHub token。",
+    "need_mail": "请选择邮箱类型，并填邮箱地址和授权码。",
+    "need_url": "请填日历的 iCal 链接。",
+    "cannot_upload": "{scope} 不能上传文件"
   }
 }

@@ -1175,8 +1175,10 @@ def test_a_grant_screen_is_told_what_actually_reads_each_scope() -> None:
 
     assert [s["granted"] for s in body["may_request"]] == [False] * len(body["may_request"])
     by_id = {s["id"]: s for s in body["may_request"]}
-    assert by_id["git"]["observer"] == "git_observer"      # this one is real
-    assert by_id["calendar"]["observer"] is None           # and this one is not, yet
+    assert by_id["git"]["observer"] == "github"            # these connect for real
+    assert by_id["calendar"]["observer"] == "ical"
+    assert by_id["reading"]["observer"] is None            # and this one is not, yet
+    assert all(s["connection"] is None for s in body["may_request"])
     # Labels, not bare ids: nobody can consent to "git".
     assert all(s["label"] and s["why"] for s in body["may_request"])
     assert {s["id"] for s in body["never"]} == {"reply_messages", "take_orders", "move_money"}
