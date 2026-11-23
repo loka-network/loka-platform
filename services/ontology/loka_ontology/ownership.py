@@ -275,6 +275,13 @@ def role_contract(onto: Ontology, role: str) -> dict[str, Any]:
         for e in others if e["target"] in mine_objects
     ]
 
+    # An action forbidden without a condition is never the agent's to take: it is a red line
+    # (whose reason says who takes it instead — ask first, or hand over), not something the
+    # role "may do". Listing it under both would tell the page it is allowed and forbidden.
+    always_forbidden = {n["action"] for n in norms
+                        if n["status"] == NormStatus.FORBIDDEN.value and not n["when"]}
+    allowed = [e for e in allowed if e["action"] not in always_forbidden]
+
     return {
         "role": role,
         "role_name": role_names.get(role, role),

@@ -72,7 +72,9 @@ def _ancestors(onto: Ontology, name: str) -> list[str]:
             continue
         seen.add(n)
         out.append(n)
-        todo.extend(onto.entities[n].subtype_of)
+        parent = onto.entities[n].subtype_of  # one parent name, not a list
+        if parent:
+            todo.append(parent)
     return out
 
 

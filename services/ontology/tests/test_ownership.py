@@ -156,3 +156,51 @@ def test_role_contract_lists_what_a_role_may_and_may_not_do() -> None:
 
     manager = role_contract(onto, "SalesManager")
     assert any(n["name"] == "NoContractWithPoorCredit" for n in manager["norms"])
+
+
+_SHARED = """
+departments:
+  sales:
+    name: "销售"
+    head: Salesperson
+    roles:
+      Salesperson: "销售"
+entities:
+  Role:
+    owner: org
+    has:
+      role_id: {type: string}
+  Salesperson:
+    owner: sales
+    is: Role
+  Message:
+    owner: org
+    has:
+      message_id: {type: string}
+verbs:
+  - sig: "draft_message(subject: Role, object: Message)"
+    owner: org
+    act: communicative
+  - sig: "send_message(subject: Role, object: Message)"
+    owner: org
+    act: communicative
+norms:
+  - rule: "Forbidden(send_message(s, o))"
+    name: AskBeforeSending
+    owner: org
+    why: "要先问你"
+"""
+
+
+def test_an_action_given_to_every_role_is_allowed_to_each_role() -> None:
+    from loka_ontology import check_action
+
+    onto = load_ontology_str(_SHARED)
+    assert check_action(onto, "Salesperson", "draft_message", {})["verdict"] == "allowed"
+
+
+def test_an_action_always_forbidden_is_a_red_line_not_something_the_role_may_do() -> None:
+    card = role_contract(load_ontology_str(_SHARED), "Salesperson")
+    assert [a["action"] for a in card["may_do"]] == ["DraftMessage"]
+    assert [(n["name"], n["action"]) for n in card["red_lines"]] == [
+        ("AskBeforeSending", "SendMessage")]

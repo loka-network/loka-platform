@@ -313,7 +313,8 @@ def create_app(
                             for a in card["may_do"]
                         ],
                         "red_lines": [
-                            {"name": n["name"], "when": n["when"], "why": n["why"]}
+                            {"name": n["name"], "action": n["action"], "when": n["when"],
+                             "why": n["why"]}
                             for n in card["red_lines"]
                         ],
                         "obligations": [
@@ -633,7 +634,8 @@ def create_app(
         out["published_at"] = row.get("published_at")
         # This version's history, narrowed to entries about this role's department: those its
         # head made, and the administrator's that name something in its section.
-        mine = {dept} | {x["action"] for x in out["may_do"]} | {o["name"] for o in out["objects"]
+        mine = {dept} | {x["action"] for x in out["norms"]} \
+            | {x["action"] for x in out["may_do"]} | {o["name"] for o in out["objects"]
                                                              if o["owner"] == dept}
         out["changes"] = [h for h in row.get("history") or []
                           if dept and (f"({dept})" in h or any(n in h for n in mine))]
