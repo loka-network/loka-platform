@@ -27,6 +27,16 @@ COPY services/twin /app/services/twin
 RUN pip install --no-cache-dir ./libs/loka-schemas ./services/ontology "./services/memory[postgres]" \
     && pip install --no-cache-dir "./services/twin[postgres]"
 
+# Set the build arg to 1 for the optional AivyOS speech worker inside this service.
+ARG LOKA_TWIN_SPEECH_BUILD=0
+RUN if [ "$LOKA_TWIN_SPEECH_BUILD" = "1" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends ffmpeg && \
+      rm -rf /var/lib/apt/lists/* && \
+      pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch torchaudio && \
+      pip install --no-cache-dir "./services/twin[speech]"; \
+    fi
+
+
 # Without LOKA_TWIN_DSN the service runs on an in-memory store — fine for a demo, and it loses
 # everything on restart. A deployment that is meant to keep a record must set it.
 ENV LOKA_TWIN_DSN=""

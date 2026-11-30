@@ -19,6 +19,7 @@ from collections import Counter
 from datetime import datetime
 from typing import Any
 
+from . import behavior
 from . import gaps
 from .decay import retention
 from .embed import cosine
@@ -94,7 +95,7 @@ def recall(mem: Any, twin_id: str, query: str, *, audience: str = "owner",
     at = mem.now()
     store = mem.store
     pool = [n for n in store.list_nodes(twin_id, states=("active", "dormant", "candidate"))
-            if n["kind"] != "gap" and not n.get("sealed")]
+            if n["kind"] != "gap" and n["kind"] not in behavior.KINDS and not n.get("sealed")]
     by_id = {n["node_id"]: n for n in pool}
     q_tokens = tokens(query)
     q_norm = norm_label(query)

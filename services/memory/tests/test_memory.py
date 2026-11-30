@@ -658,3 +658,28 @@ def test_a_guess_with_nothing_behind_it_is_held_weakly_and_expires_unsettled(env
     summary = mem.rehearsals(T)
     assert summary["open"] == [] and summary["expired"] == 2
     assert summary["stats"]["settled"] == 0                       # expiry teaches nothing
+
+
+def test_behavior_is_scoped_private_and_mood_expires(env):
+    mem, model, clock = env
+    said = "我今天有点烦，以后主网发布评审先给结论"
+    model.extractions[said] = {"personality": [
+        {"kind": "mood", "label": "有点烦", "quote": "我今天有点烦"},
+        {"kind": "preference", "label": "评审顺序", "scope": "主网发布",
+         "response": "先给结论", "quote": "以后主网发布评审先给结论"},
+        {"kind": "habit", "label": "不存在的习惯", "response": "先检查",
+         "quote": "没有说过这句话"},
+    ]}
+    mem.ingest(T, said)
+    assert {item["kind"] for item in mem.scene(T, "主网发布")["behavior"]} == {
+        "mood", "preference"
+    }
+    assert mem.scene(T, "主网发布", audience="contact:other", trust=1.0)["behavior"] == []
+    assert [item["kind"] for item in mem.scene(T, "今天天气不错")["behavior"]] == ["mood"]
+    clock.advance(hours=9)
+    assert [item["kind"] for item in mem.scene(T, "主网发布")["behavior"]] == ["preference"]
+    preference = find(mem.store, T, "preference", "评审顺序")
+    mem.correct(T, preference["node_id"], "seal")
+    assert mem.scene(T, "主网发布")["behavior"] == []
+    mem.relearn(T)
+    assert len(mem.store.list_nodes(T, kinds=("preference",))) == 1

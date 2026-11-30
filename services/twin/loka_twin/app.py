@@ -22,13 +22,14 @@ Three things this service deliberately does not do, so that they stay visible as
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
@@ -40,7 +41,7 @@ from loka_memory import build_store as build_memory_store
 
 from . import (
     composer, growth, identity, incoming, learning, readers, research, sea_api, search,
-    selfcontext, settler, speaker, voice,
+    selfcontext, settler, speaker, speech, voice,
 )
 from . import judge as judging
 from . import profile as profiling
@@ -207,6 +208,15 @@ def _memory_section(twin_id: str, said: str) -> str | None:
     """
     scene = _memory.scene(twin_id, said)
     parts = [p for p in (scene["profile"], scene["recall"]) if p]
+    if scene["behavior"]:
+        details = [{key: value for key, value in item.items() if key != "node_id"}
+                   for item in scene["behavior"]]
+        parts.append(t("voice.behavior_hint") + "\n" + json.dumps(details, ensure_ascii=False))
+    if scene["decision_feedback"]:
+        examples = [{key: value for key, value in item.items() if key != "feedback_id"}
+                    for item in scene["decision_feedback"]]
+        parts.append(t("voice.decision_feedback_hint")
+                     + "\n" + json.dumps(examples, ensure_ascii=False))
     if not parts:
         return None
     return t("voice.memory_lead") + "\n".join(parts)
@@ -516,6 +526,7 @@ class ResolveRole(BaseModel):
 
 
 app.include_router(sea_api.router(_memory, _twin_or_404))
+app.include_router(speech.router(_twin_or_404))
 
 
 # ═════════════════════════════════════════ health ════════════════════════════════════════
@@ -1667,6 +1678,7 @@ class Tell(BaseModel):
     """What the person wants the twin to know. One box, their words."""
 
     text: str
+    language: Literal["zh", "en"] | None = None
 
 
 @app.post("/v1/twins/{twin_id}/tell")
@@ -1745,6 +1757,10 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
 
     # Read before this message is stored, so the history ends where the new line begins.
     system = _voice_system(twin_id, twin, now, said=text)
+    if body.language == "zh":
+        system += "\n" + t("voice.reply_in_chinese")
+    elif body.language == "en":
+        system += "\nReply in English. Preserve names, code, and direct quotations."
     history = _history(twin_id)
 
     def say(hint: tuple[str, float] | None = None) -> dict[str, Any] | None:

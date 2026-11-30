@@ -49,3 +49,32 @@ def test_the_whole_flow_on_postgres() -> None:
     node = find(mem.store, twin, "project", "Loka 分身")
     mem.correct(twin, node["node_id"], "delete")
     assert mem.store.get_node(node["node_id"]) is None
+
+
+
+def test_decision_feedback_round_trips_with_a_database_timezone() -> None:
+    from psycopg.conninfo import make_conninfo
+
+    assert DSN
+    dsn = make_conninfo(DSN, options="-c timezone=Asia/Shanghai")
+    clock = Clock()
+    store = build_store(dsn)
+    twin = f"twin_pg_{uuid.uuid4().hex}"
+    rehearsal = f"rh_pg_{uuid.uuid4().hex}"
+    feedback_id = uuid.uuid4().hex
+    choice, reason = "等回滚验证完成再发布", "恢复服务还没验证过"
+    try:
+        store.put_rehearsal({
+            "rehearsal_id": rehearsal, "twin_id": twin,
+            "situation": "主网发布前回滚验证还没完成，你怎么选？",
+            "prediction": "照常发布", "confidence": 0.5, "state": "open",
+        })
+        mem = Memory(store, None, shadow=False, clock=clock)
+        saved = mem.save_decision_feedback(twin, rehearsal, feedback_id, choice, reason)
+        assert mem.rehearsals(twin)["feedback"] == [saved]
+        assert mem.save_decision_feedback(twin, rehearsal, feedback_id, choice, reason) == saved
+        mem.withdraw_decision_feedback(twin, feedback_id)
+        assert mem.rehearsals(twin)["feedback"] == []
+        assert store.get_feedback(twin, feedback_id)["choice"] == ""
+    finally:
+        store._pool.close()

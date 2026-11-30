@@ -29,11 +29,11 @@ its own service, this file moves with it and the twin calls these routes instead
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Response
 from loka_memory import Memory, NotFound, Refused
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 ACTIONS = ("right", "wrong", "edit", "delete", "seal", "unseal", "confirm", "drop",
            "prioritize")
@@ -48,6 +48,20 @@ class Correction(BaseModel):
 class Outcome(BaseModel):
     correct: bool
     outcome: str = Field(default="", max_length=200)
+
+
+class RehearsalScenario(BaseModel):
+    situation: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=2, max_length=500)
+    ]
+    language: Literal["zh", "en"] = "zh"
+
+
+class DecisionFeedback(BaseModel):
+    feedback_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    choice: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=600)] = ""
+    confirmed: Literal[True]
 
 
 class TypeDecision(BaseModel):
@@ -142,6 +156,17 @@ def router(memory: Memory, twin_or_404: Callable[[str], dict[str, Any]]) -> APIR
         twin_or_404(twin_id)
         return {"twin_id": twin_id, **memory.rehearse(twin_id)}
 
+    @r.post("/v1/twins/{twin_id}/sea/rehearsals/preview")
+    def preview_rehearsal(twin_id: str, body: RehearsalScenario) -> dict[str, Any]:
+        twin_or_404(twin_id)
+        try:
+            row = memory.preview_rehearsal(twin_id, body.situation, body.language)
+        except Refused:
+            raise HTTPException(429, "Daily rehearsal limit reached") from None
+        if row is None:
+            raise HTTPException(503, "No prediction is available")
+        return {"twin_id": twin_id, "rehearsal_id": row["rehearsal_id"]}
+
     @r.post("/v1/twins/{twin_id}/sea/rehearsals/{rehearsal_id}")
     def settle_rehearsal(twin_id: str, rehearsal_id: str, body: Outcome) -> dict[str, Any]:
         twin_or_404(twin_id)
@@ -153,6 +178,27 @@ def router(memory: Memory, twin_or_404: Callable[[str], dict[str, Any]]) -> APIR
         except Refused as exc:
             raise HTTPException(409, str(exc)) from None
         return {"twin_id": twin_id, "rehearsal_id": row["rehearsal_id"], "state": row["state"]}
+
+    @r.post("/v1/twins/{twin_id}/sea/rehearsals/{rehearsal_id}/feedback")
+    def confirm_feedback(twin_id: str, rehearsal_id: str, body: DecisionFeedback) -> dict[str, Any]:
+        twin_or_404(twin_id)
+        try:
+            return memory.save_decision_feedback(
+                twin_id, rehearsal_id, body.feedback_id, body.choice, body.reason,
+            )
+        except NotFound:
+            raise HTTPException(404, "No such rehearsal") from None
+        except Refused as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    @r.delete("/v1/twins/{twin_id}/sea/decision-feedback/{feedback_id}", status_code=204)
+    def withdraw_feedback(twin_id: str, feedback_id: str) -> Response:
+        twin_or_404(twin_id)
+        try:
+            memory.withdraw_decision_feedback(twin_id, feedback_id)
+        except NotFound:
+            raise HTTPException(404, "No such feedback") from None
+        return Response(status_code=204)
 
     @r.get("/v1/twins/{twin_id}/sea/types")
     def types(twin_id: str) -> dict[str, Any]:

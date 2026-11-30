@@ -82,6 +82,8 @@ services:
     build:
       context: ..
       dockerfile: infra/Dockerfile.twin
+      args:
+        LOKA_TWIN_SPEECH_BUILD: ${LOKA_TWIN_SPEECH_BUILD:-0}
     ports:
       - "8100:8100"
     # The model endpoint and its key live in infra/twin.env, which is deliberately not in the

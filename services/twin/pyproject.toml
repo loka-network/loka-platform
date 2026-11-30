@@ -16,6 +16,11 @@ dependencies = [
 # Reached only when LOKA_TWIN_DSN is set; the in-memory store needs neither.
 postgres = ["psycopg[binary]>=3.1", "psycopg_pool>=3.2"]
 dev = ["pytest>=8.0", "httpx>=0.27", "ruff>=0.5"]
+# Install only in an environment that serves speech. Audio decoding also needs system ffmpeg.
+speech = [
+    "aivyos-core @ git+https://github.com/Zxc-23/AivyOS.git@76bfe619a60635b489f0fabf71b7d78e1ef1dce4",
+    "funasr>=1.0", "torch>=2.0", "torchaudio>=2.0", "soundfile>=0.12", "edge-tts>=6.0",
+]
 
 [build-system]
 requires = ["setuptools>=68"]

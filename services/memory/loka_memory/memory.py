@@ -13,7 +13,7 @@ from datetime import datetime
 from typing import Any
 
 from . import consolidate as consolidating
-from . import gaps, kinds, mastery, promises, rehearse, retention, runtime, write
+from . import behavior, gaps, kinds, mastery, promises, rehearse, retention, runtime, write
 from . import recall as recalling
 from .embed import Embedder, build_embedder
 from .layers import layer_of
@@ -99,6 +99,25 @@ class Memory:
         except ValueError as exc:
             raise Refused(str(exc)) from None
 
+    def preview_rehearsal(self, twin_id: str, situation: str, language: str) -> Row | None:
+        try:
+            return rehearse.preview(self, twin_id, situation, language)
+        except ValueError as exc:
+            raise Refused(str(exc)) from None
+
+    def save_decision_feedback(self, twin_id: str, rehearsal_id: str, feedback_id: str,
+                               choice: str, reason: str) -> Row:
+        try:
+            return rehearse.save_feedback(self, twin_id, rehearsal_id, feedback_id, choice, reason)
+        except LookupError:
+            raise NotFound(rehearsal_id) from None
+        except ValueError as exc:
+            raise Refused(str(exc)) from None
+
+    def withdraw_decision_feedback(self, twin_id: str, feedback_id: str) -> None:
+        if not self.store.withdraw_feedback(twin_id, feedback_id, self.now()):
+            raise NotFound(feedback_id)
+
     # new kinds ───────────────────────────────────────────────────────────────────────────
     def type_proposals(self, twin_id: str) -> dict[str, Any]:
         return kinds.proposals(self, twin_id)
@@ -150,7 +169,8 @@ class Memory:
 
     def profile_text(self, twin_id: str, limit: int = PROFILE_CHARS) -> str:
         """The stable part of what the voice is given: once per session, not per turn."""
-        nodes = self.store.list_nodes(twin_id, states=("active",))
+        nodes = [node for node in self.store.list_nodes(twin_id, states=("active",))
+                 if not node.get("sealed")]
         owner = next((n for n in nodes if (n.get("attrs") or {}).get("is_owner")), None)
         values = [n for n in nodes if n["kind"] == "value"]
         projects = sorted((n for n in nodes if n["kind"] == "project"),
@@ -178,6 +198,9 @@ class Memory:
         return {"profile": self.profile_text(twin_id) if audience == "owner" else "",
                 "recall": recalling.render(found["chosen"], RECALL_CHARS),
                 "chosen": found["chosen"], "diagnosis": found["diagnosis"],
+                "behavior": behavior.guidance(self, twin_id, query) if audience == "owner" else [],
+                "decision_feedback": rehearse.feedback_context(self, twin_id, query)
+                if audience == "owner" else [],
                 "trace_id": found["trace_id"], "ontology_version": self.schema.version}
 
     # the frontier and self-study ─────────────────────────────────────────────────────────
@@ -250,7 +273,7 @@ class Memory:
         if include_archived:
             states = (*states, "archived", "closed")
         nodes = [n for n in self.store.list_nodes(twin_id, states=states)
-                 if not n.get("superseded_by")]
+                 if not n.get("superseded_by") and (include_archived or behavior.current(n, self.now()))]
         ids = {n["node_id"] for n in nodes}
         edges = [{k: e[k] for k in ("src", "dst", "rel", "weight", "co_activations")}
                  for e in self.store.list_edges(twin_id) if e["src"] in ids and e["dst"] in ids]
@@ -275,13 +298,23 @@ class Memory:
         evidence = []
         for e in self.store.list_evidence(node_id):
             record = self.store.get_record(e["record_id"]) if e.get("record_id") else None
-            evidence.append({
-                "level": e["level"], "quote": e["quote"], "source_url": e.get("source_url"),
-                "record": {"speaker": record["speaker"], "channel": record["channel"],
-                           "said_at": record["said_at"].isoformat()
-                           if isinstance(record["said_at"], datetime) else record["said_at"]}
-                if record else None,
-            })
+            source = None
+            if record and record["twin_id"] == twin_id:
+                purged = bool((record.get("meta") or {}).get("purged_at"))
+                # Research stores notes and a URL rather than the site's original text.
+                raw = record["text"] if record["channel"] != "research" and not purged else ""
+                excerpt = None
+                if raw:
+                    if len(raw) <= 1500:
+                        excerpt = raw
+                    elif e["quote"] and (offset := raw.find(e["quote"])) >= 0:
+                        excerpt = raw[max(0, offset - 350):offset + min(len(e["quote"]) + 350, 1150)]
+                said_at = record["said_at"]
+                source = {"speaker": record["speaker"], "channel": record["channel"],
+                          "said_at": said_at.isoformat() if isinstance(said_at, datetime) else said_at,
+                          "excerpt": excerpt, "purged": purged}
+            evidence.append({"level": e["level"], "quote": e["quote"],
+                             "source_url": e.get("source_url"), "record": source})
         links = []
         for e in self.store.list_edges(twin_id):
             if node_id not in (e["src"], e["dst"]):

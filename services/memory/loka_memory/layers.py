@@ -14,9 +14,9 @@ surfacing is recall, and deep nodes surface as tone rather than as things to say
 from __future__ import annotations
 
 LAYER_OF = {
-    "event": 1, "promise": 1,
+    "event": 1, "promise": 1, "mood": 1, "preference": 2,
     "person": 2, "project": 2, "topic": 2, "fact": 2, "concept": 2, "source": 2,
-    "judgment": 3, "tendency": 3,
+    "judgment": 3, "tendency": 3, "habit": 3, "decisiontrait": 3,
     "value": 4,
 }
 

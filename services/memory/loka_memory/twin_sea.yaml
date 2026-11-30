@@ -55,6 +55,11 @@ entities:
   - {type: Tendency, subtype_of: SeaNode}
   - {type: Value, subtype_of: SeaNode}
 
+  - {type: Mood, subtype_of: SeaNode}
+  - {type: Preference, subtype_of: SeaNode}
+  - {type: Habit, subtype_of: SeaNode}
+  - {type: DecisionTrait, subtype_of: SeaNode}
+
   # The frontier: something it knows it does not know
   - type: Gap
     subtype_of: SeaNode
@@ -96,6 +101,10 @@ relations:
   - {name: sank_from, from: Tendency, to: Event}
   - {name: sank_from, from: Tendency, to: Judgment}
   - {name: sank_from, from: Value, to: Tendency}
+  - {name: sank_from, from: Habit, to: Event}
+  - {name: sank_from, from: Habit, to: Judgment}
+  - {name: sank_from, from: DecisionTrait, to: Event}
+  - {name: sank_from, from: DecisionTrait, to: Judgment}
   - {name: co_occurs, from: SeaNode, to: SeaNode}
 
 verbs:

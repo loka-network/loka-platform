@@ -20,6 +20,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
+from . import behavior
 from . import kinds, promises, rehearse, retention
 from .decay import decay_pass
 from .embed import cosine
@@ -40,7 +41,7 @@ VALUE_SUPPORT = 6
 
 def merge_duplicates(mem: Any, twin_id: str) -> dict[str, Any]:
     nodes = [n for n in mem.store.list_nodes(twin_id, states=("candidate", "active", "dormant"))
-             if n["kind"] not in ("gap", "value") and not n.get("superseded_by")
+             if n["kind"] not in (*behavior.KINDS, "gap", "value") and not n.get("superseded_by")
              and not (n.get("attrs") or {}).get("is_owner")]
     merged = 0
     gone: set[str] = set()
@@ -183,9 +184,21 @@ def sink(mem: Any, twin_id: str, at: datetime) -> dict[str, Any]:
         ids = {f"m{i + 1}": n for i, n in enumerate(items[-40:])}
         listing = "\n".join(f"{k}. [{n['kind']}] {n['label']}：{clip(n.get('summary') or '', 80)}"
                             for k, n in ids.items())
-        reply = ask(mem.backend, "只输出 JSON。", SINK.format(n=TENDENCY_SCENES, items=listing),
-                    obj({"tendencies": arr(obj({"label": STR, "ids": arr(STR)}))}))
-        for item in (parse_object(reply[0] if reply else None) or {}).get("tendencies") or []:
+        prompt = SINK.format(n=TENDENCY_SCENES, items=listing)
+        prompt += ("\n在同一 JSON 的 patterns 中提议有明确适用范围的 habit（反复做的步骤）"
+                   "或 decisiontrait（特定条件下反复怎么选）。每条写 kind、label、scope、trigger、"
+                   "response、ids。只有至少三个独立情境才提议，不能诊断或评估心理量表分数。")
+        pattern_fields = {key: STR for key in ("kind", "label", "scope", "trigger", "response")}
+        reply = ask(mem.backend, "只输出 JSON。", prompt, obj({
+            "tendencies": arr(obj({"label": STR, "ids": arr(STR)})),
+            "patterns": arr(obj({**pattern_fields, "ids": arr(STR)})),
+        }))
+        parsed = parse_object(reply[0] if reply else None) or {}
+        for item in parsed.get("patterns") or []:
+            if isinstance(item, dict):
+                support = [ids[i] for i in dict.fromkeys(item.get("ids") or []) if i in ids]
+                behavior.propose(mem, twin_id, item, support, at)
+        for item in parsed.get("tendencies") or []:
             support = [ids[i] for i in dict.fromkeys(item.get("ids") or []) if i in ids]
             if len(support) < TENDENCY_SCENES or not item.get("label"):
                 continue        # the rule, not the model, decides what counts as a pattern

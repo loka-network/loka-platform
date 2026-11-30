@@ -114,6 +114,11 @@ def test_what_they_say_is_remembered_and_comes_back_to_the_voice() -> None:
     assert "Loka 分身" in scene["recall"] and "做区块链后端的" in scene["profile"]
     traces = client.get(f"/v1/twins/{twin_id}/sea/traces").json()["traces"]
     assert traces and traces[0]["chosen"]
+    sea = client.get(f"/v1/twins/{twin_id}/sea").json()
+    person = next(node for node in sea["nodes"] if node["label"] == "业鑫")
+    detail = client.get(f"/v1/twins/{twin_id}/sea/nodes/{person['node_id']}").json()
+    assert any(e["quote"] == "跟业鑫对接" and e["record"]["excerpt"] == SAID
+               for e in detail["evidence"])
 
 
 def test_looking_something_up_closes_a_gap_with_its_own_reading() -> None:
@@ -303,3 +308,63 @@ def test_rehearsing_and_grading_through_the_api() -> None:
         "state"] == "settled"
     assert client.post(url, json={"correct": True}).status_code == 409
     assert client.get(f"/v1/twins/{twin_id}/sea/rehearsals").json()["stats"]["accuracy"] == 1.0
+
+
+def test_confirmed_scenario_feedback_is_private_idempotent_and_withdrawable() -> None:
+    twin, other = _twin(), _twin()
+    root = f"/v1/twins/{twin}"
+    situation = "主网发布回滚验证还没完成，你会怎么选？"
+    prediction = "今晚照常发布"
+    choice = "等回滚验证完成再发布"
+    reason = "设备恢复方案还没通过测试"
+
+    with _model():
+        backend = app_module._backend
+        complete = backend.complete
+
+        def predict(system: str, user: str):
+            if user.startswith("预演："):
+                return json.dumps({"prediction": prediction, "options": [choice],
+                                   "confidence": 0.8, "basis": []}), 1, 1
+            return complete(system, user)
+
+        backend.complete = predict  # type: ignore[method-assign]
+        request = {"situation": situation, "language": "zh"}
+        preview = client.post(f"{root}/sea/rehearsals/preview", json=request)
+        assert preview.status_code == 200, preview.text
+        rehearsal = preview.json()["rehearsal_id"]
+        assert client.post(f"{root}/sea/rehearsals/preview", json=request).json()["rehearsal_id"] == rehearsal
+
+    list_url = f"{root}/sea/rehearsals"
+    before = client.get(list_url).json()
+    assert before["open"][0]["prediction"] == prediction and before["feedback"] == []
+    endpoint = f"{list_url}/{rehearsal}/feedback"
+    data = {"feedback_id": "a" * 32, "choice": choice, "reason": reason, "confirmed": True}
+    assert client.post(endpoint, json={**data, "confirmed": False}).status_code == 422
+    assert client.post(endpoint.replace(twin, other), json=data).status_code == 404
+    saved = client.post(endpoint, json=data)
+    assert saved.status_code == 200
+    assert saved.json()["situation"] == situation and saved.json()["source"] == "owner"
+    assert client.post(endpoint, json=data).json() == saved.json()
+    assert client.post(endpoint, json={**data, "feedback_id": "b" * 32}).status_code == 409
+    after = client.get(list_url).json()
+    assert after["feedback"] == [saved.json()]
+    assert after["open"][0]["state"] == "open"
+    assert after["stats"]["settled"] == 0
+
+    scene_url = f"{root}/scene"
+    params = {"q": "主网发布回滚验证目前怎么样"}
+    examples = client.get(scene_url, params=params).json()["decision_feedback"]
+    assert examples == [{"feedback_id": data["feedback_id"], "situation": situation,
+                         "choice": choice, "reason": reason}]
+    assert client.get(scene_url, params={**params, "audience": "contact:other"}).json()["decision_feedback"] == []
+    assert client.get(scene_url, params={"q": "晚饭吃什么"}).json()["decision_feedback"] == []
+
+    withdraw = f"{root}/sea/decision-feedback/{data['feedback_id']}"
+    assert client.delete(withdraw.replace(twin, other)).status_code == 404
+    assert client.delete(withdraw).status_code == 204
+    assert client.delete(withdraw).status_code == 204
+    assert client.get(list_url).json()["feedback"] == []
+    assert client.get(scene_url, params=params).json()["decision_feedback"] == []
+    assert client.post(endpoint, json=data).status_code == 409
+    assert client.post(endpoint, json={**data, "feedback_id": "b" * 32}).status_code == 200

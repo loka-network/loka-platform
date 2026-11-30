@@ -16,7 +16,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from . import extract as extracting
-from . import gaps, rehearse
+from . import behavior, gaps, rehearse
 from .gate import initial_state, promote
 from .nodes import add_evidence, find, link, mention, new_id, new_node
 from .store import Row
@@ -186,6 +186,7 @@ def apply(mem: Any, twin_id: str, record: Row, result: dict[str, Any], *, origin
     meta.update({"extraction": {k: result[k] for k in ("nodes", "facts", "links", "event",
                                                         "judgment", "rejected")},
                  "ontology_version": mem.schema_for(twin_id).version})
+    meta["extraction"]["personality"] = result.get("personality", [])
     if relearn:
         meta["relearned_at"] = mem.now().isoformat()
     if mem.shadow:
@@ -276,6 +277,12 @@ def apply(mem: Any, twin_id: str, record: Row, result: dict[str, Any], *, origin
         for b in live[i + 1:]:
             link(mem.store, twin_id, a["node_id"], b["node_id"], "co_occurs", weight=0.1,
                  bump=0.0 if relearn else 0.05)
+
+    if origin == "owner_said":
+        for item in result.get("personality", []):
+            observation = behavior.write(mem, twin_id, record, item)
+            if observation is not None:
+                touched.append(observation)
 
     _embed(mem, fresh)
     for node in fresh:

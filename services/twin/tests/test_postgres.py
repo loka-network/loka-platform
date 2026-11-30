@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="set LOKA_TWIN_DSN to run the Po
 def store() -> PostgresStore:
     assert DSN
     instance = PostgresStore(DSN)
-    instance.migrate(store_module.migration_path())
+    instance.migrate(*store_module.migration_paths())
     return instance
 
 
@@ -98,7 +98,7 @@ def _context(store: PostgresStore, twin_id: str) -> str:
 
 
 def test_migration_is_idempotent(store: PostgresStore) -> None:
-    store.migrate(store_module.migration_path())  # a second time
+    store.migrate(*store_module.migration_paths())  # a second time
 
 
 def test_jsonb_round_trips(store: PostgresStore, twin_id: str) -> None:

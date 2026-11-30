@@ -16,6 +16,7 @@ import json
 import os
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
+from threading import Lock
 from typing import Any
 
 Row = dict[str, Any]
@@ -108,6 +109,20 @@ class MemoryStore(ABC):
     @abstractmethod
     def put_state(self, twin_id: str, key: str, value: Any) -> None: ...
 
+    @abstractmethod
+    def add_feedback(self, row: Row) -> bool:
+        """Insert once. Conflicts with a reused ID or an active sample for that rehearsal."""
+
+    @abstractmethod
+    def get_feedback(self, twin_id: str, feedback_id: str) -> Row | None: ...
+
+    @abstractmethod
+    def list_feedback(self, twin_id: str, *, limit: int | None = None) -> list[Row]:
+        """Active samples, newest first, with the source rehearsal's context."""
+
+    @abstractmethod
+    def withdraw_feedback(self, twin_id: str, feedback_id: str, at: datetime) -> bool: ...
+
 
 # ═══════════════════════════════════════ in-memory ═══════════════════════════════════════
 
@@ -122,6 +137,8 @@ class InMemoryStore(MemoryStore):
         self._snapshots: dict[tuple[str, str], Row] = {}
         self._state: dict[tuple[str, str], Any] = {}
         self._rehearsals: dict[str, Row] = {}
+        self._feedback: dict[str, Row] = {}
+        self._feedback_lock = Lock()
 
     def add_record(self, row: Row) -> None:
         self._records[row["record_id"]] = {"meta": {}, "created_at": now(), **copy.deepcopy(row)}
@@ -237,6 +254,41 @@ class InMemoryStore(MemoryStore):
                 and (states is None or r["state"] in states)]
         rows.sort(key=lambda r: r["created_at"], reverse=True)
         return copy.deepcopy(rows[:limit])
+
+    def add_feedback(self, row: Row) -> bool:
+        with self._feedback_lock:
+            if row["feedback_id"] in self._feedback or any(
+                old["rehearsal_id"] == row["rehearsal_id"] and old["withdrawn_at"] is None
+                for old in self._feedback.values()
+            ):
+                return False
+            self._feedback[row["feedback_id"]] = {**row, "withdrawn_at": None}
+            return True
+
+    def get_feedback(self, twin_id: str, feedback_id: str) -> Row | None:
+        with self._feedback_lock:
+            row = self._feedback.get(feedback_id)
+            return dict(row) if row and row["twin_id"] == twin_id else None
+
+    def list_feedback(self, twin_id: str, *, limit: int | None = None) -> list[Row]:
+        with self._feedback_lock:
+            rows = [dict(row) for row in self._feedback.values()
+                    if row["twin_id"] == twin_id and row["withdrawn_at"] is None]
+        rows.sort(key=lambda row: (row["created_at"], row["feedback_id"]), reverse=True)
+        for row in rows[:limit]:
+            source = self._rehearsals[row["rehearsal_id"]]
+            row.update(situation=source["situation"], prediction=source["prediction"])
+        return rows[:limit]
+
+    def withdraw_feedback(self, twin_id: str, feedback_id: str, at: datetime) -> bool:
+        with self._feedback_lock:
+            row = self._feedback.get(feedback_id)
+            if row is None or row["twin_id"] != twin_id:
+                return False
+            if row["withdrawn_at"] is None:
+                # Keep the idempotency key so a delayed save cannot resurrect the sample.
+                row.update(choice="", reason="", withdrawn_at=at)
+            return True
 
 
 # ═══════════════════════════════════════ postgres ════════════════════════════════════════
@@ -440,6 +492,33 @@ class PostgresMemoryStore(MemoryStore):
                               ORDER BY created_at DESC LIMIT %s""", (twin_id, limit))
         return self._q("""SELECT * FROM memory.rehearsals WHERE twin_id=%s AND state = ANY(%s)
                           ORDER BY created_at DESC LIMIT %s""", (twin_id, list(states), limit))
+
+    def add_feedback(self, row: Row) -> bool:
+        columns = ("feedback_id", "twin_id", "rehearsal_id", "choice", "reason", "created_at")
+        return bool(self._q("""INSERT INTO memory.decision_feedback
+                             (feedback_id, twin_id, rehearsal_id, choice, reason, created_at)
+                             VALUES (%s,%s,%s,%s,%s,%s)
+                             ON CONFLICT DO NOTHING RETURNING feedback_id""",
+                            tuple(row[key] for key in columns)))
+
+    def get_feedback(self, twin_id: str, feedback_id: str) -> Row | None:
+        rows = self._q("""SELECT * FROM memory.decision_feedback
+                          WHERE twin_id=%s AND feedback_id=%s""", (twin_id, feedback_id))
+        return rows[0] if rows else None
+
+    def list_feedback(self, twin_id: str, *, limit: int | None = None) -> list[Row]:
+        return self._q("""SELECT f.*, r.situation, r.prediction
+                         FROM memory.decision_feedback f JOIN memory.rehearsals r
+                           ON f.rehearsal_id=r.rehearsal_id AND f.twin_id=r.twin_id
+                         WHERE f.twin_id=%s AND f.withdrawn_at IS NULL
+                         ORDER BY f.created_at DESC, f.feedback_id DESC LIMIT %s""",
+                       (twin_id, limit))
+
+    def withdraw_feedback(self, twin_id: str, feedback_id: str, at: datetime) -> bool:
+        return bool(self._q("""UPDATE memory.decision_feedback
+                             SET choice='', reason='', withdrawn_at=COALESCE(withdrawn_at,%s)
+                             WHERE twin_id=%s AND feedback_id=%s RETURNING feedback_id""",
+                            (at, twin_id, feedback_id)))
 
 
 def migration_paths() -> list[str]:

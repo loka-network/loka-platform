@@ -22,13 +22,13 @@ Settled three ways:
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from . import promises
 from .model import BOOL, NUM, STR, arr, ask, obj
 from .store import Row
-from .text import clamp, clip, parse_object
+from .text import clamp, clip, parse_object, tokens
 
 #: Rehearsals per twin per day: each one is a model call.
 PER_DAY = 2
@@ -48,6 +48,9 @@ PREDICT = """预演：根据这个人的倾向、过去的取舍和价值观，�
 
 可以依据的：
 {basis}
+
+过去确认过的同类情境回答（属于当时的选择）：
+{feedback}
 
 要预演的事：{situation}
 
@@ -109,7 +112,7 @@ def _basis(mem: Any, twin_id: str) -> dict[str, Row]:
     nodes = [n for n in mem.store.list_nodes(twin_id, kinds=("tendency", "value"),
                                              states=("active",))]
     nodes += mem.store.list_nodes(twin_id, kinds=("judgment",), states=("active",))[-12:]
-    return {f"b{i + 1}": n for i, n in enumerate(nodes)}
+    return {f"b{i + 1}": n for i, n in enumerate(nodes) if not n.get("sealed")}
 
 
 def due_today(mem: Any, twin_id: str, at: datetime) -> bool:
@@ -126,38 +129,108 @@ def run(mem: Any, twin_id: str, at: datetime | None = None) -> dict[str, Any]:
     mem.store.put_state(twin_id, "rehearsal_day", day)
     if mem.backend is None:
         return {"rehearsed": 0, "why": "no_model"}
+    made = sum(_predict(mem, twin_id, item["text"], item["about"]["node_id"],
+                        item["due_at"], at) is not None
+               for item in situations(mem, twin_id, at)[:PER_DAY])
+    return {"rehearsed": made}
+
+
+def _predict(mem: Any, twin_id: str, situation: str, about_node: str | None,
+             due_at: datetime | None, at: datetime, language: str = "zh") -> Row | None:
     basis = _basis(mem, twin_id)
     labels = {"tendency": "倾向", "value": "价值观", "judgment": "取舍"}
-    listing = "\n".join(f"{k}. [{labels[n['kind']]}] {n['label']}" +
-                        (f"：{clip(n.get('summary') or '', 50)}" if n.get("summary") else "")
-                        for k, n in basis.items()) or "（还没有）"
+    listing = "\n".join(
+        f"{key}. [{labels[node['kind']]}] {node['label']}"
+        + (f"：{clip(node['summary'], 50)}" if node.get("summary") else "")
+        for key, node in basis.items()
+    ) or "（还没有）"
+    previous = feedback_context(mem, twin_id, situation)
+    examples = "\n".join(
+        f"{clip(item['situation'], 100)} → {item['choice']}（{clip(item['reason'], 100)}）"
+        for item in previous
+    ) or "（还没有）"
     profile = mem.profile_text(twin_id, limit=300) or "（还不太了解）"
-    made = 0
-    for s in situations(mem, twin_id, at)[:PER_DAY]:
-        reply = ask(mem.backend, "只输出 JSON。", PREDICT.format(
-            profile=profile, basis=listing, situation=s["text"]), PREDICT_SCHEMA)
-        raw = parse_object(reply[0] if reply else None) or {}
-        prediction = clip(str(raw.get("prediction") or ""), 120)
-        if not prediction:
-            continue
-        used = [basis[b]["node_id"] for b in dict.fromkeys(raw.get("basis") or [])
-                if b in basis]
-        confidence = clamp(raw.get("confidence", 0.5), 0.05, 0.95)
-        if not used:
-            confidence = min(confidence, UNSUPPORTED_CAP)
-        due = s["due_at"]
-        mem.store.put_rehearsal({
-            "rehearsal_id": f"rh_{uuid.uuid4().hex[:10]}", "twin_id": twin_id,
-            "situation": s["text"], "about_node": s["about"]["node_id"],
-            "prediction": prediction,
-            "options": [clip(str(o), 80) for o in (raw.get("options") or [])][:3],
-            "confidence": round(confidence, 3), "basis": used,
-            "due_at": (due.replace(tzinfo=at.tzinfo) if due is not None
-                       else at + PROJECT_HORIZON),
-            "state": "open", "created_at": at,
-        })
-        made += 1
-    return {"rehearsed": made}
+    system = "Output JSON only. Write the prediction and options in English." if language == "en" \
+        else "只输出 JSON。预测和选项用简体中文。"
+    reply = ask(mem.backend, system, PREDICT.format(
+        profile=profile, basis=listing, feedback=examples, situation=situation,
+    ), PREDICT_SCHEMA)
+    raw = parse_object(reply[0] if reply else None) or {}
+    prediction = clip(str(raw.get("prediction") or ""), 120)
+    if not prediction:
+        return None
+    raw_basis = raw.get("basis")
+    used = list(dict.fromkeys(basis[key]["node_id"] for key in raw_basis
+                              if isinstance(key, str) and key in basis)) \
+        if isinstance(raw_basis, list) else []
+    confidence = clamp(raw.get("confidence", 0.5), 0.05, 0.95)
+    if not used:
+        confidence = min(confidence, UNSUPPORTED_CAP)
+    raw_options = raw.get("options")
+    options = [clip(option.strip(), 80) for option in raw_options
+               if isinstance(option, str) and option.strip()][:3] \
+        if isinstance(raw_options, list) else []
+    row = {
+        "rehearsal_id": f"rh_{uuid.uuid4().hex[:10]}", "twin_id": twin_id,
+        "situation": situation, "about_node": about_node, "prediction": prediction,
+        "options": options, "confidence": round(confidence, 3), "basis": used,
+        "due_at": due_at.replace(tzinfo=at.tzinfo) if due_at else at + PROJECT_HORIZON,
+        "state": "open", "created_at": at,
+    }
+    mem.store.put_rehearsal(row)
+    return row
+
+
+def preview(mem: Any, twin_id: str, situation: str, language: str) -> Row | None:
+    """Prepare a hypothetical decision the owner can respond to immediately."""
+    at = mem.now()
+    recent = [row for row in mem.store.list_rehearsals(twin_id)
+              if not row.get("about_node") and _day(mem, twin_id, row["created_at"]) ==
+              _day(mem, twin_id, at)]
+    for row in recent:
+        if row["state"] == "open" and row["situation"] == situation:
+            return row
+    if len(recent) >= PER_DAY:
+        raise ValueError("daily_limit")
+    if mem.backend is None:
+        return None
+    return _predict(mem, twin_id, situation, None, None, at, language)
+
+
+def save_feedback(mem: Any, twin_id: str, rehearsal_id: str, feedback_id: str,
+                  choice: str, reason: str) -> Row:
+    source = mem.store.get_rehearsal(rehearsal_id)
+    if source is None or source["twin_id"] != twin_id:
+        raise LookupError(rehearsal_id)
+    if source["state"] == "expired":
+        raise ValueError("rehearsal_expired")
+    row = {"feedback_id": feedback_id, "twin_id": twin_id, "rehearsal_id": rehearsal_id,
+           "choice": choice, "reason": reason, "created_at": mem.now()}
+    if not mem.store.add_feedback(row):
+        previous = mem.store.get_feedback(twin_id, feedback_id)
+        if not (previous and previous["withdrawn_at"] is None and
+                all(previous[key] == row[key] for key in ("rehearsal_id", "choice", "reason"))):
+            raise ValueError("feedback_conflict")
+        row = previous
+    return feedback_public({**row, "situation": source["situation"],
+                            "prediction": source["prediction"]})
+
+
+def feedback_public(row: Row) -> Row:
+    out = {key: row[key] for key in ("feedback_id", "rehearsal_id", "situation",
+                                     "prediction", "choice", "reason")}
+    created_at = row["created_at"].astimezone(UTC).isoformat()
+    return {**out, "created_at": created_at, "source": "owner"}
+
+
+def feedback_context(mem: Any, twin_id: str, query: str) -> list[Row]:
+    """Only retrieve examples in scope. The model's original guess provides no evidence."""
+    query_terms = set(tokens(query))
+    if len(query_terms) < 2:
+        return []
+    rows = mem.store.list_feedback(twin_id, limit=50)
+    return [{key: row[key] for key in ("feedback_id", "situation", "choice", "reason")}
+            for row in rows if len(query_terms.intersection(tokens(row["situation"]))) >= 2][:3]
 
 
 def settle(mem: Any, twin_id: str, rehearsal_id: str, *, correct: bool, outcome: str = "",
@@ -240,6 +313,7 @@ def summary(mem: Any, twin_id: str) -> dict[str, Any]:
 
     return {
         "open": [public(r) for r in rows if r["state"] == "open"],
+        "feedback": [feedback_public(row) for row in mem.store.list_feedback(twin_id)],
         "settled": [public(r) for r in rows if r["state"] == "settled"][:20],
         "expired": sum(1 for r in rows if r["state"] == "expired"),
         "stats": {"settled": n, "correct": stats["correct"],

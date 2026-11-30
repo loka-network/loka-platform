@@ -21,6 +21,7 @@ from typing import Any
 
 from .model import NUM, STR, arr, ask, nullable, obj
 from .ontology import SeaSchema
+from . import behavior
 from .text import clamp, clip, parse_object, quote_in
 
 SELF_WORDS = frozenset({"我", "我自己", "本人", "i", "me", "myself", "user", "用户"})
@@ -47,12 +48,15 @@ USER = """整理记忆：从下面这段「本人说的话」里抽取值得长�
 
 规则：
 - 每一项都必须带 quote：从原话里原样复制的一小段（至少 4 个字），原话里没有的不要写。
-- facts 是关于某人/某项目的一个属性，比如「我 / 公司 / Loka」。
+- 人名或明确指代一个具体人的称呼单独记为 person，引用包含人名和上下文的完整短语。
+- 明确答应或约好的事情记为 promise；带日期的普通计划或已发生的事不因此变成约定。
+- facts 是关于某人/某项目的一个属性，比如「我 / 公司 / Loka」。属性名用中文，保留人名、项目名和原话。
 - event：这段话里如果有一件具体发生的事才写，否则 null。
 - judgment：这段话里如果本人做了一个取舍或决定才写，否则 null。
   label 写选了什么，summary 写为什么。
 - significance：这段话对本人有多重要（0~1）；emotion：情绪有多强（0~1）。
 - 没有值得记的就返回空列表。
+{behavior_guide}
 
 今天是 {today}。「明天」「周五」这类说法请换算成具体日期写进 due。
 
@@ -63,7 +67,7 @@ USER = """整理记忆：从下面这段「本人说的话」里抽取值得长�
 {{"nodes":[{{"kind":"project","label":"…","summary":"…","quote":"…","due":""}}],
  "facts":[{{"subject":"我","attribute":"…","value":"…","quote":"…"}}],
  "links":[{{"src":"我","rel":"works_on","dst":"…"}}],
- "event":null, "judgment":null, "significance":0.3, "emotion":0.1}}"""
+ "event":null, "judgment":null, "personality":[], "significance":0.3, "emotion":0.1}}"""
 
 
 def hints_for(schema: SeaSchema) -> dict[str, str]:
@@ -80,13 +84,13 @@ def prompt(schema: SeaSchema, text: str, today: str = "") -> tuple[str, str]:
     rels = sorted({f"- {r}：{a} → {b}" for r, a, b in schema.extractor_relations()
                    if a in ok and b in ok})
     return SYSTEM, USER.format(kinds=kinds, rels="\n".join(rels), text=clip(text, 1500),
-                               today=today or "未知")
+                               today=today or "未知", behavior_guide=behavior.GUIDE)
 
 
 def reply_schema(schema: SeaSchema) -> dict[str, Any]:
     """The extraction reply's shape, kinds and relations generated from the sea ontology -- the
     server then cannot even emit a kind the ontology does not declare."""
-    kinds = list(hints_for(schema))
+    kinds = [kind for kind in hints_for(schema) if kind not in behavior.KINDS]
     ok = set(schema.extractable())
     rels = sorted({r for r, a, b in schema.extractor_relations() if a in ok and b in ok})
     single = nullable(obj({"label": STR, "summary": STR, "quote": STR}))
@@ -96,6 +100,7 @@ def reply_schema(schema: SeaSchema) -> dict[str, Any]:
         "facts": arr(obj({"subject": STR, "attribute": STR, "value": STR, "quote": STR})),
         "links": arr(obj({"src": STR, "rel": {"type": "string", "enum": rels}, "dst": STR})),
         "event": single, "judgment": single, "significance": NUM, "emotion": NUM,
+        "personality": arr(obj({key: STR for key in behavior.FIELDS})),
     })
 
 
@@ -145,7 +150,7 @@ def check(schema: SeaSchema, raw: dict[str, Any], text: str) -> dict[str, Any]:
         label = clip(str(item.get("label") or ""), 60)
         if not label or is_self(label):
             continue
-        if kind not in hints_for(schema):
+        if kind not in hints_for(schema) or kind in behavior.KINDS:
             rejected.append({"what": label, "why": "not_in_ontology", "kind": kind})
             continue
         quote = quote_in(str(item.get("quote") or ""), text)
@@ -209,4 +214,6 @@ def check(schema: SeaSchema, raw: dict[str, Any], text: str) -> dict[str, Any]:
 
     return {"nodes": nodes, "facts": facts, "links": links, "event": event,
             "judgment": judgment, "significance": clamp(raw.get("significance", 0.3)),
-            "emotion": clamp(raw.get("emotion", 0.0)), "rejected": rejected}
+            "emotion": clamp(raw.get("emotion", 0.0)), "rejected": rejected,
+            "personality": [item for item in behavior.checked(raw.get("personality"), text)
+                            if schema.has_kind(item["kind"])]}
