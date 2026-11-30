@@ -181,11 +181,36 @@ def _predict(mem: Any, twin_id: str, situation: str, about_node: str | None,
     return row
 
 
+REPLAY_PREFIX = "rh_replay_"
+PRICE_REPLAY = {
+    "zh": ("假设价格回放：价格先上涨、再回调，期间没有新信息。",
+           ("上涨时买入", "等回调再买", "不入场")),
+    "en": ("Hypothetical price replay: the price rose, then pulled back, with no new information.",
+           ("Buy on the rise", "Buy on the pullback", "Stay out")),
+}
+
+
+def save_price_replay(mem: Any, twin_id: str, feedback_id: str,
+                      language: str, point: int, reason: str) -> Row:
+    """A fixed comparison for a hypothetical choice, outside the real prediction ledger."""
+    situation, options = PRICE_REPLAY[language]
+    rehearsal_id = REPLAY_PREFIX + uuid.uuid5(uuid.NAMESPACE_URL, f"loka:{twin_id}:{feedback_id}").hex
+    if mem.store.get_rehearsal(rehearsal_id) is None:
+        mem.store.put_rehearsal({
+            "rehearsal_id": rehearsal_id, "twin_id": twin_id, "situation": situation,
+            "about_node": None, "prediction": options[1], "options": list(options),
+            "confidence": 0.5, "basis": [], "due_at": None, "state": "open",
+            "created_at": mem.now(),
+        })
+    return save_feedback(mem, twin_id, rehearsal_id, feedback_id, options[point], reason)
+
+
 def preview(mem: Any, twin_id: str, situation: str, language: str) -> Row | None:
     """Prepare a hypothetical decision the owner can respond to immediately."""
     at = mem.now()
     recent = [row for row in mem.store.list_rehearsals(twin_id)
-              if not row.get("about_node") and _day(mem, twin_id, row["created_at"]) ==
+              if not row["rehearsal_id"].startswith(REPLAY_PREFIX)
+              and not row.get("about_node") and _day(mem, twin_id, row["created_at"]) ==
               _day(mem, twin_id, at)]
     for row in recent:
         if row["state"] == "open" and row["situation"] == situation:
@@ -240,6 +265,8 @@ def settle(mem: Any, twin_id: str, rehearsal_id: str, *, correct: bool, outcome:
     r = mem.store.get_rehearsal(rehearsal_id)
     if r is None or r["twin_id"] != twin_id:
         raise LookupError(rehearsal_id)
+    if r["rehearsal_id"].startswith(REPLAY_PREFIX):
+        raise ValueError("hypothetical_replay")
     if r["state"] != "open":
         raise ValueError(f"already {r['state']}")
     r.update(state="settled", correct=bool(correct), outcome=clip(outcome, 200), settled_by=by,
@@ -300,7 +327,8 @@ def summary(mem: Any, twin_id: str) -> dict[str, Any]:
     stats = mem.store.get_state(twin_id, "rehearsal_stats") or {
         "settled": 0, "correct": 0, "brier_sum": 0.0}
     n = stats["settled"]
-    rows = mem.store.list_rehearsals(twin_id, limit=50)
+    rows = [r for r in mem.store.list_rehearsals(twin_id)
+            if not r["rehearsal_id"].startswith(REPLAY_PREFIX)][:50]
 
     def public(r: Row) -> Row:
         out = dict(r)

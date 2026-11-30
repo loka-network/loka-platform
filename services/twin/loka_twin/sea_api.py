@@ -64,6 +64,14 @@ class DecisionFeedback(BaseModel):
     confirmed: Literal[True]
 
 
+class PriceReplayFeedback(BaseModel):
+    feedback_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    language: Literal["zh", "en"] = "zh"
+    point: Literal[0, 1, 2]
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, max_length=600)] = ""
+    confirmed: Literal[True]
+
+
 class TypeDecision(BaseModel):
     action: str
 
@@ -188,6 +196,14 @@ def router(memory: Memory, twin_or_404: Callable[[str], dict[str, Any]]) -> APIR
             )
         except NotFound:
             raise HTTPException(404, "No such rehearsal") from None
+        except Refused as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    @r.post("/v1/twins/{twin_id}/sea/decision-feedback/price-replay")
+    def confirm_price_replay(twin_id: str, body: PriceReplayFeedback) -> dict[str, Any]:
+        twin_or_404(twin_id)
+        try:
+            return memory.save_price_replay(twin_id, body.feedback_id, body.language, body.point, body.reason)
         except Refused as exc:
             raise HTTPException(409, str(exc)) from None
 

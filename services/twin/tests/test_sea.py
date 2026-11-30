@@ -368,3 +368,28 @@ def test_confirmed_scenario_feedback_is_private_idempotent_and_withdrawable() ->
     assert client.get(scene_url, params=params).json()["decision_feedback"] == []
     assert client.post(endpoint, json=data).status_code == 409
     assert client.post(endpoint, json={**data, "feedback_id": "b" * 32}).status_code == 200
+
+
+
+def test_price_replay_saves_only_on_confirmation_and_does_not_score() -> None:
+    twin_id = _twin()
+    base = f"/v1/twins/{twin_id}/sea"
+    url = f"{base}/decision-feedback/price-replay"
+    before = client.get(f"{base}/rehearsals").json()
+    draft = {"feedback_id": "a4" * 16, "language": "zh", "point": 2,
+             "reason": "没有新消息，我会先观察"}
+    assert client.post(url, json={**draft, "confirmed": False}).status_code == 422
+    assert client.get(f"{base}/rehearsals").json()["feedback"] == before["feedback"]
+    saved = client.post(url, json={**draft, "confirmed": True})
+    assert saved.status_code == 200
+    item = saved.json()
+    assert item["choice"] == "不入场" and item["prediction"] == "等回调再买"
+    assert item["situation"].startswith("假设价格回放")
+    assert client.post(url, json={**draft, "confirmed": True}).json() == item
+    current = client.get(f"{base}/rehearsals").json()
+    assert current["open"] == before["open"] and current["stats"] == before["stats"]
+    assert current["feedback"] == [item, *before["feedback"]]
+    assert client.post(f"{base}/rehearsals/{item['rehearsal_id']}",
+                       json={"correct": True}).status_code == 409
+    assert client.delete(f"{base}/decision-feedback/{item['feedback_id']}").status_code == 204
+    assert client.get(f"{base}/rehearsals").json()["feedback"] == before["feedback"]

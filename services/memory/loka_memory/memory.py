@@ -107,10 +107,19 @@ class Memory:
 
     def save_decision_feedback(self, twin_id: str, rehearsal_id: str, feedback_id: str,
                                choice: str, reason: str) -> Row:
+        if rehearsal_id.startswith(rehearse.REPLAY_PREFIX):
+            raise Refused("hypothetical_replay")
         try:
             return rehearse.save_feedback(self, twin_id, rehearsal_id, feedback_id, choice, reason)
         except LookupError:
             raise NotFound(rehearsal_id) from None
+        except ValueError as exc:
+            raise Refused(str(exc)) from None
+
+    def save_price_replay(self, twin_id: str, feedback_id: str, language: str,
+                          point: int, reason: str) -> Row:
+        try:
+            return rehearse.save_price_replay(self, twin_id, feedback_id, language, point, reason)
         except ValueError as exc:
             raise Refused(str(exc)) from None
 
