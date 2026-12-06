@@ -32,7 +32,7 @@ from hmac import compare_digest
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -49,6 +49,7 @@ from . import judge as judging
 from . import profile as profiling
 from .observers import git_observer
 from . import connectors
+from .push_hub import push_hub
 from . import text as text_module
 from .store import Store, build_store
 from .text import t
@@ -125,7 +126,15 @@ async def require_token(request: Request, call_next: Any) -> Any:
     header = request.headers.get("authorization")
     if proxy_token and not compare_digest(auth.bearer(header).encode(), proxy_token.encode()):
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
-    if auth.demo_mode() or path == "/v1/auth/config":
+    if auth.demo_mode() or path in ("/v1/auth/config", "/v1/push/vapid-public-key"):
+        return await call_next(request)
+    # External platforms (e.g. Loka Round Exchange) may push webhook events with a shared secret.
+    webhook_secret = os.getenv("LOKA_WEBHOOK_SECRET")
+    if (
+        webhook_secret
+        and path.endswith("/events/webhook")
+        and compare_digest((request.headers.get("x-loka-webhook-secret") or "").encode(), webhook_secret.encode())
+    ):
         return await call_next(request)
     config = auth.privy_config()
     if config is None:
@@ -2670,3 +2679,140 @@ def anchor(judgment_id: str) -> dict[str, Any]:
         "relays": relays,
         "note": t("anchor_note"),
     }
+
+
+# ═══════════════════ cloud events · realtime websocket · browser web push ═══════════════
+
+
+class PushSubscribeBody(BaseModel):
+    endpoint: str = Field(min_length=8, max_length=2000)
+    keys: dict[str, str] = Field(default_factory=dict)
+    device_label: str = Field(default="web", max_length=80)
+
+
+class PushUnsubscribeBody(BaseModel):
+    endpoint: str = Field(min_length=8, max_length=2000)
+
+
+class WebhookEventBody(BaseModel):
+    source: str = Field(default="loka-round-exchange", min_length=1, max_length=120)
+    event_type: str = Field(default="proposal", min_length=1, max_length=80)
+    title: str = Field(min_length=1, max_length=200)
+    summary: str = Field(min_length=1, max_length=2000)
+    url: str = Field(default="/twin?section=apps", max_length=400)
+    urgency: Literal["low", "normal", "high"] = "normal"
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class ScheduleWakeupBody(BaseModel):
+    delay_seconds: float = Field(gt=0, le=604800)
+    source: str = Field(default="twin-reminder", min_length=1, max_length=120)
+    title: str = Field(min_length=1, max_length=200)
+    summary: str = Field(min_length=1, max_length=2000)
+    url: str = Field(default="/twin", max_length=400)
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.get("/v1/push/vapid-public-key")
+def get_vapid_public_key() -> dict[str, Any]:
+    """Return the VAPID public key used by browsers to subscribe to offline Web Push."""
+    return push_hub.vapid_public_info()
+
+
+@app.post("/v1/twins/{twin_id}/push/subscribe")
+def subscribe_push(twin_id: str, body: PushSubscribeBody) -> dict[str, Any]:
+    """Register a browser Service Worker PushSubscription for offline notifications."""
+    _twin_or_404(twin_id)
+    return push_hub.subscribe(twin_id, body.endpoint, body.keys, device_label=body.device_label)
+
+
+@app.delete("/v1/twins/{twin_id}/push/subscribe")
+def unsubscribe_push(twin_id: str, body: PushUnsubscribeBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return push_hub.unsubscribe(twin_id, body.endpoint)
+
+
+@app.get("/v1/twins/{twin_id}/events")
+def list_cloud_events(twin_id: str, limit: int = 30) -> dict[str, Any]:
+    """Recent cloud events, webhook notifications, and proactive pushes for this twin."""
+    _twin_or_404(twin_id)
+    return {
+        "twin_id": twin_id,
+        "active_ws": push_hub.active_socket_count(twin_id),
+        "subscriptions": len(push_hub.list_subscriptions(twin_id)),
+        "events": push_hub.list_events(twin_id, limit=limit),
+    }
+
+
+@app.post("/v1/twins/{twin_id}/events/webhook")
+async def ingest_webhook_event(twin_id: str, body: WebhookEventBody) -> dict[str, Any]:
+    """Cloud event ingress for Loka services, external Personal Agents, and Other Twins.
+
+    Evaluates the incoming event and immediately delivers it to all active WebSocket
+    sessions as well as any subscribed offline Browser Web Push devices.
+    """
+    _twin_or_404(twin_id)
+    result = await push_hub.deliver(
+        twin_id,
+        source=body.source,
+        event_type=body.event_type,
+        title=body.title,
+        body=body.summary,
+        url=body.url,
+        urgency=body.urgency,
+        payload=body.payload,
+    )
+    return {
+        "ok": True,
+        "twin_id": twin_id,
+        **result,
+    }
+
+
+@app.post("/v1/twins/{twin_id}/events/schedule")
+async def schedule_semantic_wakeup(twin_id: str, body: ScheduleWakeupBody) -> dict[str, Any]:
+    """Schedule a one-shot cloud-managed wakeup (no user cron required)."""
+    _twin_or_404(twin_id)
+    return push_hub.schedule_wakeup(
+        twin_id,
+        delay_seconds=body.delay_seconds,
+        source=body.source,
+        title=body.title,
+        body=body.summary,
+        url=body.url,
+        payload=body.payload,
+    )
+
+
+@app.websocket("/v1/twins/{twin_id}/ws")
+async def twin_realtime_ws(websocket: WebSocket, twin_id: str) -> None:
+    """Real-time WebSocket push channel for Web and Desktop clients."""
+    if _store.get_twin(twin_id) is None:
+        await websocket.close(code=4404, reason="not found")
+        return
+
+    if not auth.demo_mode():
+        config = auth.privy_config()
+        if config is None:
+            await websocket.close(code=4503, reason="authentication unavailable")
+            return
+        raw_token = (
+            websocket.query_params.get("token")
+            or auth.bearer(websocket.headers.get("x-loka-user-authorization"))
+            or auth.bearer(websocket.headers.get("authorization"))
+        )
+        subject = auth.verified_subject(config, raw_token)
+        if subject is None or not await run_in_threadpool(_owns_twin, subject, twin_id):
+            await websocket.close(code=4401, reason="unauthorized")
+            return
+
+    await push_hub.connect(twin_id, websocket)
+    try:
+        while True:
+            msg = await websocket.receive_text()
+            if msg.strip().lower() == "ping":
+                await websocket.send_json({"type": "pong", "at": _now().isoformat()})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        push_hub.disconnect(twin_id, websocket)
