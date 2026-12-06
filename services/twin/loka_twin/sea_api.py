@@ -29,6 +29,7 @@ its own service, this file moves with it and the twin calls these routes instead
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Response
@@ -78,6 +79,27 @@ class TypeDecision(BaseModel):
 
 class Learn(BaseModel):
     topic: str = Field(min_length=1, max_length=60)
+
+
+class StimulusItem(BaseModel):
+    stimulus: str = Field(default="external_change", min_length=1, max_length=40)
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=240)]
+    basis_nodes: list[str] = Field(default_factory=list)
+    urgency: float = Field(default=0.5, ge=0.0, le=1.0)
+    value: float = Field(default=0.6, ge=0.0, le=1.0)
+    care: float = Field(default=0.3, ge=0.0, le=1.0)
+    ttl_hours: float = Field(default=24.0, gt=0.0, le=720.0)
+    dedup_key: str | None = Field(default=None, max_length=120)
+
+
+class StimulusBatch(BaseModel):
+    events: list[StimulusItem] = Field(default_factory=list)
+    user_busy: bool = False
+    commit_reach: bool = True
+
+
+class ThoughtFeedbackBody(BaseModel):
+    reaction: Literal["engaged", "helpful", "ignored", "dismissed", "mute_topic"]
 
 
 def router(memory: Memory, twin_or_404: Callable[[str], dict[str, Any]]) -> APIRouter:
@@ -253,5 +275,45 @@ def router(memory: Memory, twin_or_404: Callable[[str], dict[str, Any]]) -> APIR
 
         background.add_task(run)
         return {"twin_id": twin_id, "queued": True}
+
+    @r.get("/v1/twins/{twin_id}/profile/temporal")
+    def temporal_profile(twin_id: str, as_of: str | None = None) -> dict[str, Any]:
+        twin_or_404(twin_id)
+        cutoff = None
+        if as_of:
+            try:
+                cutoff = datetime.fromisoformat(as_of)
+            except ValueError:
+                raise HTTPException(422, "as_of must be an ISO-8601 timestamp") from None
+        return memory.temporal_profile(twin_id, as_of=cutoff)
+
+    @r.get("/v1/twins/{twin_id}/profile/core")
+    def core_memory(twin_id: str, refresh: bool = False) -> dict[str, Any]:
+        twin_or_404(twin_id)
+        return {"twin_id": twin_id, **memory.core_memory(twin_id, refresh=refresh)}
+
+    @r.get("/v1/twins/{twin_id}/thoughts")
+    def thoughts(twin_id: str) -> dict[str, Any]:
+        twin_or_404(twin_id)
+        return {"twin_id": twin_id, **memory.thoughts(twin_id)}
+
+    @r.post("/v1/twins/{twin_id}/thoughts/stimulus")
+    def perceive_stimuli(twin_id: str, body: StimulusBatch) -> dict[str, Any]:
+        twin_or_404(twin_id)
+        events = [ev.model_dump(exclude_none=True) for ev in body.events]
+        return {"twin_id": twin_id, **memory.perceive_stimuli(
+            twin_id, events=events, user_busy=body.user_busy, commit_reach=body.commit_reach,
+        )}
+
+    @r.post("/v1/twins/{twin_id}/thoughts/{thought_id}/feedback")
+    def thought_feedback(twin_id: str, thought_id: str,
+                         body: ThoughtFeedbackBody) -> dict[str, Any]:
+        twin_or_404(twin_id)
+        try:
+            return {"twin_id": twin_id, **memory.thought_feedback(twin_id, thought_id, body.reaction)}
+        except NotFound:
+            raise HTTPException(404, "no such thought") from None
+        except Refused as exc:
+            raise HTTPException(409, str(exc)) from None
 
     return r

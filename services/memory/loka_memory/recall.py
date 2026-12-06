@@ -203,6 +203,7 @@ def recall(mem: Any, twin_id: str, query: str, *, audience: str = "owner",
     if len(chosen) < FILL_BELOW and audience == "owner":
         _fill_recent(chosen, pool, at, capacity)
 
+    traits = behavior.guidance(mem, twin_id, query) if audience == "owner" else []
     trace_id = None
     if write_trace:
         trace_id = new_id("tr")
@@ -210,8 +211,8 @@ def recall(mem: Any, twin_id: str, query: str, *, audience: str = "owner",
                          "audience": audience, "lit": lit[:30],
                          "chosen": [c["node_id"] for c in chosen], "diagnosis": diagnosis,
                          "ontology_version": mem.schema_for(twin_id).version})
-    return {"query": query, "audience": audience, "chosen": chosen, "lit": lit[:30],
-            "withheld": withheld, "diagnosis": diagnosis,
+    return {"query": query, "audience": audience, "chosen": chosen, "traits": traits,
+            "lit": lit[:30], "withheld": withheld, "diagnosis": diagnosis,
             "gap": gaps.summary(gap) if gap else None, "trace_id": trace_id,
             "ontology_version": mem.schema_for(twin_id).version}
 

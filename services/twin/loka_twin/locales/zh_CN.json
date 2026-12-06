@@ -186,6 +186,30 @@
         "why": "它要看你在改什么",
         "will": "你选的目录里的 .md / .txt 文本",
         "wont": "目录以外的东西；代码以外的二进制文件"
+      },
+      {
+        "id": "notion",
+        "label": "Notion 知识库",
+        "via": "Notion 只读 Integration Token",
+        "why": "它要理解你的长期思考、项目方案与笔记沉淀",
+        "will": "你明确分享给该 Integration 的页面标题与正文摘要（最多 20 篇）",
+        "wont": "未共享的私密页面；不会修改、评论或删除任何页面"
+      },
+      {
+        "id": "slack",
+        "label": "Slack 频道",
+        "via": "Slack 只读 Bot / User Token",
+        "why": "它要观察你的协作沟通风格与关注议题",
+        "will": "你邀请该应用进入的频道里最近消息摘要",
+        "wont": "未加入的私聊与私密频道；不会替你发消息或回复"
+      },
+      {
+        "id": "gdrive",
+        "label": "Google Drive 文档",
+        "via": "Google Drive 只读 Access Token",
+        "why": "它要读取你最近编辑的方案文档与资料",
+        "will": "最近修改的文档标题、简介与 Google Docs 文本开头",
+        "wont": "回收站与二进制附件；不会编辑、共享或删除任何文件"
       }
     ],
     "never": [
@@ -658,6 +682,7 @@
     "reply": "要的。给我看点你手上的真东西——一个代码目录，或者一个 git 仓库。\n我只看统计：改了哪些文件、哪个分支最后没合回来。代码本身不出你的电脑。\n右边工作台的「授权」那页可以打开。"
   },
   "material": {
+    "upload_required": "请在预览台的授权页上传本地文件或文件夹。",
     "read_it": "我看完了。\n\n{summary}\n\n{then}",
     "read_file": "看完了「{title}」。\n\n{learned}",
     "learned_line": "· {text}",

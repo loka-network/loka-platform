@@ -39,7 +39,15 @@ VALUE_AFTER_DAYS = 60
 VALUE_SUPPORT = 6
 
 
+def _bigrams(text: str) -> set[str]:
+    clean = "".join(ch for ch in text.lower() if ch.isalnum())
+    if len(clean) < 2:
+        return {clean} if clean else set()
+    return {clean[i:i + 2] for i in range(len(clean) - 1)}
+
+
 def merge_duplicates(mem: Any, twin_id: str) -> dict[str, Any]:
+    """Bucketed candidate blocking avoids O(N^2) scans while preserving exact merge semantics."""
     nodes = [n for n in mem.store.list_nodes(twin_id, states=("candidate", "active", "dormant"))
              if n["kind"] not in (*behavior.KINDS, "gap", "value") and not n.get("superseded_by")
              and not (n.get("attrs") or {}).get("is_owner")]
@@ -49,10 +57,29 @@ def merge_duplicates(mem: Any, twin_id: str) -> dict[str, Any]:
     for n in nodes:
         by_kind[n["kind"]].append(n)
     for group in by_kind.values():
+        # Build bigram inverted index + embedded list for fast candidate generation
+        bigram_index: dict[str, list[int]] = defaultdict(list)
+        embedded_indices: list[int] = []
+        for idx, n in enumerate(group):
+            for bg in _bigrams(n["label"]):
+                bigram_index[bg].append(idx)
+            if n.get("embedding"):
+                embedded_indices.append(idx)
+
         for i, keep in enumerate(group):
             if keep["node_id"] in gone:
                 continue
-            for other in group[i + 1:]:
+            cand_indices: set[int] = set()
+            for bg in _bigrams(keep["label"]):
+                for j in bigram_index[bg]:
+                    if j > i:
+                        cand_indices.add(j)
+            if keep.get("embedding"):
+                for j in embedded_indices:
+                    if j > i:
+                        cand_indices.add(j)
+            for j in sorted(cand_indices):
+                other = group[j]
                 if other["node_id"] in gone:
                     continue
                 same = (keep["norm_label"] == other["norm_label"]

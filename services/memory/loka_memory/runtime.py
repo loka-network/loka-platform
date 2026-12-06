@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import gaps, promises, rehearse, retention
+from . import gaps, proactive, promises, rehearse, retention
 from .text import clip
 
 #: Studies per twin per day: the GPU and search budget, per person.
@@ -74,6 +74,18 @@ def decide(mem: Any, twin_id: str, *, zone: str | None = None,
         if gap["attrs"].get("ask_owner") and not gap["attrs"].get("asked_owner"):
             actions.append({"do": "ask", "gap_id": gap["node_id"], "topic": gap["label"]})
             break
+    # Consciousness-driven proactive interaction: perceive stimuli -> inner thoughts -> speak gate
+    proactive.perceive_and_think(mem, twin_id, zone=zone, at=at)
+    gated = proactive.evaluate_gate(mem, twin_id, zone=zone, commit_reach=True, at=at)
+    for thought in gated["proactive_reach"]:
+        actions.append({
+            "do": "proactive",
+            "thought_id": thought["thought_id"],
+            "stimulus": thought["stimulus"],
+            "content": thought["content"],
+            "drive": thought["drive_score"],
+            "basis_nodes": thought["basis_nodes"],
+        })
     return actions
 
 
@@ -111,4 +123,5 @@ def status(mem: Any, twin_id: str, at: datetime | None = None) -> dict[str, Any]
                          for p in promises.due(mem, twin_id,
                                                zone=mem.store.get_state(twin_id, "zone"),
                                                at=at)],
+        "inner_thoughts": proactive.summary(mem, twin_id, at=at)["counts"],
     }

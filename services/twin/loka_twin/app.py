@@ -32,7 +32,8 @@ from hmac import compare_digest
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -43,6 +44,7 @@ from . import (
     composer, growth, identity, incoming, learning, readers, research, sea_api, search,
     selfcontext, settler, speaker, speech, voice,
 )
+from . import auth, reply_copy
 from . import judge as judging
 from . import profile as profiling
 from .observers import git_observer
@@ -50,6 +52,7 @@ from . import connectors
 from . import text as text_module
 from .store import Store, build_store
 from .text import t
+from .reply_copy import Language
 
 VERSION = "0.2.0"
 
@@ -94,25 +97,60 @@ _backend = judging.build_backend()
 _memory = Memory(build_memory_store(), _backend)
 
 
+def _request_twin_id(path: str) -> str | None:
+    parts = path.strip("/").split("/")
+    if len(parts) < 3 or parts[0] != "v1":
+        return None
+    resource, resource_id = parts[1:3]
+    if resource == "twins":
+        return resource_id
+    if resource in ("asks", "judgments"):
+        row = (_store.get_ask(resource_id) if resource == "asks"
+               else _store.get_judgment(resource_id))
+        return row["twin_id"] if row else ""
+    return None
+
+
+def _owns_twin(subject: str, twin_id: str) -> bool:
+    twin = _store.get_twin(twin_id)
+    return twin is not None and twin.get("owner_subject") == subject
+
+
 @app.middleware("http")
-async def require_token(request: Any, call_next: Any) -> Any:
-    """Reject every call that does not carry the shared token, when one is configured.
-
-    This is a shared secret, not identity: it keeps a deployed twin off the open internet, and
-    it is deliberately not a substitute for knowing *who* is calling. Every endpoint still takes
-    the twin id from the path, so anyone holding the token can read any twin — which is why this
-    is adequate for a demo host and not for anyone's real ledger.
-
-    Unset means open, so tests and local runs need no setup. The cost of that default is that
-    forgetting the variable in production is silent, so ``/health`` reports which mode it is in.
-    """
-    token = os.getenv("LOKA_TWIN_TOKEN")
-    if token and request.url.path not in _OPEN_PATHS:
-        header = request.headers.get("authorization") or ""
-        scheme, _, presented = header.partition(" ")
-        if scheme.lower() != "bearer" or not compare_digest(presented.strip(), token):
-            return JSONResponse({"detail": "unauthorized"}, status_code=401)
+async def require_token(request: Request, call_next: Any) -> Any:
+    path = request.url.path.rstrip("/") or "/"
+    if path in _OPEN_PATHS:
+        return await call_next(request)
+    proxy_token = os.getenv("LOKA_TWIN_TOKEN")
+    header = request.headers.get("authorization")
+    if proxy_token and not compare_digest(auth.bearer(header).encode(), proxy_token.encode()):
+        return JSONResponse({"detail": "unauthorized"}, status_code=401)
+    if auth.demo_mode() or path == "/v1/auth/config":
+        return await call_next(request)
+    config = auth.privy_config()
+    if config is None:
+        return JSONResponse({"detail": "authentication unavailable"}, status_code=503)
+    user_header = request.headers.get("x-loka-user-authorization")
+    subject = auth.verified_subject(config, auth.bearer(user_header or header))
+    if subject is None:
+        return JSONResponse({"detail": "unauthorized"}, status_code=401)
+    request.state.twin_subject = subject
+    twin_id = await run_in_threadpool(_request_twin_id, path)
+    if twin_id is not None and not await run_in_threadpool(_owns_twin, subject, twin_id):
+        return JSONResponse({"detail": "not found"}, status_code=404)
+    if twin_id is None and path not in ("/v1/twins", "/v1/registration/form", "/v1/contexts"):
+        return JSONResponse({"detail": "not found"}, status_code=404)
     return await call_next(request)
+
+
+@app.get("/v1/auth/config")
+def twin_auth_config() -> dict[str, Any]:
+    if auth.demo_mode():
+        return {"mode": "demo"}
+    config = auth.privy_config()
+    if config is None:
+        raise HTTPException(503, "authentication unavailable")
+    return {"mode": "privy", "app_id": config.app_id, "client_id": config.client_id}
 
 
 def _now() -> datetime:
@@ -217,6 +255,17 @@ def _memory_section(twin_id: str, said: str) -> str | None:
                     for item in scene["decision_feedback"]]
         parts.append(t("voice.decision_feedback_hint")
                      + "\n" + json.dumps(examples, ensure_ascii=False))
+    gentle = scene.get("gentle_thoughts") or []
+    if gentle:
+        lines = "\n".join(f"- {item['content']}" for item in gentle)
+        parts.append(
+            "Quiet thoughts the twin held to mention naturally if the conversation opens up "
+            "(skip if unrelated):\n" + lines
+        )
+    _remember_safely(
+        _memory.mark_owner_engaged, twin_id,
+        consumed_thought_ids=[item["thought_id"] for item in gentle] or None,
+    )
     if not parts:
         return None
     return t("voice.memory_lead") + "\n".join(parts)
@@ -497,6 +546,7 @@ class PostContext(BaseModel):
 
 
 class Material(BaseModel):
+    language: Language | None = None
     """A repository the person is handing over, by path or by URL."""
 
     #: A directory on the machine this service runs on, or a clone URL. Which one it is is
@@ -550,6 +600,8 @@ def health() -> dict[str, Any]:
         # Open or not. Reported because the default is open and a forgotten token in production
         # is otherwise silent — a deployment can only be checked for this if it says so.
         "auth": "token" if os.getenv("LOKA_TWIN_TOKEN") else "open",
+        "user_auth": ("demo" if auth.demo_mode()
+                 else "privy" if auth.privy_config() else "unconfigured"),
         # Which language this twin speaks, and which are installed. Reported because a
         # misconfigured locale otherwise shows up as the service failing to start, with the
         # cause three frames into an import.
@@ -571,7 +623,7 @@ def health() -> dict[str, Any]:
 
 
 @app.post("/v1/twins", status_code=201)
-def create_twin(body: CreateTwin) -> dict[str, Any]:
+def create_twin(body: CreateTwin, request: Request) -> dict[str, Any]:
     """Create a twin, its keys and its first guessed ontology.
 
     One secp256k1 key yields both the nostr public key it will sign its record with and the
@@ -614,6 +666,7 @@ def create_twin(body: CreateTwin) -> dict[str, Any]:
         {
             "twin_id": twin_id,
             "display_name": body.display_name,
+            "owner_subject": getattr(request.state, "twin_subject", None),
             **ident.as_dict(),
             "chain_id": None,
             "key_custody": "managed",
@@ -727,9 +780,10 @@ def get_twin(twin_id: str) -> dict[str, Any]:
 
 
 @app.get("/v1/twins")
-def list_twins() -> dict[str, Any]:
-    return {"twins": [{"twin_id": t["twin_id"], "display_name": t["display_name"]}
-                      for t in _store.list_twins()]}
+def list_twins(request: Request) -> dict[str, Any]:
+    subject = getattr(request.state, "twin_subject", None)
+    return {"twins": [{"twin_id": row["twin_id"], "display_name": row["display_name"]}
+                      for row in _store.list_twins(owner_subject=subject)]}
 
 
 # ═══════════════════════════════════════ authorisation ═══════════════════════════════════
@@ -763,7 +817,7 @@ class Connect(BaseModel):
     calendar. Held in memory only -- see connectors.py."""
 
     scope: str
-    token: str | None = Field(default=None, max_length=400)
+    token: str | None = Field(default=None, max_length=2048)
     provider: str | None = Field(default=None, max_length=20)
     host: str | None = Field(default=None, max_length=120)
     user: str | None = Field(default=None, max_length=200)
@@ -779,6 +833,12 @@ def _fetcher(scope: str, config: dict[str, Any]) -> Callable[[], dict[str, Any]]
                                              config["user"], config["password"])
     if scope == "calendar":
         return lambda: connectors.calendar_fetch(config["url"])
+    if scope == "notion":
+        return lambda: connectors.notion_fetch(config["token"])
+    if scope == "slack":
+        return lambda: connectors.slack_fetch(config["token"])
+    if scope == "gdrive":
+        return lambda: connectors.gdrive_fetch(config["token"])
     raise HTTPException(400, t("connectors.cannot_connect", scope=scope))
 
 
@@ -795,13 +855,24 @@ def _sync(twin_id: str, scope: str, job: dict[str, Any]) -> None:
     def read() -> tuple[str, str, str, str, dict[str, Any]]:
         doc = fetch()
         count["items"] = sum(int(v) for k, v in doc["features"].items()
-                             if k in ("repos", "messages", "ahead", "past")
+                             if k in ("repos", "messages", "ahead", "past", "pages", "files")
                              and isinstance(v, int))
         return _from_doc(doc, f"read_{doc['kind']}")
 
     _learn(twin_id, job, read, job["name"])
     if job["status"] == "done":
         connectors.mark_synced(twin_id, scope, count["items"])
+        if count["items"] > 0:
+            _remember_safely(
+                _memory.perceive_stimuli, twin_id,
+                events=[{
+                    "stimulus": "external_change",
+                    "content": f"刚同步了 {scope}（{job['name']}），发现 {count['items']} 条相关更新。",
+                    "urgency": 0.45, "value": 0.65, "care": 0.25,
+                    "dedup_key": f"sync:{scope}:{job.get('id') or job['name']}",
+                }],
+                commit_reach=False,
+            )
 
 
 @app.post("/v1/twins/{twin_id}/connect")
@@ -828,6 +899,21 @@ def connect_source(twin_id: str, body: Connect, background: BackgroundTasks) -> 
             config = {"method": "ical", "url": body.url}
             connectors.calendar_fetch(body.url)        # the link has to be a calendar at all
             account = "iCal"
+        elif scope == "notion":
+            if not body.token:
+                raise connectors.ConnectError(t("connectors.need_token"))
+            config = {"method": "token", "token": body.token.strip()}
+            account = "Notion · " + connectors.notion_check(config["token"])
+        elif scope == "slack":
+            if not body.token:
+                raise connectors.ConnectError(t("connectors.need_token"))
+            config = {"method": "token", "token": body.token.strip()}
+            account = "Slack · " + connectors.slack_check(config["token"])
+        elif scope == "gdrive":
+            if not body.token:
+                raise connectors.ConnectError(t("connectors.need_token"))
+            config = {"method": "token", "token": body.token.strip()}
+            account = "Google Drive · " + connectors.gdrive_check(config["token"])
         else:
             raise HTTPException(400, t("connectors.cannot_connect", scope=scope))
     except connectors.ConnectError as exc:
@@ -1009,7 +1095,7 @@ def put_ontology(twin_id: str, body: PutOntology) -> dict[str, Any]:
 
 
 @app.post("/v1/contexts", status_code=201)
-def post_context(body: PostContext) -> dict[str, Any]:
+def post_context(body: PostContext, request: Request) -> dict[str, Any]:
     """Observe → compose → judge → calibrate → decide → seal. The whole product, once.
 
     Returns the judgment either way. A held-back judgment is not a non-event: it is sealed,
@@ -1020,6 +1106,9 @@ def post_context(body: PostContext) -> dict[str, Any]:
     it has already said and is still waiting on — comes through ``/tick`` and runs the same
     pipeline from here on.
     """
+    subject = getattr(request.state, "twin_subject", None)
+    if subject is not None and not _owns_twin(subject, body.twin_id):
+        raise HTTPException(404, "not found")
     _twin_or_404(body.twin_id)
     return _run_pipeline(body.twin_id, body.state_text, body.features, body.trigger,
                          body.observed_at)
@@ -1157,11 +1246,11 @@ def add_material(twin_id: str, body: Material, background: BackgroundTasks) -> d
     source = body.source.strip()
     if not source:
         raise HTTPException(400, "empty source")
-    _check_readable(source)
-    job = _new_job(twin_id, source)
+    _check_readable(source, body.language)
+    job = _new_job(twin_id, source, language=body.language)
     background.add_task(_study, twin_id, source, job)
     return {"twin_id": twin_id, "queued": True, "job": job,
-            "reply": t("material.queued", name=job["name"])}
+            "reply": reply_copy.copy(body.language, "material.queued", name=job["name"])}
 
 
 #: Recent background readings per twin, newest last. In memory on purpose: a job is a
@@ -1170,10 +1259,12 @@ _jobs: dict[str, list[dict[str, Any]]] = {}
 JOBS_KEPT = 20
 
 
-def _new_job(twin_id: str, source: str, kind: str = "read") -> dict[str, Any]:
+def _new_job(twin_id: str, source: str, kind: str = "read",
+             language: Language | None = None) -> dict[str, Any]:
     job = {
         "job_id": f"job_{uuid.uuid4().hex[:8]}",
         "kind": kind,
+        "language": language,
         "source": source,
         "name": (os.path.basename(source.rstrip("/")) or source) if kind == "read" else source,
         "status": "reading",
@@ -1189,6 +1280,7 @@ def _new_job(twin_id: str, source: str, kind: str = "read") -> dict[str, Any]:
 
 
 class ResearchRequest(BaseModel):
+    language: Language | None = None
     #: What to read up on. Absent: it picks a topic itself from what it knows of them.
     topic: str | None = None
 
@@ -1199,10 +1291,12 @@ def start_research(twin_id: str, body: ResearchRequest,
     """Send it off to read up on something -- a topic, or one it picks itself."""
     _twin_or_404(twin_id)
     topic = (body.topic or "").strip() or None
-    job = _new_job(twin_id, topic or t("research.choosing"), kind="research")
+    job = _new_job(twin_id, topic or reply_copy.copy(body.language, "research.choosing"),
+                   kind="research", language=body.language)
     background.add_task(_research, twin_id, topic, job)
+    key = "research.queued" if topic else "research.queued_auto"
     return {"twin_id": twin_id, "queued": True, "job": job,
-            "reply": t("research.queued", topic=topic) if topic else t("research.queued_auto")}
+            "reply": reply_copy.copy(body.language, key, topic=topic)}
 
 
 #: How often it goes off to learn on its own, at most: per day, and how long between two.
@@ -1222,6 +1316,7 @@ def _research(twin_id: str, topic: str | None, job: dict[str, Any],
     this person's world -- and only when the frontier is empty does it ask the model for ideas.
     What it read goes into the sea as its own knowledge, and it tests itself on it.
     """
+    language = job.get("language")
     asked = topic is not None
     try:
         twin = _twin_or_404(twin_id)
@@ -1249,7 +1344,7 @@ def _research(twin_id: str, topic: str | None, job: dict[str, Any],
             picks = research.topics(_backend, who=who,
                                     recent="\n".join([*told[-8:], *learned[-8:]]), done=done)
             if not picks:
-                job.update(status="failed", error=t("research.found_nothing"))
+                job.update(status="failed", error=reply_copy.copy(language, "research.found_nothing"))
                 return
             topic, query = picks[0]["topic"], picks[0]["query"]
         job.update(name=topic, source=topic)
@@ -1258,32 +1353,44 @@ def _research(twin_id: str, topic: str | None, job: dict[str, Any],
         _remember_safely(_memory.finish_study, twin_id, gap_id, _notes_for_memory(notes),
                          who=who, topic=topic)
         if notes is None:
-            job.update(status="failed", error=t("research.found_nothing"))
+            job.update(status="failed", error=reply_copy.copy(language, "research.found_nothing"))
             if asked:
-                _note(twin_id, t("research.failed_note", topic=topic), job)
+                _note(twin_id, reply_copy.copy(language, "research.failed_note", topic=topic), job)
             return
-        system = _voice_system(twin_id, twin, _now())
+        system = reply_copy.system_language(_voice_system(twin_id, twin, _now()), language)
         history = _history(twin_id)
         judged = _run_pipeline(
             twin_id, notes["state_text"],
             {**notes["features"], "kind": "web", "title": notes["title"], "meta": notes["meta"],
              "excerpt": notes["excerpt"], "sources": notes["sources"],
              "learned": notes["learned"], "query": notes["query"]},
-            "research",
+            "research", language=language,
             render=lambda claim, confidence, _why: voice.opener(
                 _backend, system=system, history=history, claim=claim,
                 confidence=confidence, why=notes["state_text"],
             ),
         )
         job.update(status="done", context_id=judged["context_id"], learned=len(notes["learned"]))
+        if notes.get("learned"):
+            first_point = notes["learned"][0]["text"]
+            _remember_safely(
+                _memory.perceive_stimuli, twin_id,
+                events=[{
+                    "stimulus": "study_insight",
+                    "content": f"刚自学完「{topic}」：{first_point[:100]}",
+                    "urgency": 0.35, "value": 0.72, "care": 0.40,
+                    "dedup_key": f"study:{topic}",
+                }],
+                commit_reach=False,
+            )
         if not judged.get("spoke"):
             first = notes["learned"][0]["text"] if notes["learned"] else ""
-            _note(twin_id, t("research.done_note" if asked else "research.done_note_auto",
+            _note(twin_id, reply_copy.copy(language, "research.done_note" if asked else "research.done_note_auto",
                              topic=topic, count=len(notes["learned"]), first=first), job)
     except Exception as exc:          # a background job must never take the service with it
         job.update(status="failed", error=t("material.failed", reason=type(exc).__name__))
         if asked:
-            _note(twin_id, t("research.failed_note", topic=topic), job)
+            _note(twin_id, reply_copy.copy(language, "research.failed_note", topic=topic), job)
     finally:
         job["finished_at"] = _now()
 
@@ -1301,7 +1408,7 @@ def _notes_for_memory(notes: dict[str, Any] | None) -> dict[str, Any] | None:
             "sources": notes.get("sources") or [], "excerpt": notes.get("excerpt") or ""}
 
 
-def _maybe_research(twin_id: str, now: datetime) -> None:
+def _maybe_research(twin_id: str, now: datetime, language: Language | None = None) -> None:
     """On a tick: go and learn something on its own, if it has not lately.
 
     A thread, not the request: a tick is called by a scheduler that should not wait a minute
@@ -1318,7 +1425,8 @@ def _maybe_research(twin_id: str, now: datetime) -> None:
         return
     if past and now - _aware(past[-1]["observed_at"]) < timedelta(hours=RESEARCH_GAP_HOURS):
         return
-    job = _new_job(twin_id, t("research.choosing"), kind="research")
+    job = _new_job(twin_id, reply_copy.copy(language, "research.choosing"),
+                   kind="research", language=language)
     threading.Thread(target=_research, args=(twin_id, None, job), daemon=True).start()
 
 
@@ -1329,17 +1437,19 @@ def list_jobs(twin_id: str) -> dict[str, Any]:
     return {"twin_id": twin_id, "jobs": list(reversed(_jobs.get(twin_id, [])))}
 
 
-def _check_readable(source: str) -> None:
-    """Fail now, in their words, rather than later in a background job nobody watches."""
+def _check_readable(source: str, language: Language | None = None) -> None:
+    """Direct reads are available in the local demo. Signed-in users upload their own files."""
+    if not auth.demo_mode():
+        raise HTTPException(422, reply_copy.copy(language, "upload"))
     if _looks_like_url(source):
         return
     path = os.path.expanduser(source)
     if readers.can_read(path):
         return
     if not os.path.isdir(path):
-        raise HTTPException(422, t("git_observer.no_such_dir"))
+        raise HTTPException(422, "I could not find that folder." if language == "en" else t("git_observer.no_such_dir"))
     if not os.path.exists(os.path.join(path, ".git")):
-        raise HTTPException(422, t("git_observer.not_a_repo"))
+        raise HTTPException(422, "That folder is not a Git repository." if language == "en" else t("git_observer.not_a_repo"))
 
 
 def _study(twin_id: str, source: str, job: dict[str, Any]) -> None:
@@ -1368,6 +1478,7 @@ def _from_doc(doc: dict[str, Any], trigger: str) -> tuple[str, str, str, str, di
 def _learn(twin_id: str, job: dict[str, Any],
            read: Callable[[], tuple[str, str, str, str, dict[str, Any]]], source: str) -> None:
     """Read (whatever ``read`` does), learn what it says about them, judge it, keep it."""
+    language = job.get("language")
     try:
         twin = _twin_or_404(twin_id)
         scope, kind, trigger, state_text, features = read()
@@ -1381,12 +1492,12 @@ def _learn(twin_id: str, job: dict[str, Any],
         _remember_safely(_memory.absorb_material, twin_id, learned,
                          title=str(features.get("title") or source), excerpt=excerpt,
                          owner_name=twin.get("display_name"))
-        system = _voice_system(twin_id, twin, _now())
+        system = reply_copy.system_language(_voice_system(twin_id, twin, _now()), language)
         history = _history(twin_id)
         # Not invited: nobody is waiting on an answer, so it speaks only if what it concluded
         # clears the same bar as anything else it noticed by itself.
         judged = _run_pipeline(
-            twin_id, state_text, {**features, "learned": learned}, trigger,
+            twin_id, state_text, {**features, "learned": learned}, trigger, language=language,
             render=lambda claim, confidence, _why: voice.opener(
                 _backend, system=system, history=history, claim=claim,
                 confidence=confidence, why=state_text,
@@ -1395,8 +1506,8 @@ def _learn(twin_id: str, job: dict[str, Any],
         job.update(status="done", context_id=judged["context_id"], learned=len(learned))
         # Only when it did not already say something about it through the pipeline.
         if not judged.get("spoke"):
-            _note(twin_id, t("material.done", name=job["name"], count=len(learned))
-                  if learned else t("material.done_nothing", name=job["name"]), job)
+            _note(twin_id, reply_copy.copy(language, "material.done", name=job["name"], count=len(learned))
+                  if learned else reply_copy.copy(language, "material.done_nothing", name=job["name"]), job)
     except (readers.NotReadable, git_observer.NotARepository, connectors.ConnectError) as exc:
         job.update(status="failed", error=str(exc))
     except HTTPException as exc:
@@ -1406,7 +1517,7 @@ def _learn(twin_id: str, job: dict[str, Any],
     finally:
         job["finished_at"] = _now()
         if job["status"] == "failed":
-            _note(twin_id, t("material.failed_note", name=job["name"], reason=job["error"]), job)
+            _note(twin_id, reply_copy.copy(language, "material.failed_note", name=job["name"], reason=job["error"]), job)
 
 
 def _looks_like_url(source: str) -> bool:
@@ -1421,6 +1532,7 @@ def _run_pipeline(
     observed_at: datetime | None = None,
     *,
     invited: bool = False,
+    language: Language | None = None,
     render: Callable[[str, float, str], dict[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Everything after a situation exists, whoever noticed it.
@@ -1557,6 +1669,8 @@ def _run_pipeline(
     if spoken is not None and spoken.get("claim_said") is False:
         unsaid, spoken = spoken, None
         tone, reason = "silent", t("tone.below_bar")
+    if render and spoken is None and language == "en" and tone != "silent":
+        tone, reason = "silent", t("tone.nothing_falsifiable")
     text = (
         spoken["text"] if spoken else speaker.utterance(
             tone=tone, conclusion=conclusion, confidence=confidence, rule_text=rule_text,
@@ -1678,7 +1792,7 @@ class Tell(BaseModel):
     """What the person wants the twin to know. One box, their words."""
 
     text: str
-    language: Literal["zh", "en"] | None = None
+    language: Language | None = None
 
 
 @app.post("/v1/twins/{twin_id}/tell")
@@ -1722,16 +1836,16 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
     fixed: str | None = None
     if kind in ("path", "link"):
         try:
-            _check_readable(text)
+            _check_readable(text, body.language)
         except HTTPException as exc:
             kind, fixed = "cannot_read", str(exc.detail)
         else:
             # Handed something to read: say it was received and read it in the background.
             # The reply is short on purpose -- what it learns comes later, on the desk and in
             # the evening summary, not as a report in the same breath.
-            job = _new_job(twin_id, text)
+            job = _new_job(twin_id, text, language=body.language)
             background.add_task(_study, twin_id, text, job)
-            reply = t("material.queued", name=job["name"])
+            reply = reply_copy.copy(body.language, "material.queued", name=job["name"])
             _store.add_context({
                 "context_id": f"ctx_{uuid.uuid4().hex[:8]}", "twin_id": twin_id,
                 "state_text": text, "trigger": "told", "observed_at": now,
@@ -1743,10 +1857,10 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
     # Asked to go and read up on something: say so, and go.
     topic = incoming.research_topic(text) if kind not in ("path", "link", "cannot_read") else None
     if topic:
-        job = _new_job(twin_id, topic, kind="research")
+        job = _new_job(twin_id, topic, kind="research", language=body.language)
         gap = _remember_safely(_memory.ask_to_study, twin_id, topic, said=text)
         background.add_task(_research, twin_id, topic, job, gap["node_id"] if gap else None)
-        reply = t("research.queued", topic=topic)
+        reply = reply_copy.copy(body.language, "research.queued", topic=topic)
         _store.add_context({
             "context_id": f"ctx_{uuid.uuid4().hex[:8]}", "twin_id": twin_id,
             "state_text": text, "trigger": "told", "observed_at": now,
@@ -1756,11 +1870,7 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
                 "why_not": "research", "job": job, "stage": _stage_for(twin_id).as_dict()}
 
     # Read before this message is stored, so the history ends where the new line begins.
-    system = _voice_system(twin_id, twin, now, said=text)
-    if body.language == "zh":
-        system += "\n" + t("voice.reply_in_chinese")
-    elif body.language == "en":
-        system += "\nReply in English. Preserve names, code, and direct quotations."
+    system = reply_copy.system_language(_voice_system(twin_id, twin, now, said=text), body.language)
     history = _history(twin_id)
 
     def say(hint: tuple[str, float] | None = None) -> dict[str, Any] | None:
@@ -1776,7 +1886,9 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
                         history=history, said=text)
             if kind == "who_are_you" else say()
         )
-        reply = spoken["text"] if spoken else (fixed or incoming.reply_for(kind) or "")
+        fallback = (reply_copy.copy(body.language, kind if kind in reply_copy.FIXED_ZH_KEYS else "generic")
+                    if body.language == "en" else incoming.reply_for(kind))
+        reply = spoken["text"] if spoken else (fixed or fallback or "")
         context_id = f"ctx_{uuid.uuid4().hex[:8]}"
         # Kept as a context so the thread still shows what they said, with the trigger naming
         # why nothing was judged. Contexts are evidence; only judgments are commitments.
@@ -1851,7 +1963,7 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
     judged = _run_pipeline(
         twin_id, text,
         {"basis": t("tell.basis"), "no_intervention": t("tell.no_intervention")},
-        "told", invited=True, render=render,
+        "told", invited=True, language=body.language, render=render,
     )
 
     reply = judged.get("utterance")
@@ -1863,7 +1975,9 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
         if spoken is None:
             spoken = say()
             _meter_voice(twin_id, judged["context_id"], spoken)
-        reply = spoken["text"] if spoken else (judged.get("silence_reason") or "")
+        fallback = (reply_copy.copy(body.language, "generic") if body.language
+                    else (judged.get("silence_reason") or ""))
+        reply = spoken["text"] if spoken else fallback
         bubbles = spoken["bubbles"] if spoken else [reply]
         _store.set_context_reply(judged["context_id"], {"reply": reply, "bubbles": bubbles})
 
@@ -1882,8 +1996,12 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
     }
 
 
+class TickRequest(BaseModel):
+    language: Language | None = None
+
+
 @app.post("/v1/twins/{twin_id}/tick")
-def tick(twin_id: str) -> dict[str, Any]:
+def tick(twin_id: str, body: TickRequest | None = None) -> dict[str, Any]:
     """Give the twin a chance to notice something on its own. Safe to call on a schedule.
 
     This is the answer to "what makes it speak when nobody has told it anything". Three of the
@@ -1897,6 +2015,7 @@ def tick(twin_id: str) -> dict[str, Any]:
     """
     twin = _twin_or_404(twin_id)
     now = _now()
+    language = body.language if body else None
 
     onto_row = _store.get_ontology(twin_id)
     if onto_row is None:
@@ -1936,7 +2055,7 @@ def tick(twin_id: str) -> dict[str, Any]:
     if local_hour >= DIGEST_HOUR:
         _digest(twin_id, twin, now)
     # And go and read up on something by itself, now and then.
-    _maybe_research(twin_id, now)
+    _maybe_research(twin_id, now, language)
     # The memory layer's own heartbeat: the night's consolidation, and coming back to ask
     # about something it tried and failed to learn.
     _memory_heartbeat(twin_id, twin)
@@ -1956,12 +2075,12 @@ def tick(twin_id: str) -> dict[str, Any]:
     _promotion_ask(twin_id, now)
 
     if situation.get("kind") == "material":
-        return _material_ask(twin_id, situation, now)
+        return _material_ask(twin_id, situation, now, language)
 
-    system = _voice_system(twin_id, twin, now)
+    system = reply_copy.system_language(_voice_system(twin_id, twin, now), language)
     history = _history(twin_id)
     return _run_pipeline(
-        twin_id, situation["state_text"], situation["features"], situation["trigger"],
+        twin_id, situation["state_text"], situation["features"], situation["trigger"], language=language,
         # When it starts the conversation itself, the claim still comes out in its own words,
         # with what made it bring this up now as the reason.
         render=lambda claim, confidence, _why: voice.opener(
@@ -1971,8 +2090,48 @@ def tick(twin_id: str) -> dict[str, Any]:
     )
 
 
+def _render_proactive(twin_id: str, twin: dict[str, Any], action: dict[str, Any]) -> str:
+    """Phrase an inner thought in the twin's own voice, falling back to its raw content."""
+    content = str(action.get("content") or "").strip()
+    try:
+        system = _voice_system(twin_id, twin, _now())
+        history = _history(twin_id)
+        spoken = voice.opener(
+            _backend, system=system, history=history, claim=content,
+            confidence=float(action.get("drive") or 0.7),
+            why=str(action.get("stimulus") or "proactive"),
+        )
+        if spoken and spoken.strip():
+            return spoken.strip()
+    except Exception:
+        pass
+    return content
+
+
 def _memory_heartbeat(twin_id: str, twin: dict[str, Any]) -> None:
     plan = _remember_safely(_memory.decide, twin_id, twin.get("timezone")) or []
+    handled_promises: set[str] = set()
+    handled_gaps: set[str] = set()
+    # Route consciousness-driven proactive thoughts first so quiet hours / cooldown / ignore
+    # backoff govern outreach, and avoid duplicate legacy remind/ask notes for the same node.
+    for action in plan:
+        if action["do"] == "proactive":
+            msg = _render_proactive(twin_id, twin, action)
+            if msg:
+                _note(twin_id, msg)
+            stim = action.get("stimulus")
+            basis = list(action.get("basis_nodes") or [])
+            if stim == "promise_due":
+                for nid in basis:
+                    _remember_safely(_memory.mark_reminded, twin_id, nid)
+                    handled_promises.add(nid)
+            elif stim == "gap_blocked":
+                for nid in basis:
+                    gap = _memory.store.get_node(nid)
+                    if gap is not None:
+                        gap["attrs"]["asked_owner"] = True
+                        _memory.store.put_node(gap)
+                        handled_gaps.add(nid)
     for action in plan:
         if action["do"] == "consolidate":
             threading.Thread(target=_remember_safely, args=(_memory.consolidate, twin_id),
@@ -1983,21 +2142,16 @@ def _memory_heartbeat(twin_id: str, twin: dict[str, Any]) -> None:
                              daemon=True).start()
         elif action["do"] == "purge":
             _remember_safely(_memory.purge_raw, twin_id)
-        elif action["do"] == "remind":
-            # Once per promise and day: the reminder is the point of remembering it at all.
-            when = str(action.get("due_at") or "").replace("T", " ")
-            _note(twin_id, t("memory.remind", label=action["label"], when=when))
-            _remember_safely(_memory.mark_reminded, twin_id, action["node_id"])
-        elif action["do"] == "ask":
-            gap = _memory.store.get_node(action["gap_id"])
-            if gap is None:
-                continue
-            gap["attrs"]["asked_owner"] = True
-            _memory.store.put_node(gap)
-            _note(twin_id, t("memory.ask_gap", topic=action["topic"]))
+        elif action["do"] == "remind" and action["node_id"] not in handled_promises:
+            # Gate suppressed or deferred this reminder; do not bypass Speaking Drive Gate.
+            continue
+        elif action["do"] == "ask" and action["gap_id"] not in handled_gaps:
+            # Gate suppressed or deferred this gap question; do not bypass Speaking Drive Gate.
+            continue
 
 
-def _material_ask(twin_id: str, situation: dict[str, Any], now: datetime) -> dict[str, Any]:
+def _material_ask(twin_id: str, situation: dict[str, Any], now: datetime,
+                  language: Language | None = None) -> dict[str, Any]:
     """Ask for something to look at. Not a judgment, and deliberately not sealed as one.
 
     There is no claim in "please show me something", so there is nothing to be right or wrong
@@ -2009,6 +2163,11 @@ def _material_ask(twin_id: str, situation: dict[str, Any], now: datetime) -> dic
     morning is not eager, it is a nag, and the person has already said no.
     """
     options = situation["options"]
+    if language == "en":
+        situation = {**situation, "question": reply_copy.copy(language, "material_question"),
+                     "why": reply_copy.copy(language, "material_why")}
+        options = [{**option, "label": reply_copy.copy(language, f"material_{option['id']}")}
+                   for option in options]
     existing = next(
         (a for a in _store.open_asks(twin_id) if (a.get("meta") or {}).get("kind") == "material"),
         None,

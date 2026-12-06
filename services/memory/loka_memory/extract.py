@@ -100,7 +100,10 @@ def reply_schema(schema: SeaSchema) -> dict[str, Any]:
         "facts": arr(obj({"subject": STR, "attribute": STR, "value": STR, "quote": STR})),
         "links": arr(obj({"src": STR, "rel": {"type": "string", "enum": rels}, "dst": STR})),
         "event": single, "judgment": single, "significance": NUM, "emotion": NUM,
-        "personality": arr(obj({key: STR for key in behavior.FIELDS})),
+        "personality": arr(obj({
+            **{key: STR for key in behavior.FIELDS},
+            "dimension": {"type": "string", "enum": sorted(behavior.VALID_DIMENSIONS)},
+        })),
     })
 
 

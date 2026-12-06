@@ -32,7 +32,28 @@ DECAY_BASE = {1: 0.05, 2: 0.012, 3: 0.003, 4: 0.0}
 PRIVACY_OF = {
     "concept": 0.0, "source": 0.0, "topic": 0.1, "project": 0.2, "person": 0.3,
     "fact": 0.3, "event": 0.4, "promise": 0.4, "judgment": 0.5, "tendency": 0.6, "value": 0.6,
+    "mood": 1.0, "preference": 1.0, "habit": 1.0, "decisiontrait": 1.0,
 }
+
+#: Alignment with the 4-layer Temporal Profile schema (P_t) used by the behavioral prediction
+#: pipeline: identity_attributes, long_term_dispositions, life_stage_attributes, situational_states.
+PROFILE_LAYER_OF = {
+    "mood": "situational_states",
+    "preference": "long_term_dispositions",
+    "habit": "long_term_dispositions",
+    "decisiontrait": "long_term_dispositions",
+    "tendency": "long_term_dispositions",
+    "value": "long_term_dispositions",
+    "project": "life_stage_attributes",
+    "promise": "life_stage_attributes",
+    "fact": "life_stage_attributes",
+    "person": "identity_attributes",
+}
+
+
+def profile_layer_of(kind: str) -> str | None:
+    """Which Temporal Profile layer (P_t) a sea node kind projects into, if any."""
+    return PROFILE_LAYER_OF.get(kind)
 
 
 def layer_of(kind: str) -> int | str:

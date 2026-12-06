@@ -120,14 +120,26 @@ def _set_fact(mem: Any, twin_id: str, subject_node: Row, attribute: str, value: 
         add_evidence(mem.store, current, level="quote", quote=quote,
                      record_id=record["record_id"])
         return current
-    fact = new_node(twin_id, "fact", label, ontology_version=mem.schema_for(twin_id).version,
-                    summary=value, origin=origin, state="active", at=at, q=0.85,
-                    slot_key=slot, version=(current["version"] + 1) if current else 1)
+    sys_now = mem.now().isoformat()
+    fact = new_node(
+        twin_id, "fact", label, ontology_version=mem.schema_for(twin_id).version,
+        summary=value, origin=origin, state="active", at=at, q=0.85,
+        slot_key=slot, version=(current["version"] + 1) if current else 1,
+        attrs={
+            "subject_id": subject_node["node_id"], "attribute": attribute,
+            "valid_from": at.isoformat(), "valid_to": None,
+            "valid_at": at.isoformat(), "invalid_at": None, "expired_at": None,
+            "ingested_at": sys_now,
+        },
+    )
     mention(fact, at, by_owner=True)
     if current is not None:
         current["superseded_by"] = fact["node_id"]
         current["state"] = "archived"
         current["updated_at"] = at
+        current["attrs"]["valid_to"] = at.isoformat()
+        current["attrs"]["invalid_at"] = at.isoformat()
+        current["attrs"]["expired_at"] = sys_now
         mem.store.put_node(current)
         fact["attrs"]["supersedes"] = current["node_id"]
     mem.store.put_node(fact)
@@ -136,7 +148,51 @@ def _set_fact(mem: Any, twin_id: str, subject_node: Row, attribute: str, value: 
     if mem.schema_for(twin_id).allows("concerns", "fact", subject_node["kind"]):
         link(mem.store, twin_id, fact["node_id"], subject_node["node_id"], "concerns",
              weight=0.6, evidence_id=evidence_id)
+    _detect_fact_conflicts(mem, twin_id, subject_node, fact, attribute, value)
     return fact
+
+
+_NEG_MARKS = ("不", "没", "非", "拒绝", "禁止", "取消", "停止", "no ", "not ", "never ", "cancel")
+
+
+def _detect_fact_conflicts(
+    mem: Any, twin_id: str, subject_node: Row, new_fact: Row, attribute: str, value: str,
+) -> list[str]:
+    """Graphiti-style local conflict detection: inspect only active facts about the same subject."""
+    if not mem.schema_for(twin_id).allows("contradicts", "fact", "fact"):
+        return []
+    new_attr = norm_label(attribute)
+    new_val = norm_label(value)
+    new_neg = any(m in value.lower() for m in _NEG_MARKS)
+    conflicts: list[str] = []
+
+    # Collect active facts referencing this subject (via attrs.subject_id or concerns edge)
+    linked_ids = {
+        e["src"] for e in mem.store.list_edges(twin_id)
+        if e["rel"] == "concerns" and e["dst"] == subject_node["node_id"]
+    }
+    for other in mem.store.list_nodes(twin_id, kinds=("fact",), states=("active",)):
+        if other["node_id"] == new_fact["node_id"] or other.get("superseded_by"):
+            continue
+        if other.get("slot_key") == new_fact.get("slot_key"):
+            continue
+        other_subj = (other.get("attrs") or {}).get("subject_id")
+        if other_subj != subject_node["node_id"] and other["node_id"] not in linked_ids:
+            continue
+        other_attr = norm_label(str((other.get("attrs") or {}).get("attribute") or other["label"]))
+        other_val = norm_label(str(other.get("summary") or ""))
+        if not other_val or other_val == new_val:
+            continue
+        # Detect conflict when attribute names strongly overlap OR values are direct polarity opposites
+        attr_overlap = bool(new_attr and other_attr and (new_attr in other_attr or other_attr in new_attr))
+        other_neg = any(m in (other.get("summary") or "").lower() for m in _NEG_MARKS)
+        polarity_flip = (new_neg != other_neg) and (
+            new_val.lstrip("不没非") in other_val or other_val.lstrip("不没非") in new_val
+        )
+        if attr_overlap or polarity_flip:
+            link(mem.store, twin_id, new_fact["node_id"], other["node_id"], "contradicts", weight=0.8)
+            conflicts.append(other["node_id"])
+    return conflicts
 
 
 def local_day(at: datetime, zone: str | None) -> str:
@@ -289,6 +345,9 @@ def apply(mem: Any, twin_id: str, record: Row, result: dict[str, Any], *, origin
         if node.get("embedding"):
             mem.store.put_node(node)
     mem.store.update_record(record["record_id"], meta=meta)
+    if touched:
+        from . import profile_v2
+        profile_v2.refresh_core_memory(mem, twin_id, at=at)
     out["written"] = [{"node_id": n["node_id"], "kind": n["kind"], "label": n["label"],
                        "state": n["state"]} for n in touched]
     return out

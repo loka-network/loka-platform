@@ -38,7 +38,7 @@ class Store(ABC):
     @abstractmethod
     def get_twin(self, twin_id: str) -> Row | None: ...
     @abstractmethod
-    def list_twins(self) -> list[Row]: ...
+    def list_twins(self, *, owner_subject: str | None = None) -> list[Row]: ...
     @abstractmethod
     def update_profile(self, twin_id: str, profile: Row, resident_context: str) -> None: ...
 
@@ -111,6 +111,8 @@ class Store(ABC):
     @abstractmethod
     def add_ask(self, row: Row) -> None: ...
     @abstractmethod
+    def get_ask(self, ask_id: str) -> Row | None: ...
+
     def open_asks(self, twin_id: str) -> list[Row]: ...
     @abstractmethod
     def answer_ask(self, ask_id: str, answer: str) -> Row | None: ...
@@ -159,8 +161,9 @@ class MemoryStore(Store):
         row = self._twins.get(twin_id)
         return dict(row) if row else None
 
-    def list_twins(self) -> list[Row]:
-        return [dict(r) for r in self._twins.values()]
+    def list_twins(self, *, owner_subject: str | None = None) -> list[Row]:
+        return [dict(row) for row in self._twins.values()
+                if owner_subject is None or row.get("owner_subject") == owner_subject]
 
     def update_profile(self, twin_id: str, profile: Row, resident_context: str) -> None:
         row = self._twins.get(twin_id)
@@ -361,6 +364,10 @@ class MemoryStore(Store):
             "answer": None, "answered_at": None, "meta": {}, "created_at": _now(), **row
         }
 
+    def get_ask(self, ask_id: str) -> Row | None:
+        row = self._asks.get(ask_id)
+        return dict(row) if row else None
+
     def open_asks(self, twin_id: str) -> list[Row]:
         return [
             dict(r)
@@ -468,15 +475,15 @@ class PostgresStore(Store):
             """INSERT INTO twins (twin_id, display_name, nostr_pubkey, npub, eth_address,
                                   chain_id, key_custody, wallet_state, profile,
                                   resident_context, quiet_hours, timezone,
-                                  cold_start_until, daily_speak_cap, created_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb,%s,%s,%s,%s)""",
+                                  cold_start_until, daily_speak_cap, created_at, owner_subject)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb,%s,%s,%s,%s,%s)""",
             (
                 row["twin_id"], row["display_name"], row["nostr_pubkey"], row["npub"],
                 row["eth_address"], row.get("chain_id"), row.get("key_custody", "managed"),
                 row.get("wallet_state", "created"), self._j(row.get("profile") or {}),
                 row.get("resident_context", ""), self._j(row.get("quiet_hours") or []),
                 row.get("timezone", "UTC"), row["cold_start_until"],
-                row.get("daily_speak_cap", 3), row.get("created_at", _now()),
+                row.get("daily_speak_cap", 3), row.get("created_at", _now()), row.get("owner_subject"),
             ),
         )
 
@@ -496,8 +503,11 @@ class PostgresStore(Store):
         rows = self._q("SELECT * FROM twins WHERE twin_id = %s", (twin_id,))
         return rows[0] if rows else None
 
-    def list_twins(self) -> list[Row]:
-        return self._q("SELECT * FROM twins ORDER BY created_at DESC")
+    def list_twins(self, *, owner_subject: str | None = None) -> list[Row]:
+        if owner_subject is None:
+            return self._q("SELECT * FROM twins ORDER BY created_at DESC")
+        return self._q("SELECT * FROM twins WHERE owner_subject=%s ORDER BY created_at DESC",
+                       (owner_subject,))
 
     # grants
     def set_grant(self, twin_id: str, scope: str, granted: bool) -> None:
@@ -746,6 +756,10 @@ class PostgresStore(Store):
                 self._j(row["options"]), row["reason"], self._j(row.get("meta") or {}),
             ),
         )
+
+    def get_ask(self, ask_id: str) -> Row | None:
+        rows = self._q("SELECT * FROM asks WHERE ask_id=%s", (ask_id,))
+        return rows[0] if rows else None
 
     def open_asks(self, twin_id: str) -> list[Row]:
         return self._q(

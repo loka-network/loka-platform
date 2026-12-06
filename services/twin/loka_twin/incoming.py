@@ -133,6 +133,10 @@ def research_topic(text: str) -> str | None:
     stripped = text.strip()
     if _asks_whether(stripped):
         return None
+    english = re.match(r"^(?:please\s+)?(?:look up|research|search for|find out about)\s+(.+)$",
+                       stripped, re.I)
+    if english:
+        return english.group(1).strip().rstrip("?!.").strip() or None
     for mark in sorted(t("research.marks"), key=len, reverse=True):
         at = stripped.find(mark)
         if at == -1 or at > 6:

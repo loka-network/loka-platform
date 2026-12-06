@@ -13,7 +13,10 @@ from datetime import datetime
 from typing import Any
 
 from . import consolidate as consolidating
-from . import behavior, gaps, kinds, mastery, promises, rehearse, retention, runtime, write
+from . import (
+    behavior, gaps, kinds, mastery, proactive, profile_v2, promises, rehearse,
+    retention, runtime, write,
+)
 from . import recall as recalling
 from .embed import Embedder, build_embedder
 from .layers import layer_of
@@ -176,29 +179,20 @@ class Memory:
     def recall(self, twin_id: str, query: str, **kw: Any) -> dict[str, Any]:
         return recalling.recall(self, twin_id, query, **kw)
 
+    def core_memory(self, twin_id: str, *, refresh: bool = False) -> dict[str, Any]:
+        """Letta-style persistent Core Memory block."""
+        if refresh:
+            return profile_v2.refresh_core_memory(self, twin_id)
+        return profile_v2.get_core_memory(self, twin_id)
+
     def profile_text(self, twin_id: str, limit: int = PROFILE_CHARS) -> str:
-        """The stable part of what the voice is given: once per session, not per turn."""
-        nodes = [node for node in self.store.list_nodes(twin_id, states=("active",))
-                 if not node.get("sealed")]
-        owner = next((n for n in nodes if (n.get("attrs") or {}).get("is_owner")), None)
-        values = [n for n in nodes if n["kind"] == "value"]
-        projects = sorted((n for n in nodes if n["kind"] == "project"),
-                          key=lambda n: (n["stability"], n["mentions"]), reverse=True)[:4]
-        tendencies = sorted((n for n in nodes if n["kind"] == "tendency"),
-                            key=lambda n: n["q"], reverse=True)[:4]
-        lines = []
-        if owner and owner.get("summary"):
-            lines.append(f"这个人：{owner['summary']}")
-        if values:
-            lines.append("TA 认定的核心价值：" + "；".join(v["label"] for v in values))
-        if projects:
-            lines.append("在做的事：" + "；".join(
-                p["label"] + (f"（{clip(p['summary'], 40)}）" if p.get("summary")
-                              and p["summary"] != p["label"] else "") for p in projects))
-        if tendencies:
-            lines.append("习惯倾向（影响语气，不要复述）：" + "；".join(t["label"]
-                                                               for t in tendencies))
-        return clip("\n".join(lines), limit)
+        """The stable part of what the voice is given: backed by the persistent Core Memory block."""
+        block = profile_v2.refresh_core_memory(self, twin_id)
+        return clip(block.get("rendered_text") or "", limit)
+
+    def temporal_profile(self, twin_id: str, *, as_of: datetime | None = None) -> dict[str, Any]:
+        """Project the live sea at `as_of` into the 4-layer + 15-dimension Temporal Profile (P_t)."""
+        return profile_v2.project(self, twin_id, as_of=as_of)
 
     def scene(self, twin_id: str, query: str, *, audience: str = "owner",
               trust: float = 1.0) -> dict[str, Any]:
@@ -207,8 +201,10 @@ class Memory:
         return {"profile": self.profile_text(twin_id) if audience == "owner" else "",
                 "recall": recalling.render(found["chosen"], RECALL_CHARS),
                 "chosen": found["chosen"], "diagnosis": found["diagnosis"],
-                "behavior": behavior.guidance(self, twin_id, query) if audience == "owner" else [],
+                "behavior": found.get("traits", []) if audience == "owner" else [],
                 "decision_feedback": rehearse.feedback_context(self, twin_id, query)
+                if audience == "owner" else [],
+                "gentle_thoughts": proactive.gentle_queue(self, twin_id)
                 if audience == "owner" else [],
                 "trace_id": found["trace_id"], "ontology_version": self.schema.version}
 
@@ -275,6 +271,37 @@ class Memory:
 
     def status(self, twin_id: str) -> dict[str, Any]:
         return runtime.status(self, twin_id)
+
+    # consciousness-driven proactive thoughts ─────────────────────────────────────────────
+    def thoughts(self, twin_id: str, *, zone: str | None = None) -> dict[str, Any]:
+        return proactive.summary(self, twin_id, zone=zone)
+
+    def perceive_stimuli(
+        self,
+        twin_id: str,
+        events: list[dict[str, Any]] | None = None,
+        *,
+        zone: str | None = None,
+        user_busy: bool = False,
+        commit_reach: bool = True,
+    ) -> dict[str, Any]:
+        added = proactive.perceive_and_think(self, twin_id, events=events, zone=zone)
+        gated = proactive.evaluate_gate(
+            self, twin_id, zone=zone, user_busy=user_busy, commit_reach=commit_reach,
+        )
+        return {"added": added["added"], "expired": added["expired"], **gated}
+
+    def thought_feedback(self, twin_id: str, thought_id: str, reaction: str) -> dict[str, Any]:
+        try:
+            return proactive.record_feedback(self, twin_id, thought_id, reaction)
+        except LookupError:
+            raise NotFound(thought_id) from None
+        except ValueError as exc:
+            raise Refused(str(exc)) from None
+
+    def mark_owner_engaged(self, twin_id: str, *,
+                           consumed_thought_ids: list[str] | None = None) -> None:
+        proactive.mark_owner_engaged(self, twin_id, consumed_thought_ids=consumed_thought_ids)
 
     # reading the sea ─────────────────────────────────────────────────────────────────────
     def sea(self, twin_id: str, *, include_archived: bool = False) -> dict[str, Any]:
@@ -377,6 +404,7 @@ class Memory:
         if action == "right":
             n["q"] = max(float(n["q"]), 0.95)
             n["attrs"]["verdict"] = "right"
+            n["attrs"]["evidence_type"] = "self_confirmed"
             if n["state"] == "candidate" and n["kind"] not in ("value",):
                 n["state"] = "active"
         elif action == "wrong":
@@ -402,6 +430,7 @@ class Memory:
             n["state"], n["locked"], n["q"] = "active", True, 1.0
             n["attrs"]["needs_owner_confirm"] = False
             n["attrs"]["confirmed_at"] = at.isoformat()
+            n["attrs"]["evidence_type"] = "self_confirmed"
             history = self.store.get_state(twin_id, "value_history") or []
             history.append({"at": at.isoformat(), "node_id": node_id, "label": n["label"],
                             "act": "confirm"})
@@ -421,6 +450,7 @@ class Memory:
             raise Refused(f"unknown action {action}")
         n["updated_at"] = at
         self.store.put_node(n)
+        profile_v2.refresh_core_memory(self, twin_id, at=at)
         return public(n)
 
     def _node(self, twin_id: str, node_id: str) -> Row:

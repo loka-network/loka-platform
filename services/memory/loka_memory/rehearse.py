@@ -25,7 +25,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from . import promises
+from . import behavior, promises
 from .model import BOOL, NUM, STR, arr, ask, obj
 from .store import Row
 from .text import clamp, clip, parse_object, tokens
@@ -108,9 +108,11 @@ def _aware(moment: datetime, ref: datetime) -> datetime:
 
 
 def _basis(mem: Any, twin_id: str) -> dict[str, Row]:
-    """What a prediction may lean on: tendencies, values, and recent choices."""
-    nodes = [n for n in mem.store.list_nodes(twin_id, kinds=("tendency", "value"),
-                                             states=("active",))]
+    """What a prediction may lean on: tendencies, values, behavior traits, and recent choices."""
+    at = mem.now()
+    nodes = [n for n in mem.store.list_nodes(
+        twin_id, kinds=("tendency", "value", "habit", "decisiontrait", "preference", "mood"),
+        states=("active",)) if not n.get("superseded_by") and behavior.current(n, at)]
     nodes += mem.store.list_nodes(twin_id, kinds=("judgment",), states=("active",))[-12:]
     return {f"b{i + 1}": n for i, n in enumerate(nodes) if not n.get("sealed")}
 
@@ -135,15 +137,26 @@ def run(mem: Any, twin_id: str, at: datetime | None = None) -> dict[str, Any]:
     return {"rehearsed": made}
 
 
+def _format_basis_line(key: str, node: Row) -> str:
+    labels = {
+        "tendency": "倾向", "value": "价值观", "judgment": "取舍",
+        "habit": "习惯", "decisiontrait": "决策特征", "preference": "偏好", "mood": "当下状态",
+    }
+    tag = labels.get(node["kind"], node["kind"])
+    attrs = node.get("attrs") or {}
+    if node["kind"] in behavior.KINDS and (attrs.get("trigger") or attrs.get("response")):
+        cond = attrs.get("trigger") or attrs.get("scope") or ""
+        resp = attrs.get("response") or ""
+        detail = f"（{cond} → {resp}）" if cond and resp else f"：{clip(resp or cond, 60)}"
+        return f"{key}. [{tag}] {node['label']}{detail}"
+    return (f"{key}. [{tag}] {node['label']}"
+            + (f"：{clip(node['summary'], 50)}" if node.get("summary") else ""))
+
+
 def _predict(mem: Any, twin_id: str, situation: str, about_node: str | None,
              due_at: datetime | None, at: datetime, language: str = "zh") -> Row | None:
     basis = _basis(mem, twin_id)
-    labels = {"tendency": "倾向", "value": "价值观", "judgment": "取舍"}
-    listing = "\n".join(
-        f"{key}. [{labels[node['kind']]}] {node['label']}"
-        + (f"：{clip(node['summary'], 50)}" if node.get("summary") else "")
-        for key, node in basis.items()
-    ) or "（还没有）"
+    listing = "\n".join(_format_basis_line(key, node) for key, node in basis.items()) or "（还没有）"
     previous = feedback_context(mem, twin_id, situation)
     examples = "\n".join(
         f"{clip(item['situation'], 100)} → {item['choice']}（{clip(item['reason'], 100)}）"

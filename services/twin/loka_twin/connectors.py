@@ -394,3 +394,251 @@ def files_doc(scope: str, name: str, files: list[dict[str, str]]) -> dict[str, A
     doc["meta"] = t("connectors.files_meta", count=len(files))
     doc["features"] = {**doc.get("features", {}), "files": len(files)}
     return doc
+
+
+# ══════════════════════════════════════════ Notion ═══════════════════════════════════════
+
+NOTION_API = "https://api.notion.com/v1"
+NOTION_VERSION = "2022-06-28"
+
+
+def _notion_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Notion-Version": NOTION_VERSION,
+        "Content-Type": "application/json",
+    }
+
+
+def _notion_title(item: dict[str, Any]) -> str:
+    # Database title
+    if isinstance(item.get("title"), list):
+        txt = "".join(str(x.get("plain_text") or "") for x in item["title"]).strip()
+        if txt:
+            return txt
+    # Page properties title
+    props = item.get("properties")
+    if isinstance(props, dict):
+        for prop in props.values():
+            if isinstance(prop, dict) and prop.get("type") == "title":
+                txt = "".join(str(x.get("plain_text") or "") for x in prop.get("title") or []).strip()
+                if txt:
+                    return txt
+    return "Untitled"
+
+
+def notion_check(token: str) -> str:
+    """Verify a Notion Internal Integration Token (read-only) and return its workspace/bot label."""
+    try:
+        with httpx.Client(timeout=TIMEOUT, headers=_notion_headers(token)) as client:
+            r = client.get(f"{NOTION_API}/users/me")
+    except httpx.HTTPError as exc:
+        raise ConnectError("Cannot reach Notion API. Please check your network and try again.") from exc
+    if r.status_code == 401:
+        raise ConnectError("Invalid Notion integration token. Please check and paste a valid secret.")
+    if r.status_code >= 400:
+        raise ConnectError(f"Notion rejected the request (HTTP {r.status_code}).")
+    data = r.json() if r.content else {}
+    bot = data.get("bot") if isinstance(data.get("bot"), dict) else {}
+    ws = bot.get("workspace_name") or data.get("name") or "Workspace"
+    return str(ws)
+
+
+def notion_fetch(token: str) -> dict[str, Any]:
+    """Read recently updated pages/databases shared with the Notion integration."""
+    account = notion_check(token)
+    try:
+        with httpx.Client(timeout=TIMEOUT, headers=_notion_headers(token)) as client:
+            r = client.post(
+                f"{NOTION_API}/search",
+                json={"page_size": 25, "sort": {"direction": "descending", "timestamp": "last_edited_time"}},
+            )
+            if r.status_code >= 400:
+                raise ConnectError(f"Notion search failed (HTTP {r.status_code}).")
+            results = (r.json() or {}).get("results") or []
+            lines: list[str] = []
+            for item in results[:20]:
+                if not isinstance(item, dict):
+                    continue
+                title = _notion_title(item)
+                edited = str(item.get("last_edited_time") or "")[:10]
+                kind = str(item.get("object") or "page")
+                snippet = ""
+                if kind == "page" and len(lines) < 6 and item.get("id"):
+                    br = client.get(f"{NOTION_API}/blocks/{item['id']}/children", params={"page_size": 6})
+                    if br.status_code == 200:
+                        blocks = (br.json() or {}).get("results") or []
+                        texts: list[str] = []
+                        for blk in blocks:
+                            btype = blk.get("type")
+                            body = blk.get(btype) if isinstance(btype, str) else None
+                            rich = body.get("rich_text") if isinstance(body, dict) else None
+                            if isinstance(rich, list):
+                                s = "".join(str(x.get("plain_text") or "") for x in rich).strip()
+                                if s:
+                                    texts.append(s)
+                        if texts:
+                            snippet = " — " + " ".join(texts)[:220]
+                lines.append(f"- [{edited}] {title}{snippet}")
+    except ConnectError:
+        raise
+    except httpx.HTTPError as exc:
+        raise ConnectError("Cannot fetch pages from Notion API.") from exc
+
+    if not lines:
+        raise ConnectError("No shared pages found. Share at least one Notion page with your integration first.")
+    excerpt = "\n".join(lines)[:EXCERPT_CHARS]
+    return {
+        "scope": "notion",
+        "kind": "notion",
+        "title": f"Notion · {account}",
+        "meta": f"{len(lines)} recent pages",
+        "excerpt": excerpt,
+        "state_text": f"Recent Notion workspace pages and notes:\n{excerpt[:2000]}",
+        "features": {"pages": len(lines)},
+        "account": f"Notion · {account}",
+    }
+
+
+# ══════════════════════════════════════════ Slack ════════════════════════════════════════
+
+SLACK_API = "https://slack.com/api"
+
+
+def slack_check(token: str) -> str:
+    """Verify a read-only Slack Bot/User OAuth token via auth.test."""
+    try:
+        with httpx.Client(timeout=TIMEOUT, headers={"Authorization": f"Bearer {token}"}) as client:
+            r = client.post(f"{SLACK_API}/auth.test")
+    except httpx.HTTPError as exc:
+        raise ConnectError("Cannot reach Slack API. Please check your network and try again.") from exc
+    data = r.json() if r.content else {}
+    if r.status_code >= 400 or not data.get("ok"):
+        raise ConnectError(f"Slack token check failed: {data.get('error') or f'HTTP {r.status_code}'}")
+    team = data.get("team") or "Workspace"
+    user = data.get("user") or ""
+    return f"{team} ({user})" if user else str(team)
+
+
+def slack_fetch(token: str) -> dict[str, Any]:
+    """Read recent messages from Slack channels the read-only token has been invited to."""
+    account = slack_check(token)
+    headers = {"Authorization": f"Bearer {token}"}
+    lines: list[str] = []
+    chan_count = 0
+    msg_count = 0
+    try:
+        with httpx.Client(timeout=TIMEOUT, headers=headers) as client:
+            cr = client.get(
+                f"{SLACK_API}/conversations.list",
+                params={"limit": 12, "exclude_archived": "true", "types": "public_channel,private_channel"},
+            )
+            cdata = cr.json() if cr.content else {}
+            if not cdata.get("ok"):
+                raise ConnectError(f"Slack channel list failed: {cdata.get('error') or 'missing channels:read scope'}")
+            channels = [c for c in (cdata.get("channels") or []) if isinstance(c, dict)][:8]
+            for ch in channels:
+                cid = ch.get("id")
+                cname = ch.get("name") or cid
+                if not cid:
+                    continue
+                hr = client.get(f"{SLACK_API}/conversations.history", params={"channel": cid, "limit": 8})
+                hdata = hr.json() if hr.content else {}
+                if not hdata.get("ok"):
+                    continue
+                msgs = [m for m in (hdata.get("messages") or [])
+                        if isinstance(m, dict) and not m.get("subtype") and str(m.get("text") or "").strip()]
+                if not msgs:
+                    continue
+                chan_count += 1
+                lines.append(f"## #{cname}")
+                for m in msgs[:6]:
+                    msg_count += 1
+                    lines.append(f"- {str(m['text']).strip()[:240]}")
+    except ConnectError:
+        raise
+    except httpx.HTTPError as exc:
+        raise ConnectError("Cannot fetch channel history from Slack API.") from exc
+
+    if not msg_count:
+        raise ConnectError("No readable Slack messages found. Invite your read-only app to at least one channel.")
+    excerpt = "\n".join(lines)[:EXCERPT_CHARS]
+    return {
+        "scope": "slack",
+        "kind": "slack",
+        "title": f"Slack · {account}",
+        "meta": f"{chan_count} channels · {msg_count} messages",
+        "excerpt": excerpt,
+        "state_text": f"Recent Slack workspace discussions:\n{excerpt[:2000]}",
+        "features": {"channels": chan_count, "messages": msg_count},
+        "account": f"Slack · {account}",
+    }
+
+
+# ══════════════════════════════════════ Google Drive ═════════════════════════════════════
+
+GDRIVE_API = "https://www.googleapis.com/drive/v3"
+
+
+def gdrive_check(token: str) -> str:
+    """Verify a read-only Google Drive OAuth access token."""
+    try:
+        with httpx.Client(timeout=TIMEOUT, headers={"Authorization": f"Bearer {token}"}) as client:
+            r = client.get(f"{GDRIVE_API}/about", params={"fields": "user(displayName,emailAddress)"})
+    except httpx.HTTPError as exc:
+        raise ConnectError("Cannot reach Google Drive API. Please check your network and try again.") from exc
+    if r.status_code == 401:
+        raise ConnectError("Invalid or expired Google Drive access token.")
+    if r.status_code >= 400:
+        raise ConnectError(f"Google Drive rejected the request (HTTP {r.status_code}).")
+    user = ((r.json() or {}).get("user") or {}) if r.content else {}
+    return str(user.get("emailAddress") or user.get("displayName") or "Drive")
+
+
+def gdrive_fetch(token: str) -> dict[str, Any]:
+    """Read recently modified documents and notes from Google Drive (read-only)."""
+    account = gdrive_check(token)
+    headers = {"Authorization": f"Bearer {token}"}
+    lines: list[str] = []
+    try:
+        with httpx.Client(timeout=TIMEOUT, headers=headers) as client:
+            r = client.get(
+                f"{GDRIVE_API}/files",
+                params={
+                    "pageSize": 25,
+                    "orderBy": "modifiedTime desc",
+                    "q": "trashed = false and mimeType != 'application/vnd.google-apps.folder'",
+                    "fields": "files(id,name,mimeType,modifiedTime,description)",
+                },
+            )
+            if r.status_code >= 400:
+                raise ConnectError(f"Google Drive file listing failed (HTTP {r.status_code}).")
+            files = [f for f in ((r.json() or {}).get("files") or []) if isinstance(f, dict)]
+            for f in files[:20]:
+                name = str(f.get("name") or "Untitled")
+                mod = str(f.get("modifiedTime") or "")[:10]
+                desc = str(f.get("description") or "").strip()
+                snippet = f" — {desc[:160]}" if desc else ""
+                if not snippet and len(lines) < 5 and f.get("mimeType") == "application/vnd.google-apps.document" and f.get("id"):
+                    er = client.get(f"{GDRIVE_API}/files/{f['id']}/export", params={"mimeType": "text/plain"})
+                    if er.status_code == 200 and er.text.strip():
+                        snippet = " — " + " ".join(er.text.strip().split())[:220]
+                lines.append(f"- [{mod}] {name}{snippet}")
+    except ConnectError:
+        raise
+    except httpx.HTTPError as exc:
+        raise ConnectError("Cannot fetch files from Google Drive API.") from exc
+
+    if not lines:
+        raise ConnectError("No readable files found in Google Drive.")
+    excerpt = "\n".join(lines)[:EXCERPT_CHARS]
+    return {
+        "scope": "gdrive",
+        "kind": "gdrive",
+        "title": f"Google Drive · {account}",
+        "meta": f"{len(lines)} recent files",
+        "excerpt": excerpt,
+        "state_text": f"Recent Google Drive documents:\n{excerpt[:2000]}",
+        "features": {"files": len(lines)},
+        "account": f"Google Drive · {account}",
+    }
