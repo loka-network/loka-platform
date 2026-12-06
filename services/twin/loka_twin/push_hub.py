@@ -33,7 +33,7 @@ def _b64url(data: bytes) -> str:
 
 
 def _generate_ephemeral_vapid() -> tuple[str, str]:
-    """Generate a P-256 VAPID keypair (url-safe base64 public key, PEM private key)."""
+    """Generate a P-256 VAPID keypair as (public_b64url, private_raw_b64url)."""
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec
@@ -43,12 +43,8 @@ def _generate_ephemeral_vapid() -> tuple[str, str]:
             encoding=serialization.Encoding.X962,
             format=serialization.PublicFormat.UncompressedPoint,
         )
-        private_pem = private_key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.PKCS8,
-            encryption_algorithm=serialization.NoEncryption(),
-        ).decode("ascii")
-        return _b64url(public_bytes), private_pem
+        private_bytes = private_key.private_numbers().private_value.to_bytes(32, "big")
+        return _b64url(public_bytes), _b64url(private_bytes)
     except Exception:
         # Minimal fallback when cryptography is absent in lightweight local unit-test venvs.
         return _b64url(os.urandom(65)), ""
@@ -204,6 +200,7 @@ class CloudPushHub:
 
         # 2. Offline Browser Web Push (runs in background thread if pywebpush is installed)
         push_sent = 0
+        push_errors: list[str] = []
         subs = list(self._subscriptions.get(twin_id, {}).values())
         if subs and webpush is not None:
             _, priv, subject, _ = self.vapid_keys()
@@ -232,8 +229,10 @@ class CloudPushHub:
                     if status in (404, 410):
                         self.unsubscribe(twin_id, rec.endpoint)
                     else:
+                        push_errors.append(str(exc))
                         log.warning("Web Push failed for %s: %s", twin_id, exc)
                 except Exception as exc:  # pragma: no cover
+                    push_errors.append(str(exc))
                     log.warning("Web Push error for %s: %s", twin_id, exc)
 
         return {
@@ -241,6 +240,7 @@ class CloudPushHub:
             "ws_sent": ws_sent,
             "push_sent": push_sent,
             "subscriptions": len(subs),
+            "push_errors": push_errors,
         }
 
     # ── Semantic delayed wakeup (cloud-managed, zero user cron) ──
