@@ -141,16 +141,17 @@ def _search_exa(query: str, kind: str, limit: int = 8) -> list[dict[str, Any]]:
         return []
     payload: dict[str, Any] = {
         "query": query,
-        "type": "neural",
-        "useAutoprompt": True,
+        "type": "auto",
         "numResults": limit,
         "contents": {
             "text": {"maxCharacters": 800},
             "highlights": {"numSentences": 2},
         },
     }
-    if kind in ("investors", "partners", "users"):
-        payload["includeDomains"] = ["linkedin.com", "x.com", "github.com", "crunchbase.com", "angel.co"]
+    if kind != "projects":
+        payload["category"] = "people"
+    else:
+        payload["includeDomains"] = ["linkedin.com/in", "x.com", "github.com", "crunchbase.com"]
     try:
         with httpx.Client(timeout=TIMEOUT) as client:
             resp = client.post(
@@ -169,6 +170,8 @@ def _search_exa(query: str, kind: str, limit: int = 8) -> list[dict[str, Any]]:
         url = str(item.get("url") or "").strip()
         title = str(item.get("title") or "").strip()
         if not url or not title:
+            continue
+        if "/posts/" in url or "/pulse/" in url:
             continue
         name, role, org = _guess_name_and_role(title, url)
         highlights = item.get("highlights") or []
