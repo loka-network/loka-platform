@@ -49,6 +49,8 @@ from . import judge as judging
 from . import profile as profiling
 from .observers import git_observer
 from . import connectors
+from . import people_engine
+from .people_store import PeopleStore
 from .push_hub import push_hub
 from . import text as text_module
 from .store import Store, build_store
@@ -2816,3 +2818,291 @@ async def twin_realtime_ws(websocket: WebSocket, twin_id: str) -> None:
         pass
     finally:
         push_hub.disconnect(twin_id, websocket)
+
+
+# ═══════════ industrial people finder · contacts · take-over · recurring schedules ═══════════
+
+_people_store = PeopleStore()
+
+
+class PeoplePlanBody(BaseModel):
+    query: str = Field(min_length=1, max_length=600)
+    kind: str | None = None
+
+
+class CriterionItem(BaseModel):
+    id: str = Field(min_length=1, max_length=80)
+    text: str = Field(min_length=1, max_length=300)
+    required: bool = False
+
+
+class PeopleSearchBody(BaseModel):
+    query: str = Field(min_length=1, max_length=600)
+    kind: str | None = None
+    criteria: list[CriterionItem] = Field(default_factory=list)
+    ranking_pref: Literal["fit", "warm", "auto"] | None = None
+
+
+class PeoplePreferenceBody(BaseModel):
+    ranking_pref: Literal["fit", "warm", "auto"]
+
+
+class PeopleScheduleCreateBody(BaseModel):
+    query: str = Field(min_length=1, max_length=600)
+    kind: str = "all"
+    criteria: list[CriterionItem] = Field(default_factory=list)
+    ranking_pref: Literal["fit", "warm", "auto"] = "auto"
+    cadence: Literal["every_6h", "daily", "weekly"] = "weekly"
+    timezone: str = Field(default="UTC", max_length=64)
+
+
+class ContactCreateBody(BaseModel):
+    person: dict[str, Any]
+    goal: str = Field(default="", max_length=400)
+    initial_draft: str = Field(default="", max_length=2000)
+
+
+class ContactPatchBody(BaseModel):
+    status: Literal["draft_ready", "needs_reply", "waiting", "confirmed", "declined"] | None = None
+    unread: bool | None = None
+    take_over: bool | None = None
+    policy: Literal["draft_review", "auto_followup"] | None = None
+    goal: str | None = None
+
+
+class ContactMessageBody(BaseModel):
+    text: str = Field(min_length=1, max_length=4000)
+    sender: Literal["me", "twin", "contact"] | None = None
+
+
+@app.post("/v1/twins/{twin_id}/people/plan")
+def plan_people_search(twin_id: str, body: PeoplePlanBody) -> dict[str, Any]:
+    """Extract editable Required / Preference search criteria before running the waterfall."""
+    _twin_or_404(twin_id)
+    plan = people_engine.extract_plan(body.query, body.kind)
+    return {
+        **plan,
+        "ranking_pref": _people_store.get_ranking_pref(twin_id),
+        "providers": people_engine.provider_status(),
+    }
+
+
+@app.post("/v1/twins/{twin_id}/people/search")
+async def search_people(twin_id: str, body: PeopleSearchBody) -> dict[str, Any]:
+    """Run Exa / SearXNG / Firecrawl / Apollo-Hunter waterfall and persist verified results."""
+    _twin_or_404(twin_id)
+    pref = body.ranking_pref or _people_store.get_ranking_pref(twin_id)
+    if body.ranking_pref:
+        _people_store.set_ranking_pref(twin_id, body.ranking_pref)
+    criteria_dicts = [c.model_dump() for c in body.criteria]
+    result = await run_in_threadpool(
+        people_engine.execute_people_search,
+        body.query,
+        kind=body.kind,
+        criteria=criteria_dicts,
+        ranking_pref=pref,
+    )
+    saved = await run_in_threadpool(_people_store.save_search, twin_id, result)
+    return saved
+
+
+@app.get("/v1/twins/{twin_id}/people/searches")
+def list_people_searches(twin_id: str, limit: int = 15) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return {
+        "twin_id": twin_id,
+        "ranking_pref": _people_store.get_ranking_pref(twin_id),
+        "providers": people_engine.provider_status(),
+        "searches": _people_store.list_searches(twin_id, limit=limit),
+    }
+
+
+@app.get("/v1/twins/{twin_id}/people/preferences")
+def get_people_preferences(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return {"twin_id": twin_id, "ranking_pref": _people_store.get_ranking_pref(twin_id)}
+
+
+@app.put("/v1/twins/{twin_id}/people/preferences")
+def put_people_preferences(twin_id: str, body: PeoplePreferenceBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    val = _people_store.set_ranking_pref(twin_id, body.ranking_pref)
+    return {"twin_id": twin_id, "ranking_pref": val}
+
+
+@app.get("/v1/twins/{twin_id}/people/schedules")
+def list_people_schedules(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return {"twin_id": twin_id, "schedules": _people_store.list_schedules(twin_id)}
+
+
+@app.post("/v1/twins/{twin_id}/people/schedules", status_code=201)
+def create_people_schedule(twin_id: str, body: PeopleScheduleCreateBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return _people_store.create_schedule(
+        twin_id,
+        query=body.query,
+        kind=body.kind,
+        criteria=[c.model_dump() for c in body.criteria],
+        ranking_pref=body.ranking_pref,
+        cadence=body.cadence,
+        tz=body.timezone,
+    )
+
+
+@app.delete("/v1/twins/{twin_id}/people/schedules/{schedule_id}")
+def delete_people_schedule(twin_id: str, schedule_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    removed = _people_store.delete_schedule(twin_id, schedule_id)
+    if not removed:
+        raise HTTPException(404, "schedule not found")
+    return {"deleted": True, "schedule_id": schedule_id}
+
+
+@app.post("/v1/twins/{twin_id}/people/schedules/{schedule_id}/run")
+async def run_people_schedule_now(twin_id: str, schedule_id: str) -> dict[str, Any]:
+    """Execute a scheduled people search immediately and push live notification."""
+    _twin_or_404(twin_id)
+    schedules = _people_store.list_schedules(twin_id)
+    sched = next((s for s in schedules if s["id"] == schedule_id), None)
+    if sched is None:
+        raise HTTPException(404, "schedule not found")
+    result = await run_in_threadpool(
+        people_engine.execute_people_search,
+        sched["query"],
+        kind=sched["kind"],
+        criteria=sched["criteria"],
+        ranking_pref=sched["ranking_pref"],
+    )
+    saved = await run_in_threadpool(_people_store.save_search, twin_id, result)
+    updated_sched = await run_in_threadpool(
+        _people_store.mark_schedule_ran, schedule_id, len(saved["matches"]),
+    )
+    await push_hub.deliver(
+        twin_id,
+        source="people-scheduler",
+        event_type="scheduled_people_search",
+        title=f"Scheduled search finished · {len(saved['matches'])} matches",
+        body=saved["query"],
+        url="/twin?panel=results",
+        payload={"search_id": saved["id"], "schedule_id": schedule_id},
+    )
+    return {"search": saved, "schedule": updated_sched}
+
+
+@app.get("/v1/twins/{twin_id}/contacts")
+def list_twin_contacts(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return {"twin_id": twin_id, "contacts": _people_store.list_contacts(twin_id)}
+
+
+@app.post("/v1/twins/{twin_id}/contacts", status_code=201)
+def create_twin_contact(twin_id: str, body: ContactCreateBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return _people_store.upsert_contact(
+        twin_id,
+        person=body.person,
+        goal=body.goal,
+        initial_draft=body.initial_draft,
+    )
+
+
+@app.patch("/v1/twins/{twin_id}/contacts/{contact_id}")
+def patch_twin_contact(twin_id: str, contact_id: str, body: ContactPatchBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    updated = _people_store.update_contact(
+        twin_id,
+        contact_id,
+        status=body.status,
+        unread=body.unread,
+        take_over=body.take_over,
+        policy=body.policy,
+        goal=body.goal,
+    )
+    if updated is None:
+        raise HTTPException(404, "contact not found")
+    return updated
+
+
+@app.post("/v1/twins/{twin_id}/contacts/{contact_id}/messages")
+def append_contact_message(twin_id: str, contact_id: str, body: ContactMessageBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    current = _people_store.get_contact(twin_id, contact_id)
+    if current is None:
+        raise HTTPException(404, "contact not found")
+    sender = body.sender or ("me" if current.get("take_over") else "twin")
+    msg = {
+        "id": f"m_{uuid.uuid4().hex[:10]}",
+        "sender": sender,
+        "text": body.text.strip(),
+        "at": _now().isoformat(),
+        "status": "received" if sender == "contact" else "sent",
+    }
+    messages = list(current.get("messages") or []) + [msg]
+    next_status = "needs_reply" if sender == "contact" else "waiting"
+    updated = _people_store.update_contact(
+        twin_id,
+        contact_id,
+        messages=messages,
+        status=next_status,
+        unread=(sender == "contact"),
+    )
+    assert updated is not None
+    return updated
+
+
+@app.post("/v1/twins/{twin_id}/contacts/{contact_id}/drafts/{msg_id}/approve")
+def approve_contact_draft(twin_id: str, contact_id: str, msg_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    current = _people_store.get_contact(twin_id, contact_id)
+    if current is None:
+        raise HTTPException(404, "contact not found")
+    messages = [
+        ({**m, "status": "sent"} if m.get("id") == msg_id else m)
+        for m in (current.get("messages") or [])
+    ]
+    updated = _people_store.update_contact(
+        twin_id,
+        contact_id,
+        messages=messages,
+        status="waiting",
+        unread=False,
+    )
+    assert updated is not None
+    return updated
+
+
+@app.on_event("startup")
+async def _start_people_scheduler() -> None:
+    """Durable background loop checking due recurring people searches every 60s."""
+    import asyncio
+
+    async def _loop() -> None:
+        while True:
+            await asyncio.sleep(60)
+            try:
+                due = await run_in_threadpool(_people_store.due_schedules)
+                for sched in due:
+                    tid = sched["twin_id"]
+                    res = await run_in_threadpool(
+                        people_engine.execute_people_search,
+                        sched["query"],
+                        kind=sched["kind"],
+                        criteria=sched["criteria"],
+                        ranking_pref=sched["ranking_pref"],
+                    )
+                    saved = await run_in_threadpool(_people_store.save_search, tid, res)
+                    await run_in_threadpool(_people_store.mark_schedule_ran, sched["id"], len(saved["matches"]))
+                    await push_hub.deliver(
+                        tid,
+                        source="people-scheduler",
+                        event_type="scheduled_people_search",
+                        title=f"Scheduled search finished · {len(saved['matches'])} matches",
+                        body=saved["query"],
+                        url="/twin?panel=results",
+                        payload={"search_id": saved["id"], "schedule_id": sched["id"]},
+                    )
+            except Exception:
+                pass
+
+    asyncio.create_task(_loop())
