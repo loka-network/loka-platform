@@ -17,10 +17,16 @@ of the connection -- the grant row -- and what was read through it, as contexts.
 
 from __future__ import annotations
 
+import base64
 import email
+import hashlib
+import hmac
 import imaplib
 import ipaddress
+import json
+import os
 import re
+import secrets
 import socket
 from datetime import date, datetime, timedelta, timezone
 from email import policy
@@ -46,24 +52,157 @@ class ConnectError(RuntimeError):
 
 #: (twin_id, scope) -> {"config": what they pasted, "account": who it is, "synced_at": ...}
 _held: dict[tuple[str, str], dict[str, Any]] = {}
+_pool: Any = None
+
+
+def init_store(pool: Any) -> None:
+    """Attach Postgres ConnectionPool so connector credentials survive container restarts."""
+    global _pool
+    _pool = pool
+    if _pool is not None:
+        try:
+            with _pool.connection() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS twin_connector_credentials (
+                      twin_id      TEXT NOT NULL,
+                      scope        TEXT NOT NULL,
+                      account      TEXT NOT NULL DEFAULT '',
+                      config_enc   TEXT NOT NULL,
+                      synced_at    TIMESTAMPTZ,
+                      items        INTEGER NOT NULL DEFAULT 0,
+                      updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                      PRIMARY KEY (twin_id, scope)
+                    )
+                    """
+                )
+        except Exception:
+            pass
+
+
+def _cred_key() -> bytes:
+    secret = (
+        os.getenv("LOKA_CREDENTIALS_SECRET")
+        or os.getenv("LOKA_TWIN_TOKEN")
+        or os.getenv("LOKA_TWIN_DSN")
+        or "loka-twin-local-dev-key"
+    )
+    return hashlib.sha256(f"loka-cred-v1:{secret}".encode("utf-8")).digest()
+
+
+def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        out.extend(hashlib.sha256(key + nonce + counter.to_bytes(4, "big")).digest())
+        counter += 1
+    return bytes(out[:length])
+
+
+def _encrypt_config(cfg: dict[str, Any]) -> str:
+    plain = json.dumps(cfg, ensure_ascii=False).encode("utf-8")
+    key = _cred_key()
+    nonce = secrets.token_bytes(16)
+    stream = _keystream(key, nonce, len(plain))
+    ct = bytes(a ^ b for a, b in zip(plain, stream))
+    mac = hmac.new(key, nonce + ct, hashlib.sha256).digest()
+    return "v1:" + base64.urlsafe_b64encode(nonce + mac + ct).decode("ascii")
+
+
+def _decrypt_config(token: str) -> dict[str, Any] | None:
+    if not token or not token.startswith("v1:"):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(token[3:].encode("ascii"))
+        if len(raw) < 48:
+            return None
+        nonce, mac, ct = raw[:16], raw[16:48], raw[48:]
+        key = _cred_key()
+        expected = hmac.new(key, nonce + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(mac, expected):
+            return None
+        stream = _keystream(key, nonce, len(ct))
+        plain = bytes(a ^ b for a, b in zip(ct, stream))
+        data = json.loads(plain.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
 
 
 def hold(twin_id: str, scope: str, config: dict[str, Any], account: str) -> None:
-    _held[(twin_id, scope)] = {"config": config, "account": account, "synced_at": None,
-                               "items": 0}
+    entry = {"config": config, "account": account, "synced_at": None, "items": 0}
+    _held[(twin_id, scope)] = entry
+    if _pool is not None:
+        try:
+            enc = _encrypt_config(config)
+            with _pool.connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO twin_connector_credentials (twin_id, scope, account, config_enc, synced_at, items, updated_at)
+                    VALUES (%s, %s, %s, %s, NULL, 0, NOW())
+                    ON CONFLICT (twin_id, scope) DO UPDATE
+                    SET account = EXCLUDED.account,
+                        config_enc = EXCLUDED.config_enc,
+                        updated_at = NOW()
+                    """,
+                    (twin_id, scope, account, enc),
+                )
+        except Exception:
+            pass
 
 
 def held(twin_id: str, scope: str) -> dict[str, Any] | None:
-    return _held.get((twin_id, scope))
+    cached = _held.get((twin_id, scope))
+    if cached is not None:
+        return cached
+    if _pool is None:
+        return None
+    try:
+        with _pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT account, config_enc, synced_at, items
+                FROM twin_connector_credentials
+                WHERE twin_id = %s AND scope = %s
+                """,
+                (twin_id, scope),
+            ).fetchone()
+        if not row:
+            return None
+        cfg = _decrypt_config(str(row["config_enc"]))
+        if cfg is None:
+            return None
+        synced_at = row["synced_at"]
+        if hasattr(synced_at, "astimezone"):
+            synced_at = synced_at.astimezone(timezone.utc).isoformat()
+        entry = {
+            "config": cfg,
+            "account": str(row["account"] or ""),
+            "synced_at": synced_at,
+            "items": int(row["items"] or 0),
+        }
+        _held[(twin_id, scope)] = entry
+        return entry
+    except Exception:
+        return None
 
 
 def drop(twin_id: str, scope: str) -> None:
     _held.pop((twin_id, scope), None)
+    if _pool is not None:
+        try:
+            with _pool.connection() as conn:
+                conn.execute(
+                    "DELETE FROM twin_connector_credentials WHERE twin_id = %s AND scope = %s",
+                    (twin_id, scope),
+                )
+        except Exception:
+            pass
 
 
 def status(twin_id: str, scope: str) -> dict[str, Any] | None:
     """What the screen may show about a connection: never the credential itself."""
-    h = _held.get((twin_id, scope))
+    h = held(twin_id, scope)
     if h is None:
         return None
     return {"account": h["account"], "synced_at": h["synced_at"], "items": h["items"],
@@ -71,10 +210,24 @@ def status(twin_id: str, scope: str) -> dict[str, Any] | None:
 
 
 def mark_synced(twin_id: str, scope: str, items: int) -> None:
-    h = _held.get((twin_id, scope))
+    h = held(twin_id, scope)
+    now_iso = datetime.now(timezone.utc).isoformat()
     if h is not None:
-        h["synced_at"] = datetime.now(timezone.utc).isoformat()
+        h["synced_at"] = now_iso
         h["items"] = items
+    if _pool is not None:
+        try:
+            with _pool.connection() as conn:
+                conn.execute(
+                    """
+                    UPDATE twin_connector_credentials
+                    SET synced_at = NOW(), items = %s, updated_at = NOW()
+                    WHERE twin_id = %s AND scope = %s
+                    """,
+                    (int(items), twin_id, scope),
+                )
+        except Exception:
+            pass
 
 
 # ══════════════════════════════════════════ GitHub ═══════════════════════════════════════

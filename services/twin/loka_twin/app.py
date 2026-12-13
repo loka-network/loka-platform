@@ -2858,6 +2858,7 @@ async def twin_realtime_ws(websocket: WebSocket, twin_id: str) -> None:
 # ═══════════ industrial people finder · contacts · take-over · recurring schedules ═══════════
 
 _people_store = PeopleStore()
+connectors.init_store(_people_store._pool)
 
 
 class PeoplePlanBody(BaseModel):
