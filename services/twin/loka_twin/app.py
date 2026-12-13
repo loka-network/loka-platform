@@ -49,6 +49,7 @@ from . import judge as judging
 from . import profile as profiling
 from .observers import git_observer
 from . import connectors
+from . import outreach_mail
 from . import people_engine
 from .people_store import PeopleStore
 from .push_hub import push_hub
@@ -873,6 +874,39 @@ def _sync(twin_id: str, scope: str, job: dict[str, Any]) -> None:
     _learn(twin_id, job, read, job["name"])
     if job["status"] == "done":
         connectors.mark_synced(twin_id, scope, count["items"])
+        if scope == "mail":
+            try:
+                tracked_emails = {
+                    str((c.get("person") or {}).get("email") or "").strip().lower()
+                    for c in _people_store.list_contacts(twin_id)
+                    if (c.get("person") or {}).get("email")
+                }
+                if tracked_emails:
+                    replies = outreach_mail.fetch_contact_replies_via_imap(h["config"], tracked_emails)
+                    for rep in replies:
+                        updated_contact = outreach_mail.ingest_inbound_reply(
+                            _people_store,
+                            twin_id,
+                            from_email=rep["from_email"],
+                            subject=rep["subject"],
+                            body=rep["body"],
+                            message_id=rep.get("message_id", ""),
+                            in_reply_to=rep.get("in_reply_to", ""),
+                        )
+                        if updated_contact is not None:
+                            person_name = (updated_contact.get("person") or {}).get("name") or rep["from_email"]
+                            _remember_safely(
+                                _memory.perceive_stimuli, twin_id,
+                                events=[{
+                                    "stimulus": "external_change",
+                                    "content": f"收到联系人 {person_name} 的邮件回复：{rep['subject'] or rep['body'][:80]}",
+                                    "urgency": 0.75, "value": 0.8, "care": 0.6,
+                                    "dedup_key": f"reply:{rep.get('message_id') or rep['from_email']}",
+                                }],
+                                commit_reach=False,
+                            )
+            except Exception:
+                pass
         if count["items"] > 0:
             _remember_safely(
                 _memory.perceive_stimuli, twin_id,
@@ -2868,11 +2902,30 @@ class ContactPatchBody(BaseModel):
     take_over: bool | None = None
     policy: Literal["draft_review", "auto_followup"] | None = None
     goal: str | None = None
+    email: str | None = Field(default=None, max_length=254)
+    source_url: str | None = Field(default=None, max_length=600)
 
 
 class ContactMessageBody(BaseModel):
     text: str = Field(min_length=1, max_length=4000)
     sender: Literal["me", "twin", "contact"] | None = None
+    deliver_email: bool = True
+    subject: str | None = Field(default=None, max_length=240)
+    mode: Literal["email", "manual_social", "note"] | None = None
+
+
+class ApproveDraftBody(BaseModel):
+    deliver_email: bool = True
+    subject: str | None = Field(default=None, max_length=240)
+    mode: Literal["email", "manual_social"] | None = None
+
+
+class InboundEmailBody(BaseModel):
+    from_email: str = Field(min_length=3, max_length=254)
+    subject: str = Field(default="", max_length=240)
+    body: str = Field(default="", max_length=8000)
+    message_id: str = Field(default="", max_length=300)
+    in_reply_to: str = Field(default="", max_length=300)
 
 
 @app.post("/v1/twins/{twin_id}/people/plan")
@@ -3007,9 +3060,40 @@ def create_twin_contact(twin_id: str, body: ContactCreateBody) -> dict[str, Any]
     )
 
 
+def _mail_config_for(twin_id: str) -> dict[str, Any] | None:
+    held = connectors.held(twin_id, "mail")
+    if held and isinstance(held.get("config"), dict):
+        return held["config"]
+    return None
+
+
+def _last_email_message_id(contact: dict[str, Any]) -> str | None:
+    for m in reversed(contact.get("messages") or []):
+        if m.get("email_message_id"):
+            return str(m["email_message_id"])
+    return None
+
+
+@app.get("/v1/twins/{twin_id}/outreach/email-status")
+def get_outreach_email_status(twin_id: str) -> dict[str, Any]:
+    """Report whether this Twin has a real outbound Email channel configured."""
+    _twin_or_404(twin_id)
+    return outreach_mail.email_channel_status(_mail_config_for(twin_id))
+
+
 @app.patch("/v1/twins/{twin_id}/contacts/{contact_id}")
 def patch_twin_contact(twin_id: str, contact_id: str, body: ContactPatchBody) -> dict[str, Any]:
     _twin_or_404(twin_id)
+    current = _people_store.get_contact(twin_id, contact_id)
+    if current is None:
+        raise HTTPException(404, "contact not found")
+    next_person = None
+    if body.email is not None or body.source_url is not None:
+        next_person = dict(current.get("person") or {})
+        if body.email is not None:
+            next_person["email"] = body.email.strip() or None
+        if body.source_url is not None:
+            next_person["source_url"] = body.source_url.strip() or None
     updated = _people_store.update_contact(
         twin_id,
         contact_id,
@@ -3018,6 +3102,7 @@ def patch_twin_contact(twin_id: str, contact_id: str, body: ContactPatchBody) ->
         take_over=body.take_over,
         policy=body.policy,
         goal=body.goal,
+        person=next_person,
     )
     if updated is None:
         raise HTTPException(404, "contact not found")
@@ -3025,19 +3110,46 @@ def patch_twin_contact(twin_id: str, contact_id: str, body: ContactPatchBody) ->
 
 
 @app.post("/v1/twins/{twin_id}/contacts/{contact_id}/messages")
-def append_contact_message(twin_id: str, contact_id: str, body: ContactMessageBody) -> dict[str, Any]:
+async def append_contact_message(twin_id: str, contact_id: str, body: ContactMessageBody) -> dict[str, Any]:
     _twin_or_404(twin_id)
     current = _people_store.get_contact(twin_id, contact_id)
     if current is None:
         raise HTTPException(404, "contact not found")
     sender = body.sender or ("me" if current.get("take_over") else "twin")
-    msg = {
+    person = current.get("person") or {}
+    to_email = str(person.get("email") or "").strip()
+    delivery: dict[str, Any] | None = None
+
+    if sender != "contact" and body.mode != "manual_social" and body.mode != "note" and body.deliver_email and outreach_mail.is_valid_email(to_email):
+        subj = body.subject or f"Re: {current.get('goal') or 'Connecting via Loka'}"
+        delivery = await run_in_threadpool(
+            outreach_mail.send_outreach_email,
+            to_email,
+            subj,
+            body.text.strip(),
+            imap_config=_mail_config_for(twin_id),
+            in_reply_to=_last_email_message_id(current),
+        )
+
+    msg: dict[str, Any] = {
         "id": f"m_{uuid.uuid4().hex[:10]}",
         "sender": sender,
         "text": body.text.strip(),
         "at": _now().isoformat(),
         "status": "received" if sender == "contact" else "sent",
     }
+    if body.mode == "manual_social":
+        msg["delivery_channel"] = str(person.get("platform") or "social").lower()
+        msg["delivery_status"] = "manual_social"
+    elif delivery is not None:
+        msg["delivery_channel"] = delivery["channel"]
+        msg["delivery_status"] = "delivered_email" if delivery["delivered"] else "email_failed"
+        msg["delivery_error"] = delivery["error"]
+        msg["email_message_id"] = delivery["message_id"]
+        msg["subject"] = delivery["subject"]
+    else:
+        msg["delivery_status"] = "recorded_only"
+
     messages = list(current.get("messages") or []) + [msg]
     next_status = "needs_reply" if sender == "contact" else "waiting"
     updated = _people_store.update_contact(
@@ -3052,15 +3164,53 @@ def append_contact_message(twin_id: str, contact_id: str, body: ContactMessageBo
 
 
 @app.post("/v1/twins/{twin_id}/contacts/{contact_id}/drafts/{msg_id}/approve")
-def approve_contact_draft(twin_id: str, contact_id: str, msg_id: str) -> dict[str, Any]:
+async def approve_contact_draft(
+    twin_id: str,
+    contact_id: str,
+    msg_id: str,
+    body: ApproveDraftBody | None = None,
+) -> dict[str, Any]:
     _twin_or_404(twin_id)
     current = _people_store.get_contact(twin_id, contact_id)
     if current is None:
         raise HTTPException(404, "contact not found")
-    messages = [
-        ({**m, "status": "sent"} if m.get("id") == msg_id else m)
-        for m in (current.get("messages") or [])
-    ]
+    opts = body or ApproveDraftBody()
+    person = current.get("person") or {}
+    to_email = str(person.get("email") or "").strip()
+    target_msg = next((m for m in (current.get("messages") or []) if m.get("id") == msg_id), None)
+    if target_msg is None:
+        raise HTTPException(404, "draft not found")
+
+    delivery: dict[str, Any] | None = None
+    if opts.mode != "manual_social" and opts.deliver_email and outreach_mail.is_valid_email(to_email):
+        subj = opts.subject or target_msg.get("subject") or f"Quick note · {current.get('goal') or person.get('org') or 'Loka'}"
+        delivery = await run_in_threadpool(
+            outreach_mail.send_outreach_email,
+            to_email,
+            str(subj),
+            str(target_msg.get("text") or ""),
+            imap_config=_mail_config_for(twin_id),
+            in_reply_to=_last_email_message_id(current),
+        )
+
+    def _patch_msg(m: dict[str, Any]) -> dict[str, Any]:
+        if m.get("id") != msg_id:
+            return m
+        out = {**m, "status": "sent"}
+        if opts.mode == "manual_social":
+            out["delivery_channel"] = str(person.get("platform") or "social").lower()
+            out["delivery_status"] = "manual_social"
+        elif delivery is not None:
+            out["delivery_channel"] = delivery["channel"]
+            out["delivery_status"] = "delivered_email" if delivery["delivered"] else "email_failed"
+            out["delivery_error"] = delivery["error"]
+            out["email_message_id"] = delivery["message_id"]
+            out["subject"] = delivery["subject"]
+        else:
+            out["delivery_status"] = "recorded_only"
+        return out
+
+    messages = [_patch_msg(m) for m in (current.get("messages") or [])]
     updated = _people_store.update_contact(
         twin_id,
         contact_id,
@@ -3070,6 +3220,35 @@ def approve_contact_draft(twin_id: str, contact_id: str, msg_id: str) -> dict[st
     )
     assert updated is not None
     return updated
+
+
+@app.post("/v1/twins/{twin_id}/contacts/inbound-email")
+async def ingest_contact_inbound_email(twin_id: str, body: InboundEmailBody) -> dict[str, Any]:
+    """Ingest a contact's email reply (from webhook or sync), draft follow-up, and push alert."""
+    _twin_or_404(twin_id)
+    updated = await run_in_threadpool(
+        outreach_mail.ingest_inbound_reply,
+        _people_store,
+        twin_id,
+        from_email=body.from_email,
+        subject=body.subject,
+        body=body.body,
+        message_id=body.message_id,
+        in_reply_to=body.in_reply_to,
+    )
+    if updated is None:
+        return {"matched": False}
+    person_name = (updated.get("person") or {}).get("name") or body.from_email
+    await push_hub.deliver(
+        twin_id,
+        source="email-outreach",
+        event_type="contact_replied",
+        title=f"{person_name} replied by email",
+        body=body.body[:140] or body.subject,
+        url="/twin?section=contacts",
+        payload={"contact_id": updated["id"]},
+    )
+    return {"matched": True, "contact": updated}
 
 
 @app.on_event("startup")

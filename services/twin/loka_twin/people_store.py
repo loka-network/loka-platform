@@ -291,7 +291,7 @@ class PeopleStore:
         if current is None:
             return None
         updated = {**current}
-        for key in ("status", "unread", "take_over", "policy", "goal", "messages"):
+        for key in ("status", "unread", "take_over", "policy", "goal", "messages", "person"):
             if key in fields and fields[key] is not None:
                 updated[key] = fields[key]
         updated["updated_at"] = _iso(_utc_now()) or ""
@@ -300,11 +300,12 @@ class PeopleStore:
                 conn.execute(
                     """
                     UPDATE twin_contacts
-                    SET status = %s, unread = %s, take_over = %s, policy = %s,
-                        goal = %s, messages_json = %s::jsonb, updated_at = NOW()
+                    SET person_json = %s::jsonb, status = %s, unread = %s, take_over = %s,
+                        policy = %s, goal = %s, messages_json = %s::jsonb, updated_at = NOW()
                     WHERE twin_id = %s AND contact_id = %s
                     """,
                     (
+                        json.dumps(updated["person"], ensure_ascii=False),
                         updated["status"],
                         bool(updated["unread"]),
                         bool(updated["take_over"]),
