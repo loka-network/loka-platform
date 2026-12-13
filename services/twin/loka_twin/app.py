@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from loka_memory import Memory
@@ -50,6 +50,7 @@ from . import profile as profiling
 from .observers import git_observer
 from . import connectors
 from . import outreach_mail
+from . import outreach_social
 from . import people_engine
 from .people_store import PeopleStore
 from .push_hub import push_hub
@@ -2911,13 +2912,23 @@ class ContactMessageBody(BaseModel):
     sender: Literal["me", "twin", "contact"] | None = None
     deliver_email: bool = True
     subject: str | None = Field(default=None, max_length=240)
-    mode: Literal["email", "manual_social", "note"] | None = None
+    mode: Literal["email", "linkedin_auto", "x_auto", "manual_social", "note"] | None = None
 
 
 class ApproveDraftBody(BaseModel):
     deliver_email: bool = True
     subject: str | None = Field(default=None, max_length=240)
-    mode: Literal["email", "manual_social"] | None = None
+    mode: Literal["email", "linkedin_auto", "x_auto", "manual_social"] | None = None
+
+
+class LinkedInConnectBody(BaseModel):
+    account_id: str | None = Field(default=None, max_length=120)
+    display_name: str | None = Field(default=None, max_length=160)
+    return_origin: str | None = Field(default=None, max_length=240)
+
+
+class XConnectBody(BaseModel):
+    return_origin: str | None = Field(default=None, max_length=240)
 
 
 class InboundEmailBody(BaseModel):
@@ -3081,6 +3092,204 @@ def get_outreach_email_status(twin_id: str) -> dict[str, Any]:
     return outreach_mail.email_channel_status(_mail_config_for(twin_id))
 
 
+@app.get("/v1/twins/{twin_id}/outreach/channels")
+def get_outreach_channels(twin_id: str) -> dict[str, Any]:
+    """Unified status of all outreach channels: Email (SMTP/Resend), LinkedIn (Unipile), X (OAuth DM)."""
+    _twin_or_404(twin_id)
+    social = outreach_social.social_channel_status(twin_id, connectors)
+    return {
+        "email": outreach_mail.email_channel_status(_mail_config_for(twin_id)),
+        "linkedin": social["linkedin"],
+        "x": social["x"],
+    }
+
+
+def _public_origin(override: str | None = None) -> str:
+    base = (override or os.environ.get("LOKA_PUBLIC_BASE_URL", "")).strip().rstrip("/")
+    return base or "http://127.0.0.1:5173"
+
+
+@app.post("/v1/twins/{twin_id}/outreach/linkedin/connect")
+async def connect_outreach_linkedin(twin_id: str, body: LinkedInConnectBody | None = None) -> dict[str, Any]:
+    """Create a Unipile Hosted Auth link (or bind a direct Unipile account_id) for LinkedIn DM."""
+    _twin_or_404(twin_id)
+    opts = body or LinkedInConnectBody()
+    if opts.account_id:
+        connectors.hold(
+            twin_id,
+            "linkedin",
+            {"method": "unipile", "account_id": opts.account_id.strip()},
+            opts.display_name or "LinkedIn (Unipile)",
+        )
+        return {"connected": True, "env_configured": outreach_social.unipile_configured(), "url": None}
+    origin = _public_origin(opts.return_origin)
+    res = await run_in_threadpool(
+        outreach_social.create_unipile_auth_link,
+        twin_id,
+        success_url=f"{origin}/twin?section=contacts&connected=linkedin",
+        failure_url=f"{origin}/twin?section=contacts&connect_error=linkedin",
+        notify_url=f"{origin}/api/twin/v1/outreach/unipile/webhook",
+    )
+    return res
+
+
+@app.delete("/v1/twins/{twin_id}/outreach/linkedin")
+def disconnect_outreach_linkedin(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    connectors.drop(twin_id, "linkedin")
+    return {"disconnected": True}
+
+
+@app.post("/v1/outreach/unipile/webhook")
+async def unipile_outreach_webhook(payload: dict[str, Any]) -> dict[str, Any]:
+    """Receive Unipile account connection notifications and inbound LinkedIn DM replies."""
+    # 1. Hosted auth completion callback: {status: "CREATION_SUCCESS", account_id: "...", name: twin_id}
+    status = str(payload.get("status") or "").upper()
+    if status in ("CREATION_SUCCESS", "RECONNECTED") and payload.get("account_id") and payload.get("name"):
+        tid = str(payload["name"]).strip()
+        connectors.hold(
+            tid,
+            "linkedin",
+            {"method": "unipile", "account_id": str(payload["account_id"]).strip()},
+            str(payload.get("account_name") or "LinkedIn (Unipile)"),
+        )
+        return {"ok": True, "event": "account_linked", "twin_id": tid}
+
+    # 2. Inbound LinkedIn message webhook
+    event = str(payload.get("event") or "").lower()
+    if event in ("message_received", "new_message") or payload.get("message"):
+        account_id = str(payload.get("account_id") or "").strip()
+        msg_text = str(payload.get("message") or payload.get("text") or "").strip()
+        sender = payload.get("sender") or {}
+        sender_name = str(sender.get("attendee_name") or payload.get("sender_name") or "").strip()
+        sender_ident = str(
+            sender.get("attendee_public_identifier")
+            or sender.get("attendee_profile_url")
+            or payload.get("sender_id")
+            or ""
+        ).strip()
+        ext_id = str(payload.get("message_id") or payload.get("id") or "")
+        # Locate twin owning this Unipile account_id
+        target_twin = str(payload.get("twin_id") or "").strip()
+        if not target_twin and account_id:
+            for tid_row in _store.list_twins():
+                tid_cand = tid_row["twin_id"]
+                h = connectors.held(tid_cand, "linkedin")
+                if h and (h.get("config") or {}).get("account_id") == account_id:
+                    target_twin = tid_cand
+                    break
+        if target_twin and msg_text:
+            updated = await run_in_threadpool(
+                outreach_social.ingest_social_reply,
+                _people_store,
+                target_twin,
+                platform="LinkedIn",
+                sender_identifier=sender_ident,
+                sender_name=sender_name,
+                text=msg_text,
+                external_id=ext_id,
+            )
+            if updated is not None:
+                p_name = (updated.get("person") or {}).get("name") or sender_name or "LinkedIn contact"
+                await push_hub.deliver(
+                    target_twin,
+                    source="linkedin-unipile",
+                    event_type="contact_replied",
+                    title=f"{p_name} replied on LinkedIn",
+                    body=msg_text[:140],
+                    url="/twin?section=contacts",
+                    payload={"contact_id": updated["id"]},
+                )
+                return {"ok": True, "matched": True, "contact_id": updated["id"]}
+    return {"ok": True, "matched": False}
+
+
+@app.post("/v1/twins/{twin_id}/outreach/x/connect")
+def connect_outreach_x(twin_id: str, body: XConnectBody | None = None) -> dict[str, Any]:
+    """Generate Official X OAuth 2.0 PKCE authorize URL for DM write/read."""
+    _twin_or_404(twin_id)
+    opts = body or XConnectBody()
+    origin = _public_origin(opts.return_origin)
+    redirect_uri = os.environ.get("LOKA_X_REDIRECT_URI", "").strip() or f"{origin}/api/twin/v1/outreach/x/callback"
+    return outreach_social.build_x_oauth_url(
+        twin_id,
+        redirect_uri=redirect_uri,
+        return_to=f"{origin}/twin?section=contacts&connected=x",
+    )
+
+
+@app.get("/v1/outreach/x/callback")
+async def x_oauth_callback(code: str = "", state: str = "", error: str = "") -> RedirectResponse:
+    if error or not code or not state:
+        return RedirectResponse(url="/twin?section=contacts&connect_error=x", status_code=302)
+    try:
+        tok = await run_in_threadpool(outreach_social.exchange_x_oauth_code, code, state)
+    except Exception:
+        return RedirectResponse(url="/twin?section=contacts&connect_error=x", status_code=302)
+    username = tok.get("username") or "X"
+    connectors.hold(
+        tok["twin_id"],
+        "x",
+        {
+            "method": "x_oauth",
+            "access_token": tok["access_token"],
+            "refresh_token": tok.get("refresh_token"),
+            "expires_at": tok.get("expires_at"),
+            "user_id": tok.get("user_id"),
+            "username": username,
+        },
+        f"@{username}",
+    )
+    return RedirectResponse(url=tok.get("return_to") or "/twin?section=contacts&connected=x", status_code=302)
+
+
+@app.delete("/v1/twins/{twin_id}/outreach/x")
+def disconnect_outreach_x(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    connectors.drop(twin_id, "x")
+    return {"disconnected": True}
+
+
+@app.post("/v1/twins/{twin_id}/outreach/x/sync")
+async def sync_outreach_x_replies(twin_id: str) -> dict[str, Any]:
+    """Poll Official X DM events and ingest any replies from tracked contacts."""
+    _twin_or_404(twin_id)
+    held = connectors.held(twin_id, "x")
+    cfg = (held or {}).get("config") or {}
+    if not cfg.get("access_token"):
+        raise HTTPException(409, "x_not_connected")
+    events = await run_in_threadpool(
+        outreach_social.fetch_x_dm_replies,
+        cfg["access_token"],
+        cfg.get("user_id"),
+    )
+    matched_count = 0
+    for ev in events:
+        updated = await run_in_threadpool(
+            outreach_social.ingest_social_reply,
+            _people_store,
+            twin_id,
+            platform="X",
+            sender_identifier=ev.get("sender_handle", ""),
+            sender_name=ev.get("sender_name", ""),
+            text=ev.get("text", ""),
+            external_id=ev.get("external_id", ""),
+        )
+        if updated is not None:
+            matched_count += 1
+            p_name = (updated.get("person") or {}).get("name") or ev.get("sender_name") or "X contact"
+            await push_hub.deliver(
+                twin_id,
+                source="x-oauth",
+                event_type="contact_replied",
+                title=f"{p_name} replied on X",
+                body=ev.get("text", "")[:140],
+                url="/twin?section=contacts",
+                payload={"contact_id": updated["id"]},
+            )
+    return {"synced": len(events), "matched": matched_count}
+
+
 @app.patch("/v1/twins/{twin_id}/contacts/{contact_id}")
 def patch_twin_contact(twin_id: str, contact_id: str, body: ContactPatchBody) -> dict[str, Any]:
     _twin_or_404(twin_id)
@@ -3119,8 +3328,27 @@ async def append_contact_message(twin_id: str, contact_id: str, body: ContactMes
     person = current.get("person") or {}
     to_email = str(person.get("email") or "").strip()
     delivery: dict[str, Any] | None = None
+    social_delivery: dict[str, Any] | None = None
 
-    if sender != "contact" and body.mode != "manual_social" and body.mode != "note" and body.deliver_email and outreach_mail.is_valid_email(to_email):
+    if sender != "contact" and body.mode == "linkedin_auto":
+        li_held = connectors.held(twin_id, "linkedin")
+        account_id = str(((li_held or {}).get("config") or {}).get("account_id") or "")
+        social_delivery = await run_in_threadpool(
+            outreach_social.send_linkedin_dm_via_unipile,
+            account_id,
+            str(person.get("source_url") or ""),
+            body.text.strip(),
+        )
+    elif sender != "contact" and body.mode == "x_auto":
+        x_held = connectors.held(twin_id, "x")
+        access_token = str(((x_held or {}).get("config") or {}).get("access_token") or "")
+        social_delivery = await run_in_threadpool(
+            outreach_social.send_x_dm,
+            access_token,
+            str(person.get("source_url") or person.get("name") or ""),
+            body.text.strip(),
+        )
+    elif sender != "contact" and body.mode != "manual_social" and body.mode != "note" and body.deliver_email and outreach_mail.is_valid_email(to_email):
         subj = body.subject or f"Re: {current.get('goal') or 'Connecting via Loka'}"
         delivery = await run_in_threadpool(
             outreach_mail.send_outreach_email,
@@ -3138,7 +3366,12 @@ async def append_contact_message(twin_id: str, contact_id: str, body: ContactMes
         "at": _now().isoformat(),
         "status": "received" if sender == "contact" else "sent",
     }
-    if body.mode == "manual_social":
+    if social_delivery is not None:
+        msg["delivery_channel"] = social_delivery["channel"]
+        msg["delivery_status"] = "delivered_social" if social_delivery["delivered"] else "social_failed"
+        msg["delivery_error"] = social_delivery["error"]
+        msg["external_message_id"] = social_delivery["external_id"]
+    elif body.mode == "manual_social":
         msg["delivery_channel"] = str(person.get("platform") or "social").lower()
         msg["delivery_status"] = "manual_social"
     elif delivery is not None:
@@ -3182,7 +3415,26 @@ async def approve_contact_draft(
         raise HTTPException(404, "draft not found")
 
     delivery: dict[str, Any] | None = None
-    if opts.mode != "manual_social" and opts.deliver_email and outreach_mail.is_valid_email(to_email):
+    social_delivery: dict[str, Any] | None = None
+    if opts.mode == "linkedin_auto":
+        li_held = connectors.held(twin_id, "linkedin")
+        account_id = str(((li_held or {}).get("config") or {}).get("account_id") or "")
+        social_delivery = await run_in_threadpool(
+            outreach_social.send_linkedin_dm_via_unipile,
+            account_id,
+            str(person.get("source_url") or ""),
+            str(target_msg.get("text") or ""),
+        )
+    elif opts.mode == "x_auto":
+        x_held = connectors.held(twin_id, "x")
+        access_token = str(((x_held or {}).get("config") or {}).get("access_token") or "")
+        social_delivery = await run_in_threadpool(
+            outreach_social.send_x_dm,
+            access_token,
+            str(person.get("source_url") or person.get("name") or ""),
+            str(target_msg.get("text") or ""),
+        )
+    elif opts.mode != "manual_social" and opts.deliver_email and outreach_mail.is_valid_email(to_email):
         subj = opts.subject or target_msg.get("subject") or f"Quick note · {current.get('goal') or person.get('org') or 'Loka'}"
         delivery = await run_in_threadpool(
             outreach_mail.send_outreach_email,
@@ -3197,7 +3449,12 @@ async def approve_contact_draft(
         if m.get("id") != msg_id:
             return m
         out = {**m, "status": "sent"}
-        if opts.mode == "manual_social":
+        if social_delivery is not None:
+            out["delivery_channel"] = social_delivery["channel"]
+            out["delivery_status"] = "delivered_social" if social_delivery["delivered"] else "social_failed"
+            out["delivery_error"] = social_delivery["error"]
+            out["external_message_id"] = social_delivery["external_id"]
+        elif opts.mode == "manual_social":
             out["delivery_channel"] = str(person.get("platform") or "social").lower()
             out["delivery_status"] = "manual_social"
         elif delivery is not None:

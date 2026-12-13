@@ -174,3 +174,134 @@ def test_inbound_email_reply_matches_contact_and_drafts_followup():
         message_id="<reply-001@northbridge.vc>",
     )
     assert dup is None
+
+
+
+def test_unipile_linkedin_dm_and_slug_extraction(monkeypatch):
+    osoc = _load("outreach_social.py", "loka_twin_outreach_social_test")
+    assert osoc.extract_linkedin_slug("https://www.linkedin.com/in/yokoli/?trk=abc") == "yokoli"
+    assert osoc.extract_x_username("https://x.com/mattshumer_") == "mattshumer_"
+    assert osoc.extract_x_username("@yokoli") == "yokoli"
+
+    monkeypatch.setenv("LOKA_UNIPILE_DSN", "https://api1.unipile.com:13443")
+    monkeypatch.setenv("LOKA_UNIPILE_API_KEY", "test-unipile-key")
+    calls = []
+
+    class FakeResp:
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        def __init__(self, timeout=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, params=None, headers=None):
+            calls.append(("GET", url))
+            return FakeResp({"provider_id": "ACoAA-yokoli"})
+
+        def post(self, url, json=None, headers=None):
+            calls.append(("POST", url, json))
+            return FakeResp({"chat_id": "chat_999"})
+
+    monkeypatch.setattr(osoc.httpx, "Client", FakeClient)
+    res = osoc.send_linkedin_dm_via_unipile("acc_123", "https://www.linkedin.com/in/yokoli", "Hi Yoko!")
+    assert res["delivered"] is True
+    assert res["channel"] == "linkedin_unipile"
+    assert res["external_id"] == "chat_999"
+    assert calls[0][0] == "GET" and "/users/yokoli" in calls[0][1]
+    assert calls[1][0] == "POST" and calls[1][2]["attendees_ids"] == ["ACoAA-yokoli"]
+
+
+def test_x_oauth_pkce_and_dm_send(monkeypatch):
+    osoc = _load("outreach_social.py", "loka_twin_outreach_social_x_test")
+    monkeypatch.setenv("LOKA_X_CLIENT_ID", "client_abc")
+    auth = osoc.build_x_oauth_url("t1", redirect_uri="https://loka.example/callback")
+    assert auth["env_configured"] is True
+    assert "code_challenge_method=S256" in auth["url"]
+    assert "dm.write" in auth["url"]
+
+    class FakeResp:
+        def __init__(self, data):
+            self._data = data
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        def __init__(self, timeout=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url, headers=None):
+            return FakeResp({"data": {"id": "44196397"}})
+
+        def post(self, url, json=None, headers=None):
+            return FakeResp({"data": {"dm_event_id": "dm_777"}})
+
+    monkeypatch.setattr(osoc.httpx, "Client", FakeClient)
+    res = osoc.send_x_dm("tok_123", "https://x.com/yokoli", "Hello on X!")
+    assert res["delivered"] is True
+    assert res["channel"] == "x_oauth"
+    assert res["external_id"] == "dm_777"
+
+
+def test_inbound_social_reply_ingestion_and_dedup():
+    osoc = _load("outreach_social.py", "loka_twin_outreach_social_in_test")
+    ps = _load("people_store.py", "loka_twin_people_store_soc_test")
+    store = ps.PeopleStore(None)
+    store.upsert_contact(
+        "t1",
+        person={
+            "id": "p_yoko",
+            "name": "Yoko Li",
+            "org": "a16z",
+            "platform": "LinkedIn",
+            "source_url": "https://www.linkedin.com/in/yokoli",
+        },
+        goal="AI Infra",
+        initial_draft="Hi Yoko",
+    )
+    updated = osoc.ingest_social_reply(
+        store,
+        "t1",
+        platform="LinkedIn",
+        sender_identifier="yokoli",
+        sender_name="Yoko Li",
+        text="Sounds cool — send over a quick deck!",
+        external_id="uni_msg_01",
+    )
+    assert updated is not None
+    assert updated["status"] == "needs_reply"
+    assert updated["unread"] is True
+    assert updated["messages"][-2]["delivery_status"] == "received_social"
+    assert updated["messages"][-1]["status"] == "draft"
+    # Dedup same external_id
+    assert osoc.ingest_social_reply(
+        store,
+        "t1",
+        platform="LinkedIn",
+        sender_identifier="yokoli",
+        sender_name="Yoko Li",
+        text="Sounds cool — send over a quick deck!",
+        external_id="uni_msg_01",
+    ) is None
