@@ -262,7 +262,7 @@ class ChatBackend:
 
     name = "chat"
 
-    def __init__(self, base_url: str, api_key: str | None, model: str, timeout: float = 30.0):
+    def __init__(self, base_url: str, api_key: str | None, model: str, timeout: float = 45.0):
         self._base = base_url.rstrip("/")
         self._key = api_key or "EMPTY"
         self.model = model
@@ -274,6 +274,12 @@ class ChatBackend:
     ) -> tuple[str, int, int]:
         import httpx
 
+        is_deepseek = "deepseek" in self._base.lower() or "deepseek" in self.model.lower()
+        thinking_off: dict[str, Any] = (
+            {"thinking": {"type": "disabled"}}
+            if is_deepseek
+            else {"chat_template_kwargs": {"enable_thinking": False}}
+        )
         response = httpx.post(
             f"{self._base}/chat/completions",
             headers={"Authorization": f"Bearer {self._key}"},
@@ -286,8 +292,7 @@ class ChatBackend:
                 # Reasoning models spend the output budget on a chain of thought that is
                 # billed against max_tokens and then stripped, leaving content empty. The
                 # judgment is the only part we keep, so the thinking is pure cost here.
-                # Servers that do not know this switch ignore it.
-                "chat_template_kwargs": {"enable_thinking": False},
+                **thinking_off,
             },
             timeout=self._timeout,
         )
