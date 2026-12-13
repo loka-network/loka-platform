@@ -269,7 +269,7 @@ class ChatBackend:
         self._timeout = timeout
 
     def _call(
-        self, messages: list[dict[str, str]], *, temperature: float = 0.0, max_tokens: int = 800,
+        self, messages: list[dict[str, str]], *, temperature: float = 0.0, max_tokens: int = 4096,
         extra: dict[str, Any] | None = None,
     ) -> tuple[str, int, int]:
         import httpx
@@ -395,7 +395,7 @@ class ChatBackend:
         the fixed wording rather than leave someone who spoke to it without an answer.
         """
         try:
-            return self._call(messages, temperature=temperature, max_tokens=300)
+            return self._call(messages, temperature=temperature, max_tokens=2048)
         except Exception:
             return None
 
