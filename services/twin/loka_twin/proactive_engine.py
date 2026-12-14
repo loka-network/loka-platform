@@ -656,6 +656,7 @@ def patrol_gmail(
     *,
     connectors_mod: Any,
     people_store: Any = None,
+    llm_backend: Any = None,
 ) -> list[dict[str, Any]]:
     """Check connected Gmail for brand-new important unread human emails (anti-spam + baseline seed)."""
     if connectors_mod is None:
@@ -701,9 +702,9 @@ def patrol_gmail(
         except Exception:
             contacts = []
     contact_by_email = {
-        str(c.get("email") or "").strip().lower(): c
+        str((c.get("person") or {}).get("email") or "").strip().lower(): c
         for c in contacts
-        if c.get("email")
+        if (c.get("person") or {}).get("email")
     }
 
     for m in fresh[:3]:
@@ -718,25 +719,99 @@ def patrol_gmail(
 
         matched_contact = contact_by_email.get(sender_addr)
         if matched_contact and people_store is not None:
-            try:
-                people_store.add_contact_message(
-                    twin_id,
-                    matched_contact["id"],
-                    direction="inbound",
-                    channel="email",
-                    text=f"[{subject}] {snippet}",
-                    status="replied",
-                )
-            except Exception:
-                pass
-            alerts.append({
-                "source": "proactive-mail",
-                "event_type": "contact_reply",
-                "urgency": "high",
-                "title": f"💌 联系人回信 · {matched_contact.get('name', sender_name)}",
-                "body": f"💌 联系人 {matched_contact.get('name', sender_name)} 回复了你的邮件《{subject}》：\n“{snippet[:160]}”\n\n我已经同步到联系人线程里了，需要我帮你起草下一轮回复吗？",
-                "memory_text": f"联系人 {matched_contact.get('name', sender_name)} 回复邮件《{subject}》：{snippet[:120]}",
+            cname = str((matched_contact.get("person") or {}).get("name") or sender_name)
+            reply_draft = f"Hi {cname}，感谢回复！收到你的信息，我们随时可以约个 15 分钟通话进一步细聊，你看这周什么时间方便？"
+            if llm_backend is not None and hasattr(llm_backend, "_call"):
+                try:
+                    drafted, _, _ = llm_backend._call(
+                        system="你是用户的私人数字分身，帮用户起草一封简短自然、礼貌高效的邮件回复（不超过 100 字，不要带主题行）。",
+                        user=f"联系人：{cname}\n邮件主题：{subject}\n对方刚刚回复：{snippet}\n请直接输出回复正文：",
+                        max_tokens=300,
+                    )
+                    if drafted and len(drafted.strip()) > 6:
+                        reply_draft = drafted.strip()
+                except Exception:
+                    pass
+
+            existing_msgs = list(matched_contact.get("messages") or [])
+            now_label = _utc_now().strftime("%H:%M")
+            existing_msgs.append({
+                "id": f"m_in_{uuid.uuid4().hex[:8]}",
+                "sender": "contact",
+                "text": f"[{subject}] {snippet}",
+                "at": now_label,
+                "status": "received",
+                "delivery_status": "received_email",
             })
+
+            auto_mode = matched_contact.get("policy") == "auto_reply" and not matched_contact.get("takeOver")
+            if auto_mode:
+                from . import outreach_mail
+
+                send_res = outreach_mail.send_outreach_email(
+                    sender_addr,
+                    subject if subject.lower().startswith("re:") else f"Re: {subject}",
+                    reply_draft,
+                    imap_config=mail_creds,
+                    twin_id=twin_id,
+                    connectors_mod=connectors_mod,
+                )
+                existing_msgs.append({
+                    "id": f"m_auto_{uuid.uuid4().hex[:8]}",
+                    "sender": "twin",
+                    "text": reply_draft,
+                    "at": now_label,
+                    "status": "sent",
+                    "delivery_status": "delivered_email" if send_res.get("delivered") else "email_failed",
+                })
+                try:
+                    people_store.update_contact(
+                        twin_id,
+                        matched_contact["id"],
+                        messages=existing_msgs,
+                        status="waiting",
+                        unread=False,
+                    )
+                except Exception:
+                    pass
+                alerts.append({
+                    "source": "proactive-mail",
+                    "event_type": "contact_auto_replied",
+                    "urgency": "normal",
+                    "title": f"🤖 已自动回复 · {cname}",
+                    "body": f"🤖 联系人 {cname} 刚回复了邮件《{subject}》：“{snippet[:120]}”\n\n我已按你的全自动授权直接回复：\n“{reply_draft}”",
+                    "memory_text": f"联系人 {cname} 回信《{subject}》，分身已自动回复。",
+                })
+            else:
+                existing_msgs.append({
+                    "id": f"m_draft_{uuid.uuid4().hex[:8]}",
+                    "sender": "twin",
+                    "text": reply_draft,
+                    "at": now_label,
+                    "status": "draft",
+                })
+                try:
+                    people_store.update_contact(
+                        twin_id,
+                        matched_contact["id"],
+                        messages=existing_msgs,
+                        status="draft_ready",
+                        unread=True,
+                    )
+                except Exception:
+                    pass
+                alerts.append({
+                    "source": "proactive-mail",
+                    "event_type": "contact_reply",
+                    "urgency": "high",
+                    "title": f"💌 联系人回信 · {cname}",
+                    "body": (
+                        f"💌 联系人 {cname} 回复了你的邮件《{subject}》：\n“{snippet[:160]}”\n\n"
+                        f"我帮你起草好了回复：\n“{reply_draft}”\n\n"
+                        f"可以直接发送吗？另外以后 {cname} 再回消息，还需要先问你，还是以后直接自动回复？"
+                    ),
+                    "memory_text": f"联系人 {cname} 回复邮件《{subject}》：{snippet[:120]}",
+                })
         else:
             alerts.append({
                 "source": "proactive-mail",

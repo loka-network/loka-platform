@@ -119,6 +119,53 @@ TWIN_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "approve_and_send_drafts",
+            "description": "Approve and send pending outreach draft messages for one or more contacts directly from chat (e.g. when the user says '可以，帮我发送吧' or '都发出去'). Uses real Gmail OAuth for contacts with email, and opens Cloud Browser DM for social-only contacts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "contact_names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional list of contact names to send drafts for. Omit or leave empty with send_all=true to send all pending drafts.",
+                    },
+                    "send_all": {
+                        "type": "boolean",
+                        "description": "Set true to send all pending drafts across all contacts.",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_contact_reply_policy",
+            "description": "Change whether the Twin should auto-reply without asking ('auto_reply') or ask for approval first ('draft_review') when a contact replies in the future.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "policy": {
+                        "type": "string",
+                        "enum": ["auto_reply", "draft_review"],
+                        "description": "'auto_reply' for automatic replies without asking; 'draft_review' to draft and ask the user first.",
+                    },
+                    "contact_name": {
+                        "type": "string",
+                        "description": "Optional contact name. If omitted and apply_all is false, applies to the most recently updated contact.",
+                    },
+                    "apply_all": {
+                        "type": "boolean",
+                        "description": "Set true to apply this reply policy to all existing contacts.",
+                    },
+                },
+                "required": ["policy"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "send_outreach_email",
             "description": "Send a real email to a recipient using the Twin's connected Gmail/SMTP/Resend mailbox. Only call when user explicitly asked to send an email and recipient email is known.",
             "parameters": {
@@ -205,8 +252,9 @@ SYSTEM_PROMPT = (
     "3. You HAVE a built-in interactive Cloud Browser (`browser_inspect_and_act`). Whenever the user asks if you can read Feishu/飞书, Notion, Slack, X, LinkedIn, or any website that does not have an OAuth connector, ALWAYS answer YES immediately and offer to open the URL in your built-in browser (or call `browser_inspect_and_act` immediately if they gave a URL). NEVER tell them you can't access it or send them to Settings.\n"
     "4. If Gmail or GitHub is NOT connected yet and the user asks about connecting/reading it (or says yes/ok/authorize to connecting it), call `request_oauth_connection(provider='mail'|'git')` immediately so the 1-click button appears right under your reply. NEVER tell the user to open Settings and NEVER pretend a popup already appeared.\n"
     "5. You HAVE full access to both recent turns above AND the user's ENTIRE persisted chat history via `search_chat_history` plus long-term memory via `recall_memory`. Whenever the user mentions anything from earlier conversations (a link, document, person, or past chat), ALWAYS call `search_chat_history` first before ever saying you don't see it.\n"
-    "6. Never invent people, emails, commits, or URLs — only state facts returned by your tools or present in the conversation history.\n"
-    "7. Reply concisely in the exact same language the user used."
+    "6. Chat-driven outreach flow: when the user says '可以，帮我发送吧 / 都发出去' for pending drafts, call `approve_and_send_drafts` immediately. When the user says '以后不用问了，直接自动回复' (or '以后先问我'), call `set_contact_reply_policy` immediately.\n"
+    "7. Never invent people, emails, commits, or URLs — only state facts returned by your tools or present in the conversation history.\n"
+    "8. Reply concisely in the exact same language the user used."
 )
 
 
@@ -261,6 +309,11 @@ def _tool_label(name: str, args: dict[str, Any], is_zh: bool) -> str:
         return "开启云端定时自动找人追踪" if is_zh else "Enabling recurring cloud search"
     if name == "draft_and_save_contact":
         return f"为 {args.get('name', '候选人')} 写入联系人并生成定制草稿" if is_zh else f"Drafting outreach for {args.get('name', 'contact')}"
+    if name == "approve_and_send_drafts":
+        return "批量发送待确认的外联草稿" if is_zh else "Sending approved outreach drafts"
+    if name == "set_contact_reply_policy":
+        pol = str(args.get("policy") or "auto_reply")
+        return ("开启自动回复模式" if pol == "auto_reply" else "切回人工确认模式") if is_zh else f"Updating reply policy ({pol})"
     if name == "send_outreach_email":
         return f"发送真实邮件至 {args.get('to_email', '')}" if is_zh else f"Sending real email to {args.get('to_email', '')}"
     if name == "read_emails":
@@ -387,6 +440,77 @@ def _execute_tool(
             {"mode": "contact", "contact": rec},
             "done",
         )
+
+    if name == "approve_and_send_drafts":
+        names_filter = [str(n).strip().lower() for n in (args.get("contact_names") or []) if str(n).strip()]
+        send_all = bool(args.get("send_all")) or not names_filter
+        contacts = people_store.list_contacts(twin_id)
+        results: list[dict[str, Any]] = []
+        ws_browser: dict[str, Any] | None = None
+        for c in contacts:
+            person = c.get("person") or {}
+            cname = str(person.get("name") or "")
+            if not send_all and not any(nf in cname.lower() for nf in names_filter):
+                continue
+            msgs = list(c.get("messages") or [])
+            changed = False
+            for m in msgs:
+                if m.get("status") != "draft":
+                    continue
+                email_addr = str(person.get("email") or "").strip()
+                text_body = str(m.get("text") or "").strip()
+                if email_addr:
+                    res = outreach_mail.send_outreach_email(
+                        email_addr,
+                        f"Quick note from Loka · {c.get('goal') or 'Collaboration'}",
+                        text_body,
+                        imap_config=imap_config,
+                        twin_id=twin_id,
+                        connectors_mod=connectors_mod,
+                    )
+                    m["status"] = "sent"
+                    m["delivery_status"] = "delivered_email" if res.get("delivered") else "email_failed"
+                    if not res.get("delivered"):
+                        m["delivery_error"] = res.get("error") or "mail_not_configured"
+                    changed = True
+                    results.append({
+                        "contact": cname,
+                        "channel": "email",
+                        "to": email_addr,
+                        "delivered": bool(res.get("delivered")),
+                        "error": res.get("error"),
+                    })
+                else:
+                    profile_url = str(person.get("source_url") or "")
+                    if profile_url and ws_browser is None:
+                        sess = cloud_browser.start_session(twin_id, target_url=profile_url)
+                        ws_browser = {"mode": "browser", "session": sess}
+                    results.append({
+                        "contact": cname,
+                        "channel": str(person.get("platform") or "social"),
+                        "to": profile_url,
+                        "delivered": False,
+                        "needs_browser_login": True,
+                        "draft": text_body[:200],
+                    })
+            if changed:
+                people_store.update_contact(twin_id, c["id"], messages=msgs, status="waiting", unread=False)
+        return {"sent_count": sum(1 for r in results if r.get("delivered")), "results": results}, ws_browser, "done"
+
+    if name == "set_contact_reply_policy":
+        policy = "auto_reply" if str(args.get("policy") or "") == "auto_reply" else "draft_review"
+        cname = str(args.get("contact_name") or "").strip().lower()
+        apply_all = bool(args.get("apply_all"))
+        contacts = people_store.list_contacts(twin_id)
+        updated_names: list[str] = []
+        for idx, c in enumerate(contacts):
+            pname = str((c.get("person") or {}).get("name") or "")
+            if apply_all or (cname and cname in pname.lower()) or (not cname and idx == 0):
+                people_store.update_contact(twin_id, c["id"], policy=policy)
+                updated_names.append(pname or c["id"])
+                if not apply_all and not cname:
+                    break
+        return {"policy": policy, "updated_contacts": updated_names}, None, "done"
 
     if name == "send_outreach_email":
         res = outreach_mail.send_outreach_email(

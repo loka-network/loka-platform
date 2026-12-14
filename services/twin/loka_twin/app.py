@@ -3667,6 +3667,7 @@ async def _start_people_scheduler() -> None:
                             tid,
                             connectors_mod=connectors,
                             people_store=_people_store,
+                            llm_backend=_backend,
                         )
                         gh_alerts = await run_in_threadpool(
                             proactive_engine.patrol_github,
