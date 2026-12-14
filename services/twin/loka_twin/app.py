@@ -3741,6 +3741,37 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
         except Exception:
             return []
 
+    def _search_full_history(tid: str, query: str = "", *, only_urls: bool = False, limit: int = 15) -> list[dict[str, Any]]:
+        """Search the twin's full persisted chat archive in Postgres (not capped at recent turns)."""
+        try:
+            rows = _store.list_contexts(tid, limit=2000)
+        except Exception:
+            return []
+        tokens = [tok.lower() for tok in re.split(r"[\s,，。/?？]+", (query or "").strip()) if len(tok) >= 2]
+        hits: list[dict[str, Any]] = []
+        for row in reversed(rows):
+            user_txt = str(row.get("state_text") or "")
+            feats = row.get("features") or {}
+            reply_txt = str(feats.get("reply") or "")
+            combined = f"{user_txt}\n{reply_txt}"
+            if not combined.strip():
+                continue
+            urls = re.findall(r"https?://[^\s<>\"'）】》]+", combined, re.I)
+            if only_urls and not urls:
+                continue
+            low = combined.lower()
+            if tokens and not any(tok in low for tok in tokens):
+                continue
+            hits.append({
+                "at": str(row.get("observed_at") or ""),
+                "user": user_txt[:320],
+                "twin": reply_txt[:320],
+                "urls": urls[:5],
+            })
+            if len(hits) >= limit:
+                break
+        return hits
+
     def _persisting_stream():
         saved_answer = False
         for chunk in agent_runtime.stream_agent_run(
@@ -3752,6 +3783,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
             connectors_mod=connectors,
             history=_history(twin_id)[-24:],
             twin_profile=twin,
+            history_search_fn=_search_full_history,
         ):
             if not saved_answer and chunk.startswith("event: answer\n"):
                 try:

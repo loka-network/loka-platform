@@ -35,6 +35,20 @@ TWIN_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "search_chat_history",
+            "description": "Search the user's ENTIRE persisted chat history in Postgres (no turn limit) to find previously shared URLs, Feishu/Notion/GitHub links, names, decisions, or past discussions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Keyword, domain (e.g. 'feishu', 'github', '投资人'), or topic to search. Leave empty with only_urls=true to list recent shared links."},
+                    "only_urls": {"type": "boolean", "description": "Set true to specifically find messages containing http/https links."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "recall_memory",
             "description": "Search the user's 15D Memory Sea to recall their projects, communication style, preferences, and decision boundaries.",
             "parameters": {
@@ -190,7 +204,7 @@ SYSTEM_PROMPT = (
     "2. When the user wants to read emails, check GitHub, find people, schedule tracking, send outreach, or read ANY web app/document (Feishu/飞书, Notion, Slack, X/Twitter, LinkedIn, internal docs, etc.), use your tools decisively.\n"
     "3. You HAVE a built-in interactive Cloud Browser (`browser_inspect_and_act`). Whenever the user asks if you can read Feishu/飞书, Notion, Slack, X, LinkedIn, or any website that does not have an OAuth connector, ALWAYS answer YES immediately and offer to open the URL in your built-in browser (or call `browser_inspect_and_act` immediately if they gave a URL). NEVER tell them you can't access it or send them to Settings.\n"
     "4. If Gmail or GitHub is NOT connected yet and the user asks about connecting/reading it (or says yes/ok/authorize to connecting it), call `request_oauth_connection(provider='mail'|'git')` immediately so the 1-click button appears right under your reply. NEVER tell the user to open Settings and NEVER pretend a popup already appeared.\n"
-    "5. You HAVE full access to the conversation history in the messages above — ALWAYS check earlier turns for URLs, document links, names, and context instead of asking the user to repeat them.\n"
+    "5. You HAVE full access to both recent turns above AND the user's ENTIRE persisted chat history via `search_chat_history` plus long-term memory via `recall_memory`. Whenever the user mentions anything from earlier conversations (a link, document, person, or past chat), ALWAYS call `search_chat_history` first before ever saying you don't see it.\n"
     "6. Never invent people, emails, commits, or URLs — only state facts returned by your tools or present in the conversation history.\n"
     "7. Reply concisely in the exact same language the user used."
 )
@@ -235,6 +249,9 @@ def _call_llm_with_tools(messages: list[dict[str, Any]], *, base: str, key: str,
 
 
 def _tool_label(name: str, args: dict[str, Any], is_zh: bool) -> str:
+    if name == "search_chat_history":
+        q = str(args.get("query") or "")[:30]
+        return (f"检索全部历史对话：{q or '历史链接'}" if is_zh else f"Searching full chat history: {q or 'links'}")
     if name == "recall_memory":
         return "检索 15 维识海记忆与个人偏好" if is_zh else "Recalling 15D Memory Sea context"
     if name == "search_people":
@@ -269,8 +286,20 @@ def _execute_tool(
     memory_recall_fn: Any,
     imap_config: dict[str, Any] | None,
     connectors_mod: Any = None,
+    history_search_fn: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
     """Run one tool and return (observation_dict, optional_workspace_event, step_status)."""
+    if name == "search_chat_history":
+        q = str(args.get("query") or "").strip()
+        only_urls = bool(args.get("only_urls"))
+        hits: list[dict[str, Any]] = []
+        if history_search_fn is not None:
+            try:
+                hits = list(history_search_fn(twin_id, q, only_urls=only_urls, limit=15) or [])
+            except Exception:
+                hits = []
+        return {"query": q, "only_urls": only_urls, "count": len(hits), "matches": hits}, None, "done"
+
     if name == "recall_memory":
         q = str(args.get("query") or "")
         recalled: Any = []
@@ -529,6 +558,7 @@ def stream_agent_run(
     llm_reply_fn: Any = None,
     history: list[Any] | None = None,
     twin_profile: dict[str, Any] | None = None,
+    history_search_fn: Any = None,
 ) -> Iterator[str]:
     """Run the single unified LLM Function-Calling brain (handles both casual chat and tool execution)."""
     clean = prompt.strip()
@@ -616,6 +646,7 @@ def stream_agent_run(
                     memory_recall_fn=memory_recall_fn,
                     imap_config=imap_config,
                     connectors_mod=connectors_mod,
+                    history_search_fn=history_search_fn,
                 )
                 if isinstance(obs, dict) and isinstance(obs.get("action"), dict):
                     _add_action(obs["action"])
