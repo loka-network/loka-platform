@@ -149,6 +149,24 @@ TWIN_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "request_oauth_connection",
+            "description": "Display a 1-click official OAuth authorization button directly inside this chat reply so the user can connect Gmail or GitHub right now without leaving chat.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "provider": {
+                        "type": "string",
+                        "enum": ["mail", "git"],
+                        "description": "'mail' for Gmail, 'git' for GitHub.",
+                    },
+                },
+                "required": ["provider"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "browser_inspect_and_act",
             "description": "Open a URL in the Twin's Cloud Browser (Steel.dev / Browserbase), read the live page, or prepare a LinkedIn / X DM with Human-in-the-Loop login takeover when needed.",
             "parameters": {
@@ -165,17 +183,14 @@ TWIN_TOOLS: list[dict[str, Any]] = [
 ]
 
 SYSTEM_PROMPT = (
-    "You are Loka Twin — the user's autonomous personal AI Twin (like Codex / Antigravity, "
-    "but grounded in their 15D Memory Sea and acting on their behalf). "
-    "You have real tools to recall memory, find real people via Exa/Hunter/Firecrawl, "
-    "schedule recurring searches, save contacts & draft outreach, send real emails, and "
-    "operate the user's Cloud Browser (Steel.dev / Browserbase) with Human Takeover for logins.\n\n"
+    "You are Loka Twin — the user's personal AI Digital Twin (unified brain: warm, sharp, natural in casual chat, "
+    "and fully autonomous with real tools when action is needed).\n\n"
     "Rules:\n"
-    "1. Act decisively: call the tools needed to accomplish the user's goal instead of asking them to fill forms.\n"
-    "2. Never invent people, emails, or URLs — only use facts returned by your tools.\n"
-    "3. If a LinkedIn / X action requires sign-in, call `browser_inspect_and_act` so the live browser opens and requests Human Takeover.\n"
-    "4. Whenever the user asks to connect or read Gmail / GitHub and it is not connected yet, NEVER tell them to go to Settings and NEVER ask 'should we connect now?' — the UI automatically places a real 1-click OAuth button right below your reply. Simply tell them to click the button below to authorize.\n"
-    "5. Reply concisely in the exact same language the user used (Chinese for Chinese prompts, English for English prompts)."
+    "1. For normal conversation, opinions, or casual chat, reply directly and naturally in the user's language WITHOUT calling unnecessary tools.\n"
+    "2. When the user wants to read emails, check GitHub, find people, schedule tracking, send outreach, or open a website (like X, LinkedIn, Slack), call the matching tool decisively.\n"
+    "3. If Gmail or GitHub is NOT connected yet and the user asks about connecting/reading it (or says yes/ok/authorize to connecting it), call `request_oauth_connection(provider='mail'|'git')` immediately so the 1-click button appears right under your reply. NEVER tell the user to open Settings and NEVER pretend a popup already appeared.\n"
+    "4. Never invent people, emails, commits, or URLs — only state facts returned by your tools.\n"
+    "5. Reply concisely in the exact same language the user used."
 )
 
 
@@ -233,6 +248,11 @@ def _tool_label(name: str, args: dict[str, Any], is_zh: bool) -> str:
         return "读取并分析最近邮箱邮件" if is_zh else "Reading & analyzing recent emails"
     if name == "read_github":
         return "读取 GitHub 仓库与最近提交" if is_zh else "Reading GitHub repos & recent commits"
+    if name == "request_oauth_connection":
+        p = str(args.get("provider") or "mail")
+        return ("准备一键授权 Gmail" if p == "mail" else "准备一键授权 GitHub") if is_zh else (
+            "Preparing 1-click Gmail OAuth" if p == "mail" else "Preparing 1-click GitHub OAuth"
+        )
     if name == "browser_inspect_and_act":
         return f"在云端浏览器打开 {args.get('url', '')}" if is_zh else f"Opening {args.get('url', '')} in Cloud Browser"
     return name
@@ -392,6 +412,22 @@ def _execute_tool(
         except Exception as exc:
             return {"connected": True, "error": str(exc)[:220]}, None, "done"
 
+    if name == "request_oauth_connection":
+        provider = str(args.get("provider") or "mail").strip().lower()
+        if provider == "git":
+            return {
+                "ready": True,
+                "provider": "git",
+                "action": {"type": "oauth", "scope": "git", "labelZh": "一键授权 GitHub", "labelEn": "Connect GitHub"},
+                "instruction": "The 'Connect GitHub' button is now attached directly below your reply. Tell the user concisely to click it.",
+            }, None, "done"
+        return {
+            "ready": True,
+            "provider": "mail",
+            "action": {"type": "oauth", "scope": "mail", "labelZh": "一键授权 Gmail", "labelEn": "Connect Gmail"},
+            "instruction": "The 'Connect Gmail' button is now attached directly below your reply. Tell the user concisely to click it.",
+        }, None, "done"
+
     if name == "browser_inspect_and_act":
         url = str(args.get("url") or "https://www.linkedin.com/feed/")
         goal = str(args.get("goal") or "")
@@ -490,8 +526,9 @@ def stream_agent_run(
     connectors_mod: Any = None,
     llm_reply_fn: Any = None,
     history: list[Any] | None = None,
+    twin_profile: dict[str, Any] | None = None,
 ) -> Iterator[str]:
-    """Run an autonomous LLM Function-Calling ReAct loop streaming live SSE events."""
+    """Run the single unified LLM Function-Calling brain (handles both casual chat and tool execution)."""
     clean = prompt.strip()
     is_zh = bool(re.search(r"[\u4e00-\u9fff]", clean))
     cfg = _llm_config()
@@ -507,8 +544,22 @@ def stream_agent_run(
         return
 
     base, key, model = cfg
-    messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for h in (history or [])[-6:]:
+    gh_held = connectors_mod.held(twin_id, "git") if connectors_mod is not None else None
+    gh_account = (gh_held or {}).get("account") if ((gh_held or {}).get("config") or {}).get("token") else None
+    mail_account = (imap_config or {}).get("user") if imap_config else None
+    profile_name = (twin_profile or {}).get("display_name") or ""
+    profile_about = (twin_profile or {}).get("about") or ""
+
+    live_context = (
+        f"\n\n[Live Twin Context]\n"
+        f"- User: {profile_name or 'Owner'}" + (f" ({profile_about[:180]})" if profile_about else "") + "\n"
+        f"- Gmail status: {'CONNECTED (' + str(mail_account) + ')' if mail_account else 'NOT CONNECTED (call request_oauth_connection with provider=mail when user wants to connect/read mail)'}\n"
+        f"- GitHub status: {'CONNECTED (' + str(gh_account) + ')' if gh_account else 'NOT CONNECTED (call request_oauth_connection with provider=git when user wants to connect/read GitHub)'}\n"
+        f"- Cloud Browser: AVAILABLE (call browser_inspect_and_act for X/Twitter, LinkedIn, Slack, or any web page)\n"
+    )
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT + live_context}]
+    for h in (history or [])[-10:]:
         if isinstance(h, (tuple, list)) and len(h) >= 2:
             role, content = str(h[0]), str(h[1] or "").strip()
         elif isinstance(h, dict):
@@ -518,6 +569,7 @@ def stream_agent_run(
         if role in ("user", "assistant") and content:
             messages.append({"role": role, "content": content[:800]})
     messages.append({"role": "user", "content": clean})
+
     steps_done = 0
     inline_actions: list[dict[str, Any]] = []
     seen_action_keys: set[str] = set()
@@ -527,44 +579,6 @@ def stream_agent_run(
         if key not in seen_action_keys:
             seen_action_keys.add(key)
             inline_actions.append(act)
-
-    low_clean = clean.lower()
-    recent_ctx = " ".join(
-        str(h[1] if isinstance(h, (tuple, list)) and len(h) >= 2 else (h.get("content") if isinstance(h, dict) else ""))
-        for h in (history or [])[-2:]
-    ).lower()
-    combined_ctx = f"{low_clean} {recent_ctx}" if any(k in low_clean for k in ("授权", "弹出", "可以", "好的", "连吧", "连接")) else low_clean
-
-    if any(k in combined_ctx for k in ("gmail", "谷歌邮箱", "邮箱", "邮件", "mail")) and not imap_config:
-        _add_action({
-            "type": "oauth",
-            "scope": "mail",
-            "labelZh": "一键授权 Gmail",
-            "labelEn": "Connect Gmail",
-        })
-    gh_held = connectors_mod.held(twin_id, "git") if connectors_mod is not None else None
-    gh_connected = bool(((gh_held or {}).get("config") or {}).get("token"))
-    if any(k in combined_ctx for k in ("github", "仓库", "代码")) and not gh_connected:
-        _add_action({
-            "type": "oauth",
-            "scope": "git",
-            "labelZh": "一键授权 GitHub",
-            "labelEn": "Connect GitHub",
-        })
-    if any(k in low_clean for k in ("twitter", "x.com", "推特", "twiter")):
-        _add_action({
-            "type": "browser",
-            "url": "https://x.com/home",
-            "labelZh": "打开云端浏览器登录 X",
-            "labelEn": "Open Cloud Browser for X",
-        })
-    if any(k in low_clean for k in ("slack", "slake")):
-        _add_action({
-            "type": "browser",
-            "url": "https://app.slack.com/client",
-            "labelZh": "打开云端浏览器登录 Slack",
-            "labelEn": "Open Cloud Browser for Slack",
-        })
 
     try:
         for round_idx in range(5):
