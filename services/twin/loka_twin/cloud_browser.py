@@ -182,21 +182,7 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
                 s_resp.raise_for_status()
                 s_data = s_resp.json()
                 session_id = str(s_data.get("id") or session_id)
-                raw_viewer = str(s_data.get("debugUrl") or s_data.get("sessionViewerUrl") or "")
-                if raw_viewer and public_prefix:
-                    import urllib.parse
-                    parsed = urllib.parse.urlsplit(raw_viewer)
-                    qs = urllib.parse.parse_qs(parsed.query)
-                    if "interactive" not in qs:
-                        qs["interactive"] = ["true"]
-                    new_q = urllib.parse.urlencode(qs, doseq=True)
-                    path = parsed.path or "/v1/sessions/debug"
-                    live_view_url = f"{public_prefix}{path}?{new_q}"
-                elif raw_viewer:
-                    sep = "&" if "?" in raw_viewer else "?"
-                    live_view_url = f"{raw_viewer}{sep}interactive=true" if "interactive=" not in raw_viewer else raw_viewer
-                else:
-                    live_view_url = None
+                live_view_url = f"/api/twin/v1/browser/viewer/{session_id}"
                 cdp_url = s_data.get("cdpUrl") or s_data.get("websocketUrl")
                 if target_url:
                     _steel_navigate(steel_base, headers, session_id, target_url)

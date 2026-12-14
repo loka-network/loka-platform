@@ -140,7 +140,7 @@ async def require_token(request: Request, call_next: Any) -> Any:
         "/v1/oauth/google/callback",
         "/v1/oauth/github/callback",
         "/v1/outreach/x/callback",
-    ):
+    ) or path.startswith("/v1/browser/viewer/"):
         return await call_next(request)
     # External platforms (e.g. Loka Round Exchange) may push webhook events with a shared secret.
     webhook_secret = os.getenv("LOKA_WEBHOOK_SECRET")
@@ -3750,7 +3750,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
             memory_recall_fn=_recall,
             imap_config=_mail_config_for(twin_id),
             connectors_mod=connectors,
-            history=_history(twin_id)[-10:],
+            history=_history(twin_id)[-24:],
             twin_profile=twin,
         ):
             if not saved_answer and chunk.startswith("event: answer\n"):
@@ -3781,6 +3781,27 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.get("/v1/browser/viewer/{session_id}")
+async def proxy_steel_viewer(session_id: str) -> Any:
+    """Serve Steel's interactive debug viewer with the exact session_id wired into its cast WebSocket URL."""
+    from fastapi.responses import HTMLResponse
+    import httpx
+
+    steel_base = (os.getenv("LOKA_STEEL_URL") or "http://steel:3000").strip().rstrip("/")
+    clean_sid = re.sub(r"[^a-zA-Z0-9_-]", "", session_id)
+    if not clean_sid:
+        raise HTTPException(400, "invalid session id")
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(f"{steel_base}/v1/sessions/debug", params={"interactive": "true"})
+            resp.raise_for_status()
+            html = resp.text
+    except Exception as exc:
+        raise HTTPException(502, f"steel viewer unreachable: {exc}")
+    html = html.replace("/v1/sessions/cast", f"/v1/sessions/{clean_sid}/cast")
+    return HTMLResponse(content=html, status_code=200)
 
 
 @app.get("/v1/twins/{twin_id}/browser/session")

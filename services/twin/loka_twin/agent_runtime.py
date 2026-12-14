@@ -190,8 +190,9 @@ SYSTEM_PROMPT = (
     "2. When the user wants to read emails, check GitHub, find people, schedule tracking, send outreach, or read ANY web app/document (Feishu/飞书, Notion, Slack, X/Twitter, LinkedIn, internal docs, etc.), use your tools decisively.\n"
     "3. You HAVE a built-in interactive Cloud Browser (`browser_inspect_and_act`). Whenever the user asks if you can read Feishu/飞书, Notion, Slack, X, LinkedIn, or any website that does not have an OAuth connector, ALWAYS answer YES immediately and offer to open the URL in your built-in browser (or call `browser_inspect_and_act` immediately if they gave a URL). NEVER tell them you can't access it or send them to Settings.\n"
     "4. If Gmail or GitHub is NOT connected yet and the user asks about connecting/reading it (or says yes/ok/authorize to connecting it), call `request_oauth_connection(provider='mail'|'git')` immediately so the 1-click button appears right under your reply. NEVER tell the user to open Settings and NEVER pretend a popup already appeared.\n"
-    "4. Never invent people, emails, commits, or URLs — only state facts returned by your tools.\n"
-    "5. Reply concisely in the exact same language the user used."
+    "5. You HAVE full access to the conversation history in the messages above — ALWAYS check earlier turns for URLs, document links, names, and context instead of asking the user to repeat them.\n"
+    "6. Never invent people, emails, commits, or URLs — only state facts returned by your tools or present in the conversation history.\n"
+    "7. Reply concisely in the exact same language the user used."
 )
 
 
@@ -560,7 +561,7 @@ def stream_agent_run(
     )
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT + live_context}]
-    for h in (history or [])[-10:]:
+    for h in (history or [])[-24:]:
         if isinstance(h, (tuple, list)) and len(h) >= 2:
             role, content = str(h[0]), str(h[1] or "").strip()
         elif isinstance(h, dict):
