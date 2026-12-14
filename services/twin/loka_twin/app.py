@@ -134,7 +134,13 @@ async def require_token(request: Request, call_next: Any) -> Any:
     header = request.headers.get("authorization")
     if proxy_token and not compare_digest(auth.bearer(header).encode(), proxy_token.encode()):
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
-    if auth.demo_mode() or path in ("/v1/auth/config", "/v1/push/vapid-public-key"):
+    if auth.demo_mode() or path in (
+        "/v1/auth/config",
+        "/v1/push/vapid-public-key",
+        "/v1/oauth/google/callback",
+        "/v1/oauth/github/callback",
+        "/v1/outreach/x/callback",
+    ):
         return await call_next(request)
     # External platforms (e.g. Loka Round Exchange) may push webhook events with a shared secret.
     webhook_secret = os.getenv("LOKA_WEBHOOK_SECRET")
