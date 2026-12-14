@@ -3589,6 +3589,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
             people_store=_people_store,
             memory_recall_fn=_recall,
             imap_config=_mail_config_for(twin_id),
+            connectors_mod=connectors,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

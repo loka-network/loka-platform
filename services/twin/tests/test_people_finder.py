@@ -350,6 +350,8 @@ def test_agent_runtime_sse_multi_step_people_and_browser(monkeypatch):
     pkg.__path__ = [str(Path(__file__).resolve().parents[1] / "loka_twin")]
     sys.modules["loka_twin_rt_pkg"] = pkg
     cb = _load("cloud_browser.py", "loka_twin_rt_pkg.cloud_browser")
+    _load("gmail_oauth.py", "loka_twin_rt_pkg.gmail_oauth")
+    _load("outreach_mail.py", "loka_twin_rt_pkg.outreach_mail")
     pe = _load("people_engine.py", "loka_twin_rt_pkg.people_engine")
     ps = _load("people_store.py", "loka_twin_rt_pkg.people_store")
     ar = _load("agent_runtime.py", "loka_twin_rt_pkg.agent_runtime")
@@ -379,6 +381,7 @@ def test_agent_runtime_native_function_calling_loop(monkeypatch):
     pkg.__path__ = [str(Path(__file__).resolve().parents[1] / "loka_twin")]
     sys.modules["loka_twin_fc_pkg"] = pkg
     _load("cloud_browser.py", "loka_twin_fc_pkg.cloud_browser")
+    _load("gmail_oauth.py", "loka_twin_fc_pkg.gmail_oauth")
     _load("outreach_mail.py", "loka_twin_fc_pkg.outreach_mail")
     _load("people_engine.py", "loka_twin_fc_pkg.people_engine")
     ps = _load("people_store.py", "loka_twin_fc_pkg.people_store")

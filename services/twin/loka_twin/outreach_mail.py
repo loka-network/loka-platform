@@ -118,6 +118,13 @@ def resolve_smtp_config(imap_config: dict[str, Any] | None) -> dict[str, Any] | 
 
 
 def email_channel_status(imap_config: dict[str, Any] | None) -> dict[str, Any]:
+    if imap_config and imap_config.get("method") == "google_oauth" and imap_config.get("access_token"):
+        return {
+            "configured": True,
+            "provider": "google_oauth",
+            "from_email": str(imap_config.get("user") or "Gmail"),
+            "host": "gmail.googleapis.com",
+        }
     cfg = resolve_smtp_config(imap_config)
     if not cfg:
         return {
@@ -160,6 +167,17 @@ def send_outreach_email(
             "message_id": None,
             "error": "invalid_recipient_email",
         }
+
+    # Priority 0: Google OAuth 2.0 Gmail REST API (zero passwords/IMAP!)
+    if imap_config and imap_config.get("method") == "google_oauth" and imap_config.get("access_token"):
+        from . import gmail_oauth
+        return gmail_oauth.send_gmail_oauth(
+            imap_config,
+            to_email=target,
+            subject=(subject or "").strip() or "Quick note from Loka",
+            body=body,
+            in_reply_to=in_reply_to,
+        )
 
     cfg = resolve_smtp_config(imap_config)
     if cfg is None:

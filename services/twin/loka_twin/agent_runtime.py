@@ -18,7 +18,7 @@ from typing import Any, Iterator
 
 import httpx
 
-from . import cloud_browser, outreach_mail, people_engine
+from . import cloud_browser, gmail_oauth, outreach_mail, people_engine
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 PEOPLE_RE = re.compile(
@@ -121,6 +121,34 @@ TWIN_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "read_emails",
+            "description": "Search and read the user's recent or unread emails from their connected Gmail/mailbox to summarize action items, deadlines, and who is waiting for a reply.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Gmail search query, e.g. 'newer_than:7d' or 'from:alice'."},
+                    "unread_only": {"type": "boolean", "description": "If true, only return unread emails."},
+                    "max_results": {"type": "integer", "description": "Max emails to fetch (default 10)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_github",
+            "description": "Read the user's connected GitHub repositories and recent commits to summarize engineering progress or answer codebase questions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "focus": {"type": "string", "description": "Optional repo name or topic to focus on."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "browser_inspect_and_act",
             "description": "Open a URL in the Twin's Cloud Browser (Steel.dev / Browserbase), read the live page, or prepare a LinkedIn / X DM with Human-in-the-Loop login takeover when needed.",
             "parameters": {
@@ -200,6 +228,10 @@ def _tool_label(name: str, args: dict[str, Any], is_zh: bool) -> str:
         return f"为 {args.get('name', '候选人')} 写入联系人并生成定制草稿" if is_zh else f"Drafting outreach for {args.get('name', 'contact')}"
     if name == "send_outreach_email":
         return f"发送真实邮件至 {args.get('to_email', '')}" if is_zh else f"Sending real email to {args.get('to_email', '')}"
+    if name == "read_emails":
+        return "读取并分析最近邮箱邮件" if is_zh else "Reading & analyzing recent emails"
+    if name == "read_github":
+        return "读取 GitHub 仓库与最近提交" if is_zh else "Reading GitHub repos & recent commits"
     if name == "browser_inspect_and_act":
         return f"在云端浏览器打开 {args.get('url', '')}" if is_zh else f"Opening {args.get('url', '')} in Cloud Browser"
     return name
@@ -213,6 +245,7 @@ def _execute_tool(
     people_store: Any,
     memory_recall_fn: Any,
     imap_config: dict[str, Any] | None,
+    connectors_mod: Any = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
     """Run one tool and return (observation_dict, optional_workspace_event, step_status)."""
     if name == "recall_memory":
@@ -307,6 +340,48 @@ def _execute_tool(
             imap_config=imap_config,
         )
         return res, None, "done"
+
+    if name == "read_emails":
+        if not imap_config:
+            return {"connected": False, "hint": "Mailbox not connected yet. Ask user to click 'Connect Gmail' in Settings."}, None, "done"
+        if imap_config.get("method") == "google_oauth" and imap_config.get("access_token"):
+            try:
+                msgs = gmail_oauth.list_and_read_gmail(
+                    imap_config,
+                    query=str(args.get("query") or "newer_than:7d"),
+                    unread_only=bool(args.get("unread_only")),
+                    max_results=int(args.get("max_results") or 10),
+                    twin_id=twin_id,
+                    connectors_mod=connectors_mod,
+                )
+                return {"connected": True, "provider": "google_oauth", "count": len(msgs), "emails": msgs}, None, "done"
+            except Exception as exc:
+                return {"connected": True, "error": str(exc)[:220]}, None, "done"
+        if connectors_mod is not None and imap_config.get("user") and imap_config.get("password"):
+            try:
+                doc = connectors_mod.mail_fetch(
+                    imap_config.get("provider") or "gmail",
+                    imap_config.get("host"),
+                    imap_config["user"],
+                    imap_config["password"],
+                )
+                return {"connected": True, "provider": "imap", "excerpt": str(doc.get("excerpt") or "")[:1800]}, None, "done"
+            except Exception as exc:
+                return {"connected": True, "error": str(exc)[:220]}, None, "done"
+        return {"connected": False, "hint": "Mailbox credentials incomplete."}, None, "done"
+
+    if name == "read_github":
+        if connectors_mod is None:
+            return {"connected": False}, None, "done"
+        gh = connectors_mod.held(twin_id, "git")
+        tok = str(((gh or {}).get("config") or {}).get("token") or "")
+        if not tok:
+            return {"connected": False, "hint": "GitHub not connected yet. Ask user to click 'Connect GitHub' in Settings."}, None, "done"
+        try:
+            doc = connectors_mod.github_fetch(tok)
+            return {"connected": True, "account": gh.get("account"), "excerpt": str(doc.get("excerpt") or "")[:2000]}, None, "done"
+        except Exception as exc:
+            return {"connected": True, "error": str(exc)[:220]}, None, "done"
 
     if name == "browser_inspect_and_act":
         url = str(args.get("url") or "https://www.linkedin.com/feed/")
@@ -403,6 +478,7 @@ def stream_agent_run(
     people_store: Any,
     memory_recall_fn: Any = None,
     imap_config: dict[str, Any] | None = None,
+    connectors_mod: Any = None,
     llm_reply_fn: Any = None,
 ) -> Iterator[str]:
     """Run an autonomous LLM Function-Calling ReAct loop streaming live SSE events."""
@@ -456,6 +532,7 @@ def stream_agent_run(
                     people_store=people_store,
                     memory_recall_fn=memory_recall_fn,
                     imap_config=imap_config,
+                    connectors_mod=connectors_mod,
                 )
                 steps_done += 1
                 yield _sse("step", {"id": step_id, "tool": fn_name, "title": label, "status": st})
