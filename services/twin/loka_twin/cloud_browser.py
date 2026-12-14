@@ -136,6 +136,7 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
 
     elif provider == "steel":
         steel_base = _env("LOKA_STEEL_URL").rstrip("/")
+        public_prefix = _env("LOKA_STEEL_PUBLIC_PREFIX").rstrip("/")
         headers = {"Content-Type": "application/json"}
         if _env("LOKA_STEEL_API_KEY"):
             headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
@@ -144,12 +145,19 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
                 s_resp = client.post(
                     f"{steel_base}/v1/sessions",
                     headers=headers,
-                    json={"useProxy": True, "solveCaptcha": False},
+                    json={"useProxy": False, "solveCaptcha": False},
                 )
                 s_resp.raise_for_status()
                 s_data = s_resp.json()
                 session_id = str(s_data.get("id") or session_id)
-                live_view_url = s_data.get("sessionViewerUrl")
+                raw_viewer = str(s_data.get("sessionViewerUrl") or s_data.get("debugUrl") or "")
+                if raw_viewer and public_prefix:
+                    import urllib.parse
+                    parsed = urllib.parse.urlsplit(raw_viewer)
+                    path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                    live_view_url = f"{public_prefix}{path_q}"
+                else:
+                    live_view_url = raw_viewer or None
                 cdp_url = s_data.get("websocketUrl")
         except Exception as exc:
             error = str(exc)[:240]
@@ -238,6 +246,76 @@ def perform_action(
                 "detail": "Session closed (persistent cookies retained).",
             })
         return dict(s)
+
+
+def inspect_and_act(
+    twin_id: str,
+    *,
+    url: str,
+    goal: str = "",
+    text: str | None = None,
+) -> dict[str, Any]:
+    """Load a live page in the Cloud Browser (via Steel /v1/scrape or session navigate),
+    extract visible content, and detect login/CAPTCHA walls for Human Takeover."""
+    session = start_session(twin_id, target_url=url)
+    title = ""
+    snippet = ""
+    needs_login = False
+
+    steel_base = _env("LOKA_STEEL_URL").rstrip("/")
+    if session.get("provider") == "steel" and steel_base:
+        headers = {"Content-Type": "application/json"}
+        if _env("LOKA_STEEL_API_KEY"):
+            headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                r = client.post(
+                    f"{steel_base}/v1/scrape",
+                    headers=headers,
+                    json={"url": url, "format": ["markdown"]},
+                )
+                if r.status_code < 400:
+                    data = r.json()
+                    meta = data.get("metadata") or {}
+                    title = str(meta.get("title") or "")
+                    content = data.get("content") or {}
+                    snippet = str(content.get("markdown") or content.get("html") or "")[:900]
+        except Exception:
+            pass
+
+    low_hay = f"{url} {title} {snippet}".lower()
+    if any(k in low_hay for k in ("authwall", "sign in", "log in", "login", "join linkedin", "checkpoint", "captcha")):
+        needs_login = True
+    if any(dom in url.lower() for dom in ("linkedin.com", "x.com", "twitter.com")) and (
+        "dm" in goal.lower() or "私信" in goal or "发消息" in goal or text
+    ):
+        needs_login = True
+
+    if needs_login:
+        session = perform_action(
+            twin_id,
+            "prepare_dm" if text else "takeover_start",
+            url=url,
+            text=text,
+            reason="Target site requires sign-in or verification. Click Take over to log in once — your Twin will remember the session.",
+        )
+    else:
+        with _LOCK:
+            s = _SESSIONS[twin_id]
+            s["current_url"] = url
+            s["action_log"].append({
+                "at": _utc_iso(),
+                "action": "inspect_page",
+                "detail": f"Read page {title or url} ({len(snippet)} chars)",
+            })
+            session = dict(s)
+
+    return {
+        "session": session,
+        "title": title,
+        "snippet": snippet[:600],
+        "needs_takeover": needs_login,
+    }
 
 
 def close_session(twin_id: str) -> dict[str, Any]:

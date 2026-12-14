@@ -3571,15 +3571,16 @@ class OneClickOAuthBody(BaseModel):
 
 @app.post("/v1/twins/{twin_id}/agent/run")
 def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
-    """Stream autonomous multi-step tool execution (Memory -> Exa People -> Cloud Browser -> Outreach)."""
+    """Stream autonomous multi-step LLM Function-Calling execution (Memory -> People -> Cloud Browser -> Email)."""
     _twin_or_404(twin_id)
 
-    def _recall(tid: str, q: str) -> int:
+    def _recall(tid: str, q: str) -> list[str]:
         try:
             res = _memory.recall(tid, q, limit=6)
-            return len(getattr(res, "nodes", []) or [])
+            nodes = getattr(res, "nodes", []) or []
+            return [str(getattr(n, "summary", "") or getattr(n, "text", "") or n)[:180] for n in nodes]
         except Exception:
-            return 0
+            return []
 
     return StreamingResponse(
         agent_runtime.stream_agent_run(
@@ -3587,6 +3588,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
             body.prompt,
             people_store=_people_store,
             memory_recall_fn=_recall,
+            imap_config=_mail_config_for(twin_id),
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

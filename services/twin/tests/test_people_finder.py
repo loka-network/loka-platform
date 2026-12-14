@@ -370,3 +370,49 @@ def test_agent_runtime_sse_multi_step_people_and_browser(monkeypatch):
     assert '"mode": "browser"' in joined
     assert "event: answer" in joined
     assert "event: done" in joined
+
+
+
+def test_agent_runtime_native_function_calling_loop(monkeypatch):
+    import types
+    pkg = types.ModuleType("loka_twin_fc_pkg")
+    pkg.__path__ = [str(Path(__file__).resolve().parents[1] / "loka_twin")]
+    sys.modules["loka_twin_fc_pkg"] = pkg
+    _load("cloud_browser.py", "loka_twin_fc_pkg.cloud_browser")
+    _load("outreach_mail.py", "loka_twin_fc_pkg.outreach_mail")
+    _load("people_engine.py", "loka_twin_fc_pkg.people_engine")
+    ps = _load("people_store.py", "loka_twin_fc_pkg.people_store")
+    ar = _load("agent_runtime.py", "loka_twin_fc_pkg.agent_runtime")
+
+    monkeypatch.setenv("LOKA_LLM_BASE_URL", "https://api.deepseek.com/v1")
+    monkeypatch.setenv("LOKA_LLM_API_KEY", "sk-test")
+    monkeypatch.setenv("LOKA_LLM_MODEL_JUDGE", "deepseek-v4-flash")
+
+    calls = {"n": 0}
+
+    def fake_llm(messages, *, base, key, model):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "search_people",
+                            "arguments": '{"query": "AI seed investors", "kind": "investors"}',
+                        },
+                    }
+                ],
+            }
+        return {"role": "assistant", "content": "已通过自主工具循环找到匹配的投资人，结果展示在右侧。"}
+
+    monkeypatch.setattr(ar, "_call_llm_with_tools", fake_llm)
+    store = ps.PeopleStore(None)
+    joined = "".join(ar.stream_agent_run("t_fc", "帮我找 AI 种子轮投资人", people_store=store))
+    assert calls["n"] == 2
+    assert '"tool": "search_people"' in joined
+    assert '"mode": "results"' in joined
+    assert "自主工具循环" in joined

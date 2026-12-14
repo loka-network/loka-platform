@@ -1,16 +1,24 @@
-"""Autonomous Multi-Step Agent Runtime (SSE Streaming) for Loka Twin 2.0.
+"""Autonomous Native Function-Calling Agent Runtime (SSE ReAct Loop) for Loka Twin 2.0.
 
-Executes multi-step user goals end-to-end instead of single-turn chat:
-  Goal -> Recall Memory -> Plan Tools -> Execute (Exa People Waterfall / Cloud Browser /
-  Draft Outreach / Real Email) -> Stream Live Steps & Workspace Updates via SSE.
+Gives Loka Twin an Antigravity / Codex-grade autonomous tool loop:
+- Registers real tools (15D Memory Recall, Exa/Hunter/Firecrawl People Waterfall,
+  Cloud Recurring Schedules, Contact Outreach Drafting, Real Email Delivery,
+  and Steel.dev / Browserbase Cloud Browser Automation with Human Takeover).
+- Lets the LLM (DeepSeek / Qwen / OpenAI-compatible) autonomously plan, choose tools,
+  inspect observations, chain follow-up tools, and stream every step over SSE.
+- Falls back cleanly to a deterministic multi-step pipeline when no LLM key is set
+  (e.g., isolated unit tests or stub mode).
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any, Iterator
 
-from . import cloud_browser, people_engine
+import httpx
+
+from . import cloud_browser, outreach_mail, people_engine
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 PEOPLE_RE = re.compile(
@@ -23,9 +31,302 @@ BROWSER_RE = re.compile(
 )
 OUTREACH_RE = re.compile(r"(发消息|发私信|发邮件|联系|外联|草拟|reach out|draft|send\s+(?:dm|email|message))", re.I)
 
+TWIN_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_memory",
+            "description": "Search the user's 15D Memory Sea to recall their projects, communication style, preferences, and decision boundaries.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "What to recall from the user's memory."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_people",
+            "description": "Find real people (investors, founders, partners, beta users) using the multi-source Exa + SearXNG + Firecrawl + Hunter waterfall and display them in the right-hand workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Natural language description of who to find."},
+                    "kind": {
+                        "type": "string",
+                        "enum": ["investors", "projects", "partners", "users", "all"],
+                        "description": "Target audience category.",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_people_schedule",
+            "description": "Enable recurring cloud auto-tracking for a people search so the Twin finds new matches automatically and pushes alerts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "cadence": {"type": "string", "enum": ["every_6h", "daily", "weekly"]},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "draft_and_save_contact",
+            "description": "Save a candidate to Postgres Contacts and create a tailored outreach draft in the user's voice.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "person_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "role": {"type": "string"},
+                    "org": {"type": "string"},
+                    "platform": {"type": "string", "enum": ["LinkedIn", "X", "Email"]},
+                    "source_url": {"type": "string"},
+                    "email": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "draft_message": {"type": "string"},
+                },
+                "required": ["name", "draft_message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_outreach_email",
+            "description": "Send a real email to a recipient using the Twin's connected Gmail/SMTP/Resend mailbox. Only call when user explicitly asked to send an email and recipient email is known.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to_email": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "body": {"type": "string"},
+                },
+                "required": ["to_email", "subject", "body"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_inspect_and_act",
+            "description": "Open a URL in the Twin's Cloud Browser (Steel.dev / Browserbase), read the live page, or prepare a LinkedIn / X DM with Human-in-the-Loop login takeover when needed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Full https:// URL to open."},
+                    "goal": {"type": "string", "description": "What the Twin wants to inspect or do on this page."},
+                    "draft_text": {"type": "string", "description": "Optional message text to prepare for DM."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+]
+
+SYSTEM_PROMPT = (
+    "You are Loka Twin — the user's autonomous personal AI Twin (like Codex / Antigravity, "
+    "but grounded in their 15D Memory Sea and acting on their behalf). "
+    "You have real tools to recall memory, find real people via Exa/Hunter/Firecrawl, "
+    "schedule recurring searches, save contacts & draft outreach, send real emails, and "
+    "operate the user's Cloud Browser (Steel.dev / Browserbase) with Human Takeover for logins.\n\n"
+    "Rules:\n"
+    "1. Act decisively: call the tools needed to accomplish the user's goal instead of asking them to fill forms.\n"
+    "2. Never invent people, emails, or URLs — only use facts returned by your tools.\n"
+    "3. If a LinkedIn / X action requires sign-in, call `browser_inspect_and_act` so the live browser opens and requests Human Takeover.\n"
+    "4. Reply concisely in the exact same language the user used (Chinese for Chinese prompts, English for English prompts)."
+)
+
 
 def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _llm_config() -> tuple[str, str, str] | None:
+    base = (os.getenv("LOKA_LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "").strip().rstrip("/")
+    key = (os.getenv("LOKA_LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+    model = (os.getenv("LOKA_LLM_MODEL_JUDGE") or os.getenv("OPENAI_MODEL") or "").strip()
+    if not base or not model:
+        return None
+    return base, (key or "EMPTY"), model
+
+
+def _call_llm_with_tools(messages: list[dict[str, Any]], *, base: str, key: str, model: str) -> dict[str, Any]:
+    is_deepseek = "deepseek" in base.lower() or "deepseek" in model.lower()
+    thinking_off: dict[str, Any] = (
+        {"thinking": {"type": "disabled"}}
+        if is_deepseek
+        else {"chat_template_kwargs": {"enable_thinking": False}}
+    )
+    resp = httpx.post(
+        f"{base}/chat/completions",
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "messages": messages,
+            "tools": TWIN_TOOLS,
+            "tool_choice": "auto",
+            "temperature": 0.3,
+            "max_tokens": 2048,
+            **thinking_off,
+        },
+        timeout=45.0,
+    )
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]
+
+
+def _tool_label(name: str, args: dict[str, Any], is_zh: bool) -> str:
+    if name == "recall_memory":
+        return "检索 15 维识海记忆与个人偏好" if is_zh else "Recalling 15D Memory Sea context"
+    if name == "search_people":
+        q = str(args.get("query") or "")[:40]
+        return f"全网多源找人：{q}" if is_zh else f"Searching people: {q}"
+    if name == "create_people_schedule":
+        return "开启云端定时自动找人追踪" if is_zh else "Enabling recurring cloud search"
+    if name == "draft_and_save_contact":
+        return f"为 {args.get('name', '候选人')} 写入联系人并生成定制草稿" if is_zh else f"Drafting outreach for {args.get('name', 'contact')}"
+    if name == "send_outreach_email":
+        return f"发送真实邮件至 {args.get('to_email', '')}" if is_zh else f"Sending real email to {args.get('to_email', '')}"
+    if name == "browser_inspect_and_act":
+        return f"在云端浏览器打开 {args.get('url', '')}" if is_zh else f"Opening {args.get('url', '')} in Cloud Browser"
+    return name
+
+
+def _execute_tool(
+    name: str,
+    args: dict[str, Any],
+    *,
+    twin_id: str,
+    people_store: Any,
+    memory_recall_fn: Any,
+    imap_config: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None, str]:
+    """Run one tool and return (observation_dict, optional_workspace_event, step_status)."""
+    if name == "recall_memory":
+        q = str(args.get("query") or "")
+        recalled: Any = []
+        if memory_recall_fn is not None:
+            try:
+                recalled = memory_recall_fn(twin_id, q)
+            except Exception:
+                recalled = []
+        if isinstance(recalled, int):
+            return {"nodes_found": recalled}, None, "done"
+        items = recalled[:5] if isinstance(recalled, (list, tuple)) else []
+        return {"nodes_found": len(items), "notes": items}, None, "done"
+
+    if name == "search_people":
+        q = str(args.get("query") or "").strip()
+        kind = str(args.get("kind") or "all")
+        plan = people_engine.extract_plan(q, None if kind == "all" else kind)
+        pref = people_store.get_ranking_pref(twin_id)
+        raw_res = people_engine.execute_people_search(
+            q,
+            kind=plan["kind"],
+            criteria=plan["criteria"],
+            ranking_pref=pref,
+        )
+        saved = people_store.save_search(twin_id, raw_res)
+        compact = [
+            {
+                "id": m.get("id"),
+                "name": m.get("name"),
+                "role": m.get("roleEn") or m.get("role"),
+                "org": m.get("org"),
+                "platform": m.get("platform"),
+                "email": m.get("email"),
+                "source_url": m.get("source_url"),
+                "evidence": str(m.get("evidenceEn") or m.get("evidence") or "")[:180],
+            }
+            for m in saved.get("matches", [])[:6]
+        ]
+        return (
+            {"providers_used": saved.get("providers_used"), "total": len(compact), "matches": compact},
+            {"mode": "results", "search": saved},
+            "done",
+        )
+
+    if name == "create_people_schedule":
+        q = str(args.get("query") or "").strip()
+        cadence = str(args.get("cadence") or "daily")
+        plan = people_engine.extract_plan(q)
+        sch = people_store.create_schedule(
+            twin_id,
+            query=q,
+            kind=plan["kind"],
+            criteria=plan["criteria"],
+            ranking_pref=people_store.get_ranking_pref(twin_id),
+            cadence=cadence,
+        )
+        return {"scheduled": True, "schedule_id": sch["id"], "cadence": cadence}, None, "done"
+
+    if name == "draft_and_save_contact":
+        person = {
+            "id": str(args.get("person_id") or f"p_{re.sub(r'[^a-z0-9]+', '_', str(args.get('name', 'c')).lower())[:16]}"),
+            "name": str(args.get("name") or "Candidate"),
+            "roleEn": str(args.get("role") or "Contact"),
+            "roleZh": str(args.get("role") or "联系人"),
+            "org": str(args.get("org") or ""),
+            "platform": str(args.get("platform") or "LinkedIn"),
+            "source_url": args.get("source_url"),
+            "email": args.get("email"),
+            "kind": "partners",
+            "location": "",
+            "evidenceEn": "",
+            "evidenceZh": "",
+            "verifyEn": "",
+            "verifyZh": "",
+            "tags": [],
+        }
+        rec = people_store.upsert_contact(
+            twin_id,
+            person=person,
+            goal=str(args.get("goal") or ""),
+            initial_draft=str(args.get("draft_message") or ""),
+        )
+        return {"contact_id": rec["id"], "status": rec["status"], "name": person["name"]}, None, "done"
+
+    if name == "send_outreach_email":
+        res = outreach_mail.send_outreach_email(
+            str(args.get("to_email") or ""),
+            str(args.get("subject") or "Quick note from Loka"),
+            str(args.get("body") or ""),
+            imap_config=imap_config,
+        )
+        return res, None, "done"
+
+    if name == "browser_inspect_and_act":
+        url = str(args.get("url") or "https://www.linkedin.com/feed/")
+        goal = str(args.get("goal") or "")
+        draft_text = args.get("draft_text")
+        res = cloud_browser.inspect_and_act(twin_id, url=url, goal=goal, text=draft_text)
+        status = "needs_takeover" if res["needs_takeover"] else "done"
+        return (
+            {
+                "url": res["session"]["current_url"],
+                "provider": res["session"]["provider"],
+                "title": res["title"],
+                "snippet": res["snippet"][:300],
+                "needs_takeover": res["needs_takeover"],
+            },
+            {"mode": "browser", "session": res["session"]},
+            status,
+        )
+
+    return {"error": f"unknown_tool:{name}"}, None, "done"
 
 
 def _detect_target_url(prompt: str) -> str | None:
@@ -44,188 +345,140 @@ def _detect_target_url(prompt: str) -> str | None:
     return None
 
 
+def _fallback_pipeline(
+    twin_id: str,
+    clean: str,
+    is_zh: bool,
+    *,
+    people_store: Any,
+    memory_recall_fn: Any,
+    imap_config: dict[str, Any] | None,
+) -> Iterator[str]:
+    """Deterministic multi-step fallback when LLM endpoint is unconfigured/offline."""
+    steps_done = 0
+    yield _sse("step", {"id": "s_mem", "tool": "recall_memory", "title": _tool_label("recall_memory", {}, is_zh), "status": "running"})
+    obs_mem, _, _ = _execute_tool("recall_memory", {"query": clean}, twin_id=twin_id, people_store=people_store, memory_recall_fn=memory_recall_fn, imap_config=imap_config)
+    steps_done += 1
+    yield _sse("step", {"id": "s_mem", "tool": "recall_memory", "title": f"已加载分身记忆（{obs_mem.get('nodes_found', 0)} 条）" if is_zh else f"Loaded memory ({obs_mem.get('nodes_found', 0)} nodes)", "status": "done"})
+
+    wants_people = bool(PEOPLE_RE.search(clean))
+    wants_browser = bool(BROWSER_RE.search(clean))
+    wants_outreach = bool(OUTREACH_RE.search(clean))
+    explicit_url = _detect_target_url(clean)
+    saved_search = None
+    browser_session = None
+
+    if wants_people:
+        yield _sse("step", {"id": "s_people", "tool": "search_people", "title": _tool_label("search_people", {"query": clean}, is_zh), "status": "running"})
+        obs_p, ws_p, st_p = _execute_tool("search_people", {"query": clean}, twin_id=twin_id, people_store=people_store, memory_recall_fn=memory_recall_fn, imap_config=imap_config)
+        saved_search = (ws_p or {}).get("search")
+        steps_done += 1
+        yield _sse("step", {"id": "s_people", "tool": "search_people", "title": f"找到 {obs_p['total']} 位候选人" if is_zh else f"Found {obs_p['total']} people", "status": st_p})
+        if ws_p:
+            yield _sse("workspace", ws_p)
+
+    if wants_browser or explicit_url:
+        target = explicit_url or (saved_search["matches"][0].get("source_url") if saved_search and saved_search.get("matches") else None) or "https://www.linkedin.com/feed/"
+        yield _sse("step", {"id": "s_browser", "tool": "browser_inspect_and_act", "title": _tool_label("browser_inspect_and_act", {"url": target}, is_zh), "status": "running"})
+        _, ws_b, st_b = _execute_tool("browser_inspect_and_act", {"url": target, "goal": clean, "draft_text": clean if wants_outreach else None}, twin_id=twin_id, people_store=people_store, memory_recall_fn=memory_recall_fn, imap_config=imap_config)
+        browser_session = (ws_b or {}).get("session")
+        steps_done += 1
+        yield _sse("step", {"id": "s_browser", "tool": "browser_inspect_and_act", "title": "云端浏览器已就绪" if is_zh else "Cloud browser ready", "status": st_b})
+        if ws_b:
+            yield _sse("workspace", ws_b)
+
+    parts = []
+    if saved_search:
+        parts.append(f"已找到 {len(saved_search['matches'])} 位匹配候选人，结果已呈现在右侧。" if is_zh else f"Found {len(saved_search['matches'])} matched people on the right.")
+    if browser_session:
+        parts.append(f"已在右侧云端浏览器打开 {browser_session['current_url']}，如需首次登录点击「接管浏览器」即可。" if is_zh else f"Opened {browser_session['current_url']} in Twin's Cloud Browser on the right.")
+    yield _sse("answer", {"text": "\n\n".join(parts) or ("已收到指令。" if is_zh else "Done."), "steps_count": steps_done})
+    yield _sse("done", {"ok": True})
+
+
 def stream_agent_run(
     twin_id: str,
     prompt: str,
     *,
     people_store: Any,
     memory_recall_fn: Any = None,
+    imap_config: dict[str, Any] | None = None,
     llm_reply_fn: Any = None,
 ) -> Iterator[str]:
-    """Yield Server-Sent Events (SSE) for an autonomous multi-step Twin task."""
+    """Run an autonomous LLM Function-Calling ReAct loop streaming live SSE events."""
     clean = prompt.strip()
     is_zh = bool(re.search(r"[\u4e00-\u9fff]", clean))
+    cfg = _llm_config()
+    if cfg is None:
+        yield from _fallback_pipeline(
+            twin_id,
+            clean,
+            is_zh,
+            people_store=people_store,
+            memory_recall_fn=memory_recall_fn,
+            imap_config=imap_config,
+        )
+        return
+
+    base, key, model = cfg
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": clean},
+    ]
     steps_done = 0
 
-    # ── Step 1: Recall 15D Memory Sea context ──
-    yield _sse("step", {
-        "id": "s_mem",
-        "tool": "recall_memory",
-        "title": "检索 15 维识海偏好与上下文" if is_zh else "Recalling 15D Memory Sea context",
-        "status": "running",
-    })
-    recalled_count = 0
-    if memory_recall_fn is not None:
-        try:
-            recalled = memory_recall_fn(twin_id, clean)
-            recalled_count = len(recalled) if isinstance(recalled, (list, tuple)) else int(recalled or 0)
-        except Exception:
-            recalled_count = 0
-    steps_done += 1
-    yield _sse("step", {
-        "id": "s_mem",
-        "tool": "recall_memory",
-        "title": (
-            f"已加载分身记忆上下文（命中 {recalled_count} 条）"
-            if is_zh
-            else f"Loaded Twin memory context ({recalled_count} nodes)"
-        ),
-        "status": "done",
-    })
+    try:
+        for round_idx in range(5):
+            assistant_msg = _call_llm_with_tools(messages, base=base, key=key, model=model)
+            tool_calls = assistant_msg.get("tool_calls") or []
+            if not tool_calls:
+                final_text = str(assistant_msg.get("content") or "").strip()
+                yield _sse("answer", {"text": final_text or ("已完成。" if is_zh else "Done."), "steps_count": steps_done})
+                yield _sse("done", {"ok": True})
+                return
 
-    wants_people = bool(PEOPLE_RE.search(clean))
-    wants_browser = bool(BROWSER_RE.search(clean))
-    wants_outreach = bool(OUTREACH_RE.search(clean))
-    explicit_url = _detect_target_url(clean)
+            messages.append(assistant_msg)
+            for tc_idx, tc in enumerate(tool_calls):
+                fn = tc.get("function") or {}
+                fn_name = str(fn.get("name") or "")
+                try:
+                    fn_args = json.loads(fn.get("arguments") or "{}")
+                except Exception:
+                    fn_args = {}
+                step_id = f"r{round_idx}_t{tc_idx}"
+                label = _tool_label(fn_name, fn_args, is_zh)
+                yield _sse("step", {"id": step_id, "tool": fn_name, "title": label, "status": "running"})
 
-    saved_search: dict[str, Any] | None = None
-    browser_session: dict[str, Any] | None = None
-    created_contact: dict[str, Any] | None = None
+                obs, ws_event, st = _execute_tool(
+                    fn_name,
+                    fn_args,
+                    twin_id=twin_id,
+                    people_store=people_store,
+                    memory_recall_fn=memory_recall_fn,
+                    imap_config=imap_config,
+                )
+                steps_done += 1
+                yield _sse("step", {"id": step_id, "tool": fn_name, "title": label, "status": st})
+                if ws_event:
+                    yield _sse("workspace", ws_event)
 
-    # ── Step 2: Autonomous People Discovery Waterfall ──
-    if wants_people:
-        yield _sse("step", {
-            "id": "s_people",
-            "tool": "search_people",
-            "title": "执行多源找人瀑布流（Exa / Firecrawl / Hunter）" if is_zh else "Running multi-source people waterfall (Exa / Firecrawl / Hunter)",
-            "status": "running",
-        })
-        plan = people_engine.extract_plan(clean)
-        pref = people_store.get_ranking_pref(twin_id)
-        raw_res = people_engine.execute_people_search(
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.get("id") or step_id,
+                    "content": json.dumps(obs, ensure_ascii=False),
+                })
+
+        # Max rounds reached — ask for concise final summary
+        summary_msg = _call_llm_with_tools(messages, base=base, key=key, model=model)
+        yield _sse("answer", {"text": str(summary_msg.get("content") or "").strip() or ("任务执行完成。" if is_zh else "Task complete."), "steps_count": steps_done})
+        yield _sse("done", {"ok": True})
+    except Exception:
+        # Seamless fallback if upstream LLM rejects tools or times out
+        yield from _fallback_pipeline(
+            twin_id,
             clean,
-            kind=plan["kind"],
-            criteria=plan["criteria"],
-            ranking_pref=pref,
+            is_zh,
+            people_store=people_store,
+            memory_recall_fn=memory_recall_fn,
+            imap_config=imap_config,
         )
-        saved_search = people_store.save_search(twin_id, raw_res)
-        steps_done += 1
-        providers = ", ".join(saved_search.get("providers_used") or ["curated"])
-        yield _sse("step", {
-            "id": "s_people",
-            "tool": "search_people",
-            "title": (
-                f"已找到 {len(saved_search['matches'])} 位匹配候选人（数据源：{providers}）"
-                if is_zh
-                else f"Found {len(saved_search['matches'])} matched candidates ({providers})"
-            ),
-            "status": "done",
-        })
-        yield _sse("workspace", {"mode": "results", "search": saved_search})
-
-        # If user also asked to reach out / draft, auto-create top candidate contact
-        if wants_outreach and saved_search["matches"]:
-            top = saved_search["matches"][0]
-            yield _sse("step", {
-                "id": "s_draft",
-                "tool": "draft_outreach",
-                "title": f"正在为 {top['name']} 草拟定制外联消息" if is_zh else f"Drafting personalized outreach for {top['name']}",
-                "status": "running",
-            })
-            draft_txt = (
-                f"你好 {top['name']}，看到你在 {top.get('org') or '行业'} 的工作，我们正在做 LokaChat AI 数字分身，方便约 15 分钟交流一下吗？"
-                if is_zh
-                else f"Hi {top['name']} — saw your work at {top.get('org') or 'your team'}. We're building LokaChat Twin and would love a quick 15-min intro."
-            )
-            created_contact = people_store.upsert_contact(
-                twin_id,
-                person=top,
-                goal=clean[:200],
-                initial_draft=draft_txt,
-            )
-            steps_done += 1
-            yield _sse("step", {
-                "id": "s_draft",
-                "tool": "draft_outreach",
-                "title": f"已为 {top['name']} 生成外联草稿并存入联系人" if is_zh else f"Saved outreach draft for {top['name']}",
-                "status": "done",
-            })
-
-    # ── Step 3: Cloud Takeover Browser (Manus / Codex-style) ──
-    if wants_browser or explicit_url:
-        target = explicit_url
-        if not target and saved_search and saved_search["matches"]:
-            target = saved_search["matches"][0].get("source_url") or "https://www.linkedin.com/feed/"
-        target = target or "https://www.linkedin.com/feed/"
-
-        yield _sse("step", {
-            "id": "s_browser",
-            "tool": "cloud_browser",
-            "title": f"正在启动分身云端浏览器并访问 {target}" if is_zh else f"Launching Twin's cloud browser at {target}",
-            "status": "running",
-        })
-        browser_session = cloud_browser.start_session(twin_id, target_url=target)
-        if wants_outreach:
-            browser_session = cloud_browser.perform_action(
-                twin_id,
-                "prepare_dm",
-                url=target,
-                text=(created_contact["messages"][-1]["text"] if created_contact else clean),
-                reason=(
-                    "请确认右侧云端浏览器已登录你的账号（首次需点击「接管浏览器」登录，之后永久免登），确认后即可发送。"
-                    if is_zh
-                    else "Verify you're signed in inside the live browser (click Take over once — cookies persist), then confirm send."
-                ),
-            )
-        steps_done += 1
-        yield _sse("step", {
-            "id": "s_browser",
-            "tool": "cloud_browser",
-            "title": (
-                "云端浏览器已就绪（如需首次登录可点右侧「接管浏览器」）"
-                if is_zh
-                else "Cloud browser ready (click Take over on the right if login is needed)"
-            ),
-            "status": "needs_takeover" if browser_session.get("status") == "needs_takeover" else "done",
-        })
-        yield _sse("workspace", {"mode": "browser", "session": browser_session})
-
-    # ── Step 4: Final Synthesis Reply ──
-    reply_text = ""
-    if saved_search or browser_session:
-        parts: list[str] = []
-        if saved_search:
-            names = "、".join(m["name"] for m in saved_search["matches"][:3])
-            parts.append(
-                f"我已通过多源检索找到 {len(saved_search['matches'])} 位候选人（包括 {names}），已在右侧工作台展示完整证据核验。"
-                if is_zh
-                else f"I found {len(saved_search['matches'])} matched candidates ({names}) and opened the verified results on the right."
-            )
-        if created_contact:
-            parts.append(
-                f"同时已为 {created_contact['person']['name']} 写好定制外联草稿并存入联系人，随时可一键发出。"
-                if is_zh
-                else f"I also drafted a personalized outreach message for {created_contact['person']['name']} in Contacts."
-            )
-        if browser_session:
-            parts.append(
-                f"我已在右侧「分身的电脑（云端浏览器）」打开 {browser_session['current_url']}。如果目标网站需要首次登录或验证码，点一下「接管浏览器」输完密码交回给我，以后我就记住登录态自动帮你操作了。"
-                if is_zh
-                else f"I opened {browser_session['current_url']} in Twin's Cloud Browser on the right. If sign-in is required, click Take over once and hand control back — cookies will persist."
-            )
-        reply_text = "\n\n".join(parts)
-    elif llm_reply_fn is not None:
-        try:
-            reply_text = str(llm_reply_fn(twin_id, clean) or "").strip()
-        except Exception:
-            reply_text = ""
-
-    if not reply_text:
-        reply_text = (
-            "我已收到你的目标。你可以直接让我「找人并自动草拟外联」，或让我「打开 LinkedIn / X 云端浏览器帮你发消息」。"
-            if is_zh
-            else "Got it. Ask me to find people, draft outreach, or open LinkedIn / X in the Cloud Browser."
-        )
-
-    yield _sse("answer", {"text": reply_text, "steps_count": steps_done})
-    yield _sse("done", {"ok": True})
