@@ -215,18 +215,60 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
 
 
 def _steel_navigate(steel_base: str, headers: dict[str, str], session_id: str, url: str) -> None:
-    """Actually navigate the running Steel Chrome tab to `url` via Steel's commands/scrape API."""
-    if not steel_base or not session_id or not url:
+    """Open/navigate a real Chromium tab in Steel over its native CDP WebSocket (stdlib, zero deps)."""
+    if not steel_base or not url:
         return
     try:
-        with httpx.Client(timeout=12.0) as client:
-            r = client.post(
-                f"{steel_base}/v1/sessions/{session_id}/commands",
-                headers=headers,
-                json={"commands": [{"command": "navigate", "url": url}]},
+        import base64
+        import json as _json
+        import socket
+        import ssl
+        import struct
+        import urllib.parse
+
+        parsed = urllib.parse.urlsplit(steel_base)
+        host = parsed.hostname or "steel"
+        use_tls = parsed.scheme in ("https", "wss")
+        port = parsed.port or (443 if use_tls else 3000)
+        path = (parsed.path.rstrip("/") or "") + "/"
+        raw_sock = socket.create_connection((host, port), timeout=6)
+        sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host) if use_tls else raw_sock
+        try:
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: localhost:{port}\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\n"
+                "Sec-WebSocket-Version: 13\r\n\r\n"
             )
-            if r.status_code < 400:
+            sock.sendall(req.encode("ascii"))
+            resp = sock.recv(2048).decode("ascii", errors="ignore")
+            if "101" not in resp:
                 return
+            payload = _json.dumps(
+                {"id": 1, "method": "Target.createTarget", "params": {"url": url}},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            mask = os.urandom(4)
+            frame = bytearray([0x81])
+            n = len(payload)
+            if n < 126:
+                frame.append(0x80 | n)
+            elif n < 65536:
+                frame.append(0x80 | 126)
+                frame.extend(struct.pack("!H", n))
+            else:
+                frame.append(0x80 | 127)
+                frame.extend(struct.pack("!Q", n))
+            frame.extend(mask)
+            frame.extend(bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+            sock.sendall(bytes(frame))
+            sock.settimeout(3.0)
+            sock.recv(2048)
+        finally:
+            sock.close()
     except Exception:
         pass
 

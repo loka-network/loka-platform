@@ -382,7 +382,11 @@ def _execute_tool(
             goal=str(args.get("goal") or ""),
             initial_draft=str(args.get("draft_message") or ""),
         )
-        return {"contact_id": rec["id"], "status": rec["status"], "name": person["name"]}, None, "done"
+        return (
+            {"contact_id": rec["id"], "status": rec["status"], "name": person["name"]},
+            {"mode": "contact", "contact": rec},
+            "done",
+        )
 
     if name == "send_outreach_email":
         res = outreach_mail.send_outreach_email(
