@@ -174,7 +174,8 @@ SYSTEM_PROMPT = (
     "1. Act decisively: call the tools needed to accomplish the user's goal instead of asking them to fill forms.\n"
     "2. Never invent people, emails, or URLs — only use facts returned by your tools.\n"
     "3. If a LinkedIn / X action requires sign-in, call `browser_inspect_and_act` so the live browser opens and requests Human Takeover.\n"
-    "4. Reply concisely in the exact same language the user used (Chinese for Chinese prompts, English for English prompts)."
+    "4. Whenever the user asks to connect or read Gmail / GitHub and it is not connected yet, NEVER tell them to go to Settings and NEVER ask 'should we connect now?' — the UI automatically places a real 1-click OAuth button right below your reply. Simply tell them to click the button below to authorize.\n"
+    "5. Reply concisely in the exact same language the user used (Chinese for Chinese prompts, English for English prompts)."
 )
 
 
@@ -528,6 +529,28 @@ def stream_agent_run(
             inline_actions.append(act)
 
     low_clean = clean.lower()
+    recent_ctx = " ".join(
+        str(h[1] if isinstance(h, (tuple, list)) and len(h) >= 2 else (h.get("content") if isinstance(h, dict) else ""))
+        for h in (history or [])[-2:]
+    ).lower()
+    combined_ctx = f"{low_clean} {recent_ctx}" if any(k in low_clean for k in ("授权", "弹出", "可以", "好的", "连吧", "连接")) else low_clean
+
+    if any(k in combined_ctx for k in ("gmail", "谷歌邮箱", "邮箱", "邮件", "mail")) and not imap_config:
+        _add_action({
+            "type": "oauth",
+            "scope": "mail",
+            "labelZh": "一键授权 Gmail",
+            "labelEn": "Connect Gmail",
+        })
+    gh_held = connectors_mod.held(twin_id, "git") if connectors_mod is not None else None
+    gh_connected = bool(((gh_held or {}).get("config") or {}).get("token"))
+    if any(k in combined_ctx for k in ("github", "仓库", "代码")) and not gh_connected:
+        _add_action({
+            "type": "oauth",
+            "scope": "git",
+            "labelZh": "一键授权 GitHub",
+            "labelEn": "Connect GitHub",
+        })
     if any(k in low_clean for k in ("twitter", "x.com", "推特", "twiter")):
         _add_action({
             "type": "browser",
