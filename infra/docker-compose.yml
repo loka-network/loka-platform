@@ -251,6 +251,9 @@ services:
     environment:
       CHROME_HEADLESS: "true"
       HOST: "0.0.0.0"
+      DOMAIN: "${LOKA_STEEL_DOMAIN:-chat.loka.global}"
+      CDP_DOMAIN: "${LOKA_STEEL_DOMAIN:-chat.loka.global}"
+      USE_SSL: "true"
       ENABLE_COMMANDS_API: "true"
     restart: unless-stopped
 
