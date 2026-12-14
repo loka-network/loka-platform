@@ -55,6 +55,7 @@ from . import composio_oauth
 from . import outreach_mail
 from . import outreach_social
 from . import people_engine
+from . import proactive_engine
 from .people_store import PeopleStore
 from .push_hub import push_hub
 from . import text as text_module
@@ -1867,6 +1868,7 @@ def tell(twin_id: str, body: Tell, background: BackgroundTasks) -> dict[str, Any
     if not text:
         raise HTTPException(422, "nothing to tell")
     now = _now()
+    _maybe_capture_followup(twin_id, text, twin.get("timezone"))
 
     # Some messages have nothing in them to be right or wrong about. Answering them without
     # sealing anything is not the twin declining to work: a guess about an acknowledgement is a
@@ -2862,6 +2864,27 @@ async def twin_realtime_ws(websocket: WebSocket, twin_id: str) -> None:
 
 _people_store = PeopleStore()
 connectors.init_store(_people_store._pool)
+_proactive_store = proactive_engine.ProactiveStore(_people_store._pool)
+
+
+def _maybe_capture_followup(twin_id: str, text: str, tz_name: str | None = None) -> dict[str, Any] | None:
+    """Silently capture natural-language commitments/reminders from chat into the Follow-up Queue."""
+    try:
+        settings = _proactive_store.get_settings(twin_id)
+        parsed = proactive_engine.extract_followup_from_message(
+            text, tz_name=tz_name or settings.get("timezone") or "Asia/Shanghai"
+        )
+        if parsed:
+            return _proactive_store.create_followup(
+                twin_id,
+                title=parsed["title"],
+                due_at=parsed["due_at"],
+                context=parsed["context"],
+                source="chat",
+            )
+    except Exception:
+        pass
+    return None
 
 
 class PeoplePlanBody(BaseModel):
@@ -3545,6 +3568,78 @@ async def _start_people_scheduler() -> None:
             except Exception:
                 pass
 
+            # 2. Today-AI Semantic Follow-up Queue (deliver due reminders directly into chat + push)
+            try:
+                due_fups = await run_in_threadpool(_proactive_store.due_followups)
+                for fup in due_fups:
+                    tid = fup["twin_id"]
+                    note_text = f"⏰ 跟进提醒：{fup['title']}\n\n之前你提到过这件事，现在到时间了。需要我直接帮你起草消息或继续推进吗？"
+                    await run_in_threadpool(_note, tid, note_text)
+                    await run_in_threadpool(
+                        _proactive_store.update_followup, tid, fup["id"], status="notified"
+                    )
+                    await push_hub.deliver(
+                        tid,
+                        source="proactive-followup",
+                        event_type="followup_due",
+                        title=f"⏰ 跟进提醒 · {fup['title'][:48]}",
+                        body=note_text,
+                        url="/twin",
+                        urgency="high",
+                        payload={"followup_id": fup["id"]},
+                    )
+            except Exception:
+                pass
+
+            # 3. Today-AI Morning Brief & Evening Wrap-up (circadian rhythm, max once per day)
+            try:
+                all_settings = await run_in_threadpool(_proactive_store.list_all_settings)
+                for st in all_settings:
+                    tid = st["twin_id"]
+                    twin_rec = await run_in_threadpool(_store.get_twin, tid)
+                    if not twin_rec:
+                        continue
+                    tz = proactive_engine._safe_tz(st.get("timezone"))
+                    local_now = proactive_engine._utc_now().astimezone(tz)
+                    today_str = local_now.strftime("%Y-%m-%d")
+                    kind_to_send: str | None = None
+                    if (
+                        st.get("morning_brief_enabled")
+                        and local_now.hour == int(st.get("morning_hour", 9))
+                        and st.get("last_morning_date") != today_str
+                    ):
+                        kind_to_send = "morning"
+                    elif (
+                        st.get("evening_brief_enabled")
+                        and local_now.hour == int(st.get("evening_hour", 21))
+                        and st.get("last_evening_date") != today_str
+                    ):
+                        kind_to_send = "evening"
+                    if kind_to_send:
+                        brief = await run_in_threadpool(
+                            proactive_engine.compose_daily_brief,
+                            tid,
+                            kind_to_send,
+                            twin_name=twin_rec.get("display_name") or "你",
+                            proactive_store=_proactive_store,
+                            people_store=_people_store,
+                            connectors_mod=connectors,
+                            llm_backend=_backend,
+                        )
+                        await run_in_threadpool(_note, tid, brief["body"])
+                        await run_in_threadpool(_proactive_store.mark_brief_sent, tid, kind_to_send, today_str)
+                        await push_hub.deliver(
+                            tid,
+                            source="proactive-brief",
+                            event_type=f"{kind_to_send}_brief",
+                            title=brief["title"],
+                            body=brief["body"][:240],
+                            url="/twin",
+                            payload={"kind": kind_to_send, "counts": brief["counts"]},
+                        )
+            except Exception:
+                pass
+
     asyncio.create_task(_loop())
 
 
@@ -3572,7 +3667,8 @@ class OneClickOAuthBody(BaseModel):
 @app.post("/v1/twins/{twin_id}/agent/run")
 def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
     """Stream autonomous multi-step LLM Function-Calling execution (Memory -> People -> Cloud Browser -> Email)."""
-    _twin_or_404(twin_id)
+    twin = _twin_or_404(twin_id)
+    _maybe_capture_followup(twin_id, body.prompt, twin.get("timezone"))
 
     def _recall(tid: str, q: str) -> list[str]:
         try:
@@ -3686,3 +3782,121 @@ async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResp
     )
     _store.set_grant(tok["twin_id"], "mail", True)
     return RedirectResponse(url=tok["return_to"], status_code=302)
+
+
+# ═══════════ Today AI-style Proactive Briefs & Semantic Follow-up Queue ═══════════
+
+class ProactiveSettingsBody(BaseModel):
+    timezone: str | None = Field(default=None, max_length=64)
+    morning_brief_enabled: bool | None = None
+    morning_hour: int | None = Field(default=None, ge=5, le=12)
+    evening_brief_enabled: bool | None = None
+    evening_hour: int | None = Field(default=None, ge=17, le=23)
+
+
+class ProactiveBriefTriggerBody(BaseModel):
+    kind: Literal["morning", "evening"] = "morning"
+
+
+class FollowupCreateBody(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    context: str = Field(default="", max_length=600)
+    due_in_minutes: int = Field(default=60, ge=1, le=43200)
+
+
+class FollowupPatchBody(BaseModel):
+    status: Literal["pending", "notified", "done", "dismissed"] | None = None
+    snooze_minutes: int | None = Field(default=None, ge=5, le=10080)
+
+
+@app.get("/v1/twins/{twin_id}/proactive/status")
+def get_proactive_status(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    settings = _proactive_store.get_settings(twin_id)
+    followups = _proactive_store.list_followups(twin_id)
+    return {
+        "twin_id": twin_id,
+        "settings": settings,
+        "followups": followups,
+        "pending_count": len(followups),
+    }
+
+
+@app.put("/v1/twins/{twin_id}/proactive/settings")
+def update_proactive_settings(twin_id: str, body: ProactiveSettingsBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    updated = _proactive_store.upsert_settings(
+        twin_id,
+        timezone_name=body.timezone,
+        morning_brief_enabled=body.morning_brief_enabled,
+        morning_hour=body.morning_hour,
+        evening_brief_enabled=body.evening_brief_enabled,
+        evening_hour=body.evening_hour,
+    )
+    return {"twin_id": twin_id, "settings": updated}
+
+
+@app.post("/v1/twins/{twin_id}/proactive/brief")
+async def trigger_proactive_brief(
+    twin_id: str, body: ProactiveBriefTriggerBody | None = None
+) -> dict[str, Any]:
+    """Generate and deliver a Morning Brief or Evening Wrap-up right into the chat stream."""
+    twin = _twin_or_404(twin_id)
+    kind = (body.kind if body else "morning")
+    brief = await run_in_threadpool(
+        proactive_engine.compose_daily_brief,
+        twin_id,
+        kind,
+        twin_name=twin.get("display_name") or "你",
+        proactive_store=_proactive_store,
+        people_store=_people_store,
+        connectors_mod=connectors,
+        llm_backend=_backend,
+    )
+    await run_in_threadpool(_note, twin_id, brief["body"])
+    await push_hub.deliver(
+        twin_id,
+        source="proactive-brief",
+        event_type=f"{kind}_brief",
+        title=brief["title"],
+        body=brief["body"][:240],
+        url="/twin",
+        payload={"kind": kind, "counts": brief["counts"]},
+    )
+    return {"ok": True, "brief": brief}
+
+
+@app.get("/v1/twins/{twin_id}/proactive/followups")
+def list_proactive_followups(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return {"twin_id": twin_id, "followups": _proactive_store.list_followups(twin_id)}
+
+
+@app.post("/v1/twins/{twin_id}/proactive/followups", status_code=201)
+def create_proactive_followup(twin_id: str, body: FollowupCreateBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    due = proactive_engine._utc_now() + timedelta(minutes=body.due_in_minutes)
+    item = _proactive_store.create_followup(
+        twin_id,
+        title=body.title,
+        due_at=due,
+        context=body.context,
+        source="manual",
+    )
+    return {"ok": True, "followup": item}
+
+
+@app.patch("/v1/twins/{twin_id}/proactive/followups/{followup_id}")
+def patch_proactive_followup(
+    twin_id: str, followup_id: str, body: FollowupPatchBody
+) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    updated = _proactive_store.update_followup(
+        twin_id,
+        followup_id,
+        status=body.status,
+        snooze_minutes=body.snooze_minutes,
+    )
+    if updated is None:
+        raise HTTPException(404, "followup not found")
+    return {"ok": True, "followup": updated}
