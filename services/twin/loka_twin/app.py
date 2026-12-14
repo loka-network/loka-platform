@@ -3684,15 +3684,41 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
         except Exception:
             return []
 
-    return StreamingResponse(
-        agent_runtime.stream_agent_run(
+    def _persisting_stream():
+        saved_answer = False
+        for chunk in agent_runtime.stream_agent_run(
             twin_id,
             body.prompt,
             people_store=_people_store,
             memory_recall_fn=_recall,
             imap_config=_mail_config_for(twin_id),
             connectors_mod=connectors,
-        ),
+        ):
+            if not saved_answer and chunk.startswith("event: answer\n"):
+                try:
+                    data_line = chunk.split("data: ", 1)[1].split("\n", 1)[0]
+                    payload = json.loads(data_line)
+                    ans_text = str(payload.get("text") or "").strip()
+                    if ans_text:
+                        _store.add_context({
+                            "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
+                            "twin_id": twin_id,
+                            "state_text": body.prompt,
+                            "trigger": "tell",
+                            "observed_at": _now(),
+                            "features": {
+                                "reply": ans_text,
+                                "bubbles": voice.bubbles(ans_text),
+                                "agent": True,
+                            },
+                        })
+                        saved_answer = True
+                except Exception:
+                    pass
+            yield chunk
+
+    return StreamingResponse(
+        _persisting_stream(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -3752,11 +3778,11 @@ async def start_one_click_oauth(twin_id: str, scope: str, body: OneClickOAuthBod
 @app.get("/v1/oauth/github/callback")
 async def github_oauth_callback(code: str = "", state: str = "") -> RedirectResponse:
     if not code or not state:
-        return RedirectResponse(url="/twin?section=settings&connect_error=git", status_code=302)
+        return RedirectResponse(url="/twin?connect_error=git", status_code=302)
     try:
         tok = await run_in_threadpool(composio_oauth.exchange_github_code, code, state)
     except Exception:
-        return RedirectResponse(url="/twin?section=settings&connect_error=git", status_code=302)
+        return RedirectResponse(url="/twin?connect_error=git", status_code=302)
     connectors.hold(
         tok["twin_id"],
         "git",
@@ -3764,17 +3790,21 @@ async def github_oauth_callback(code: str = "", state: str = "") -> RedirectResp
         f"GitHub · {tok['login']}",
     )
     _store.set_grant(tok["twin_id"], "git", True)
+    _note(
+        tok["twin_id"],
+        f"✅ GitHub（{tok['login']}）已一键授权连接成功！现在直接对我说「帮我看看最近 GitHub 仓库和提交进展」即可。",
+    )
     return RedirectResponse(url=tok["return_to"], status_code=302)
 
 
 @app.get("/v1/oauth/google/callback")
 async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResponse:
     if not code or not state:
-        return RedirectResponse(url="/twin?section=settings&connect_error=mail", status_code=302)
+        return RedirectResponse(url="/twin?connect_error=mail", status_code=302)
     try:
         tok = await run_in_threadpool(composio_oauth.exchange_google_code, code, state)
     except Exception:
-        return RedirectResponse(url="/twin?section=settings&connect_error=mail", status_code=302)
+        return RedirectResponse(url="/twin?connect_error=mail", status_code=302)
     connectors.hold(
         tok["twin_id"],
         "mail",
@@ -3787,6 +3817,10 @@ async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResp
         tok["email"],
     )
     _store.set_grant(tok["twin_id"], "mail", True)
+    _note(
+        tok["twin_id"],
+        f"✅ Gmail（{tok['email']}）已一键授权连接成功！现在直接对我说「帮我看最近 7 天的未读邮件」或让我帮你起草发信即可。",
+    )
     return RedirectResponse(url=tok["return_to"], status_code=302)
 
 
