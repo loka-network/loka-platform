@@ -82,6 +82,22 @@ def _ensure_browserbase_context(twin_id: str) -> str | None:
     return None
 
 
+def _is_bb_session_live(session_id: str) -> bool:
+    if not session_id or not _env("LOKA_BROWSERBASE_API_KEY"):
+        return False
+    try:
+        with httpx.Client(timeout=5.0) as client:
+            r = client.get(
+                f"https://api.browserbase.com/v1/sessions/{session_id}",
+                headers=_bb_headers(),
+            )
+            if r.status_code >= 400:
+                return False
+            return str(r.json().get("status") or "").upper() == "RUNNING"
+    except Exception:
+        return False
+
+
 def _is_steel_session_live(session_id: str) -> bool:
     steel_base = _env("LOKA_STEEL_URL").rstrip("/")
     if not steel_base or not session_id:
@@ -109,6 +125,8 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
         still_live = True
         if existing_copy.get("provider") == "steel":
             still_live = _is_steel_session_live(str(existing_copy.get("session_id") or ""))
+        elif existing_copy.get("provider") == "browserbase":
+            still_live = _is_bb_session_live(str(existing_copy.get("session_id") or ""))
         if still_live:
             with _LOCK:
                 cur = _SESSIONS.get(twin_id)
@@ -126,6 +144,8 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
                             if _env("LOKA_STEEL_API_KEY"):
                                 hdrs["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
                             _steel_navigate(steel_base, hdrs, str(cur.get("session_id") or ""), target_url)
+                        elif cur.get("provider") == "browserbase" and cur.get("cdp_url"):
+                            _cdp_open_url(str(cur["cdp_url"]), target_url)
                     return dict(cur)
 
     status = browser_provider_status()
@@ -140,8 +160,6 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
             ctx_id = _ensure_browserbase_context(twin_id)
             body: dict[str, Any] = {
                 "projectId": _env("LOKA_BROWSERBASE_PROJECT_ID"),
-                "proxies": True,
-                "keepAlive": True,
             }
             if ctx_id:
                 body["browserSettings"] = {"context": {"id": ctx_id, "persist": True}}
@@ -151,10 +169,18 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
                     headers=_bb_headers(),
                     json=body,
                 )
+                if s_resp.status_code >= 400 and "browserSettings" in body:
+                    s_resp = client.post(
+                        "https://api.browserbase.com/v1/sessions",
+                        headers=_bb_headers(),
+                        json={"projectId": _env("LOKA_BROWSERBASE_PROJECT_ID")},
+                    )
                 s_resp.raise_for_status()
                 s_data = s_resp.json()
                 session_id = str(s_data.get("id") or session_id)
                 cdp_url = s_data.get("connectUrl")
+                if cdp_url and target_url:
+                    _cdp_open_url(str(cdp_url), target_url)
                 d_resp = client.get(
                     f"https://api.browserbase.com/v1/sessions/{session_id}/debug",
                     headers=_bb_headers(),
@@ -214,9 +240,9 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
     return dict(session)
 
 
-def _steel_navigate(steel_base: str, headers: dict[str, str], session_id: str, url: str) -> None:
-    """Open/navigate a real Chromium tab in Steel over its native CDP WebSocket (stdlib, zero deps)."""
-    if not steel_base or not url:
+def _cdp_open_url(ws_url: str, url: str) -> None:
+    """Open a real Chromium tab via raw CDP WebSocket (`Target.createTarget`) — works for both Browserbase and Steel."""
+    if not ws_url or not url:
         return
     try:
         import base64
@@ -226,18 +252,23 @@ def _steel_navigate(steel_base: str, headers: dict[str, str], session_id: str, u
         import struct
         import urllib.parse
 
-        parsed = urllib.parse.urlsplit(steel_base)
+        parsed = urllib.parse.urlsplit(ws_url)
         host = parsed.hostname or "steel"
         use_tls = parsed.scheme in ("https", "wss")
         port = parsed.port or (443 if use_tls else 3000)
-        path = (parsed.path.rstrip("/") or "") + "/"
-        raw_sock = socket.create_connection((host, port), timeout=6)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        host_header = f"localhost:{port}" if host in ("steel", "127.0.0.1", "localhost") else (
+            f"{host}:{port}" if parsed.port else host
+        )
+        raw_sock = socket.create_connection((host, port), timeout=8)
         sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host) if use_tls else raw_sock
         try:
             ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
             req = (
                 f"GET {path} HTTP/1.1\r\n"
-                f"Host: localhost:{port}\r\n"
+                f"Host: {host_header}\r\n"
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -273,6 +304,13 @@ def _steel_navigate(steel_base: str, headers: dict[str, str], session_id: str, u
         pass
 
 
+def _steel_navigate(steel_base: str, headers: dict[str, str], session_id: str, url: str) -> None:
+    """Open/navigate a real Chromium tab in Steel over its native CDP WebSocket."""
+    if not steel_base or not url:
+        return
+    _cdp_open_url(steel_base.rstrip("/") + "/", url)
+
+
 def get_session(twin_id: str) -> dict[str, Any] | None:
     with _LOCK:
         s = _SESSIONS.get(twin_id)
@@ -304,6 +342,8 @@ def perform_action(
                 if _env("LOKA_STEEL_API_KEY"):
                     hdrs["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
                 _steel_navigate(steel_base, hdrs, str(s.get("session_id") or ""), url)
+            elif s.get("provider") == "browserbase" and s.get("cdp_url"):
+                _cdp_open_url(str(s["cdp_url"]), url)
         elif action == "takeover_start":
             s["status"] = "needs_takeover"
             s["needs_takeover_reason"] = reason or "Sign in or complete verification in the live browser, then hand control back to your Twin."
