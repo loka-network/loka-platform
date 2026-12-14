@@ -250,6 +250,8 @@ services:
     shm_size: "2gb"
     environment:
       CHROME_HEADLESS: "true"
+      HOST: "0.0.0.0"
+      ENABLE_COMMANDS_API: "true"
     restart: unless-stopped
 
 volumes:

@@ -150,15 +150,24 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
                 s_resp.raise_for_status()
                 s_data = s_resp.json()
                 session_id = str(s_data.get("id") or session_id)
-                raw_viewer = str(s_data.get("sessionViewerUrl") or s_data.get("debugUrl") or "")
+                raw_viewer = str(s_data.get("debugUrl") or s_data.get("sessionViewerUrl") or "")
                 if raw_viewer and public_prefix:
                     import urllib.parse
                     parsed = urllib.parse.urlsplit(raw_viewer)
-                    path_q = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-                    live_view_url = f"{public_prefix}{path_q}"
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    if "interactive" not in qs:
+                        qs["interactive"] = ["true"]
+                    new_q = urllib.parse.urlencode(qs, doseq=True)
+                    path = parsed.path or "/v1/sessions/debug"
+                    live_view_url = f"{public_prefix}{path}?{new_q}"
+                elif raw_viewer:
+                    sep = "&" if "?" in raw_viewer else "?"
+                    live_view_url = f"{raw_viewer}{sep}interactive=true" if "interactive=" not in raw_viewer else raw_viewer
                 else:
-                    live_view_url = raw_viewer or None
-                cdp_url = s_data.get("websocketUrl")
+                    live_view_url = None
+                cdp_url = s_data.get("cdpUrl") or s_data.get("websocketUrl")
+                if target_url:
+                    _steel_navigate(steel_base, headers, session_id, target_url)
         except Exception as exc:
             error = str(exc)[:240]
             provider = "preview"
@@ -187,6 +196,23 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
     return dict(session)
 
 
+def _steel_navigate(steel_base: str, headers: dict[str, str], session_id: str, url: str) -> None:
+    """Actually navigate the running Steel Chrome tab to `url` via Steel's commands/scrape API."""
+    if not steel_base or not session_id or not url:
+        return
+    try:
+        with httpx.Client(timeout=12.0) as client:
+            r = client.post(
+                f"{steel_base}/v1/sessions/{session_id}/commands",
+                headers=headers,
+                json={"commands": [{"command": "navigate", "url": url}]},
+            )
+            if r.status_code < 400:
+                return
+    except Exception:
+        pass
+
+
 def get_session(twin_id: str) -> dict[str, Any] | None:
     with _LOCK:
         s = _SESSIONS.get(twin_id)
@@ -212,6 +238,12 @@ def perform_action(
             s["current_url"] = url
             s["status"] = "running"
             s["action_log"].append({"at": _utc_iso(), "action": "navigate", "detail": f"Opened {url}"})
+            if s.get("provider") == "steel":
+                steel_base = _env("LOKA_STEEL_URL").rstrip("/")
+                hdrs = {"Content-Type": "application/json"}
+                if _env("LOKA_STEEL_API_KEY"):
+                    hdrs["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
+                _steel_navigate(steel_base, hdrs, str(s.get("session_id") or ""), url)
         elif action == "takeover_start":
             s["status"] = "needs_takeover"
             s["needs_takeover_reason"] = reason or "Sign in or complete verification in the live browser, then hand control back to your Twin."
