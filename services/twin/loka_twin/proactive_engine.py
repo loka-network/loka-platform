@@ -186,15 +186,15 @@ class ProactiveStore:
                     ).fetchone()
                 if row:
                     return {
-                        "twin_id": row[0],
-                        "timezone": row[1],
-                        "morning_brief_enabled": bool(row[2]),
-                        "morning_hour": int(row[3]),
-                        "evening_brief_enabled": bool(row[4]),
-                        "evening_hour": int(row[5]),
-                        "last_morning_date": row[6],
-                        "last_evening_date": row[7],
-                        "updated_at": _iso(row[8]),
+                        "twin_id": row["twin_id"],
+                        "timezone": row["timezone"],
+                        "morning_brief_enabled": bool(row["morning_brief_enabled"]),
+                        "morning_hour": int(row["morning_hour"]),
+                        "evening_brief_enabled": bool(row["evening_brief_enabled"]),
+                        "evening_hour": int(row["evening_hour"]),
+                        "last_morning_date": row["last_morning_date"],
+                        "last_evening_date": row["last_evening_date"],
+                        "updated_at": _iso(row["updated_at"]),
                     }
             except Exception as exc:
                 log.warning("ProactiveStore.get_settings fallback: %s", exc)
@@ -308,15 +308,15 @@ class ProactiveStore:
                     ).fetchall()
                 return [
                     {
-                        "twin_id": r[0],
-                        "timezone": r[1],
-                        "morning_brief_enabled": bool(r[2]),
-                        "morning_hour": int(r[3]),
-                        "evening_brief_enabled": bool(r[4]),
-                        "evening_hour": int(r[5]),
-                        "last_morning_date": r[6],
-                        "last_evening_date": r[7],
-                        "updated_at": _iso(r[8]),
+                        "twin_id": r["twin_id"],
+                        "timezone": r["timezone"],
+                        "morning_brief_enabled": bool(r["morning_brief_enabled"]),
+                        "morning_hour": int(r["morning_hour"]),
+                        "evening_brief_enabled": bool(r["evening_brief_enabled"]),
+                        "evening_hour": int(r["evening_hour"]),
+                        "last_morning_date": r["last_morning_date"],
+                        "last_evening_date": r["last_evening_date"],
+                        "updated_at": _iso(r["updated_at"]),
                     }
                     for r in rows
                 ]
@@ -388,14 +388,14 @@ class ProactiveStore:
                         ).fetchall()
                 return [
                     {
-                        "id": r[0],
-                        "twin_id": r[1],
-                        "title": r[2],
-                        "context": r[3],
-                        "due_at": _iso(r[4]),
-                        "source": r[5],
-                        "status": r[6],
-                        "created_at": _iso(r[7]),
+                        "id": r["id"],
+                        "twin_id": r["twin_id"],
+                        "title": r["title"],
+                        "context": r["context"],
+                        "due_at": _iso(r["due_at"]),
+                        "source": r["source"],
+                        "status": r["status"],
+                        "created_at": _iso(r["created_at"]),
                     }
                     for r in rows
                 ]
@@ -446,14 +446,14 @@ class ProactiveStore:
                 if not row:
                     return None
                 return {
-                    "id": row[0],
-                    "twin_id": row[1],
-                    "title": row[2],
-                    "context": row[3],
-                    "due_at": _iso(row[4]),
-                    "source": row[5],
-                    "status": row[6],
-                    "created_at": _iso(row[7]),
+                    "id": row["id"],
+                    "twin_id": row["twin_id"],
+                    "title": row["title"],
+                    "context": row["context"],
+                    "due_at": _iso(row["due_at"]),
+                    "source": row["source"],
+                    "status": row["status"],
+                    "created_at": _iso(row["created_at"]),
                 }
             except Exception:
                 pass
@@ -484,14 +484,14 @@ class ProactiveStore:
                     ).fetchall()
                 return [
                     {
-                        "id": r[0],
-                        "twin_id": r[1],
-                        "title": r[2],
-                        "context": r[3],
-                        "due_at": _iso(r[4]),
-                        "source": r[5],
-                        "status": r[6],
-                        "created_at": _iso(r[7]),
+                        "id": r["id"],
+                        "twin_id": r["twin_id"],
+                        "title": r["title"],
+                        "context": r["context"],
+                        "due_at": _iso(r["due_at"]),
+                        "source": r["source"],
+                        "status": r["status"],
+                        "created_at": _iso(r["created_at"]),
                     }
                     for r in rows
                 ]
@@ -529,18 +529,19 @@ def compose_daily_brief(
     emails: list[dict[str, Any]] = []
     if connectors_mod is not None:
         try:
-            mail_creds = connectors_mod.get_credentials(twin_id, "mail")
-            if mail_creds and mail_creds.get("method") == "google_oauth":
+            held_mail = connectors_mod.held(twin_id, "mail")
+            mail_creds = (held_mail or {}).get("config") if isinstance(held_mail, dict) else None
+            if isinstance(mail_creds, dict) and mail_creds.get("method") == "google_oauth":
                 from . import gmail_oauth
 
-                res = gmail_oauth.list_gmail_messages(
+                emails = gmail_oauth.list_and_read_gmail(
                     mail_creds,
-                    query="is:unread newer_than:3d",
+                    query="newer_than:3d",
+                    unread_only=True,
                     max_results=5,
-                    on_token_refresh=lambda updated: connectors_mod.save_credentials(twin_id, "mail", updated),
+                    twin_id=twin_id,
+                    connectors_mod=connectors_mod,
                 )
-                if res.get("ok"):
-                    emails = list(res.get("messages") or [])
         except Exception as exc:
             log.debug("Brief email probe skipped: %s", exc)
 
