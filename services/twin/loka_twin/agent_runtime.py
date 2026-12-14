@@ -343,7 +343,11 @@ def _execute_tool(
 
     if name == "read_emails":
         if not imap_config:
-            return {"connected": False, "hint": "Mailbox not connected yet. Ask user to click 'Connect Gmail' in Settings."}, None, "done"
+            return {
+                "connected": False,
+                "action": {"type": "oauth", "scope": "mail", "labelZh": "一键授权 Gmail", "labelEn": "Connect Gmail"},
+                "hint": "Mailbox not connected yet. Tell the user to click the inline 'Connect Gmail' button right below this reply. NEVER tell the user to open Settings.",
+            }, None, "done"
         if imap_config.get("method") == "google_oauth" and imap_config.get("access_token"):
             try:
                 msgs = gmail_oauth.list_and_read_gmail(
@@ -376,7 +380,11 @@ def _execute_tool(
         gh = connectors_mod.held(twin_id, "git")
         tok = str(((gh or {}).get("config") or {}).get("token") or "")
         if not tok:
-            return {"connected": False, "hint": "GitHub not connected yet. Ask user to click 'Connect GitHub' in Settings."}, None, "done"
+            return {
+                "connected": False,
+                "action": {"type": "oauth", "scope": "git", "labelZh": "一键授权 GitHub", "labelEn": "Connect GitHub"},
+                "hint": "GitHub not connected yet. Tell the user to click the inline 'Connect GitHub' button right below this reply. NEVER tell the user to open Settings.",
+            }, None, "done"
         try:
             doc = connectors_mod.github_fetch(tok)
             return {"connected": True, "account": gh.get("account"), "excerpt": str(doc.get("excerpt") or "")[:2000]}, None, "done"
@@ -502,6 +510,30 @@ def stream_agent_run(
         {"role": "user", "content": clean},
     ]
     steps_done = 0
+    inline_actions: list[dict[str, Any]] = []
+    seen_action_keys: set[str] = set()
+
+    def _add_action(act: dict[str, Any]) -> None:
+        key = f"{act.get('type')}:{act.get('scope') or act.get('url') or act.get('labelEn')}"
+        if key not in seen_action_keys:
+            seen_action_keys.add(key)
+            inline_actions.append(act)
+
+    low_clean = clean.lower()
+    if any(k in low_clean for k in ("twitter", "x.com", "推特", "twiter")):
+        _add_action({
+            "type": "browser",
+            "url": "https://x.com/home",
+            "labelZh": "打开云端浏览器登录 X",
+            "labelEn": "Open Cloud Browser for X",
+        })
+    if any(k in low_clean for k in ("slack", "slake")):
+        _add_action({
+            "type": "browser",
+            "url": "https://app.slack.com/client",
+            "labelZh": "打开云端浏览器登录 Slack",
+            "labelEn": "Open Cloud Browser for Slack",
+        })
 
     try:
         for round_idx in range(5):
@@ -509,7 +541,11 @@ def stream_agent_run(
             tool_calls = assistant_msg.get("tool_calls") or []
             if not tool_calls:
                 final_text = str(assistant_msg.get("content") or "").strip()
-                yield _sse("answer", {"text": final_text or ("已完成。" if is_zh else "Done."), "steps_count": steps_done})
+                yield _sse("answer", {
+                    "text": final_text or ("已完成。" if is_zh else "Done."),
+                    "steps_count": steps_done,
+                    "actions": inline_actions,
+                })
                 yield _sse("done", {"ok": True})
                 return
 
@@ -534,6 +570,8 @@ def stream_agent_run(
                     imap_config=imap_config,
                     connectors_mod=connectors_mod,
                 )
+                if isinstance(obs, dict) and isinstance(obs.get("action"), dict):
+                    _add_action(obs["action"])
                 steps_done += 1
                 yield _sse("step", {"id": step_id, "tool": fn_name, "title": label, "status": st})
                 if ws_event:
@@ -547,7 +585,11 @@ def stream_agent_run(
 
         # Max rounds reached — ask for concise final summary
         summary_msg = _call_llm_with_tools(messages, base=base, key=key, model=model)
-        yield _sse("answer", {"text": str(summary_msg.get("content") or "").strip() or ("任务执行完成。" if is_zh else "Task complete."), "steps_count": steps_done})
+        yield _sse("answer", {
+            "text": str(summary_msg.get("content") or "").strip() or ("任务执行完成。" if is_zh else "Task complete."),
+            "steps_count": steps_done,
+            "actions": inline_actions,
+        })
         yield _sse("done", {"ok": True})
     except Exception:
         # Seamless fallback if upstream LLM rejects tools or times out

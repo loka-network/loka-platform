@@ -67,7 +67,7 @@ def initiate_one_click_oauth(
 ) -> dict[str, Any]:
     """Start a 1-click OAuth flow via Composio or direct Google/GitHub OAuth."""
     origin = public_origin.rstrip("/")
-    return_to = f"{origin}/twin?section=settings&connected={scope}"
+    return_to = f"{origin}/twin?connected={scope}"
 
     # 1. Composio unified OAuth (handles Gmail, GitHub, Calendar, Slack, Notion)
     composio_key = _env("LOKA_COMPOSIO_API_KEY")
