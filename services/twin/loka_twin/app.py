@@ -3547,8 +3547,10 @@ async def _start_people_scheduler() -> None:
     import asyncio
 
     async def _loop() -> None:
+        tick_count = 0
         while True:
             await asyncio.sleep(60)
+            tick_count += 1
             try:
                 due = await run_in_threadpool(_people_store.due_schedules)
                 for sched in due:
@@ -3646,6 +3648,54 @@ async def _start_people_scheduler() -> None:
             except Exception:
                 pass
 
+            # 4. Today-AI Silent Patrol (every 10 minutes: Gmail new emails / contact replies + GitHub commits/PRs)
+            if tick_count % 10 == 1:
+                try:
+                    patrol_twins: set[str] = {
+                        st["twin_id"]
+                        for st in await run_in_threadpool(_proactive_store.list_all_settings)
+                    }
+                    for (tid_key, _scope) in list(connectors._held.keys()):
+                        patrol_twins.add(tid_key)
+                    for tid in patrol_twins:
+                        twin_rec = await run_in_threadpool(_store.get_twin, tid)
+                        if not twin_rec:
+                            continue
+                        mail_alerts = await run_in_threadpool(
+                            proactive_engine.patrol_gmail,
+                            tid,
+                            connectors_mod=connectors,
+                            people_store=_people_store,
+                        )
+                        gh_alerts = await run_in_threadpool(
+                            proactive_engine.patrol_github,
+                            tid,
+                            connectors_mod=connectors,
+                        )
+                        for alert in [*mail_alerts, *gh_alerts]:
+                            await run_in_threadpool(_note, tid, alert["body"])
+                            await push_hub.deliver(
+                                tid,
+                                source=alert["source"],
+                                event_type=alert["event_type"],
+                                title=alert["title"],
+                                body=alert["body"][:240],
+                                url="/twin",
+                                urgency=alert.get("urgency", "normal"),
+                            )
+                            if alert.get("memory_text"):
+                                threading.Thread(
+                                    target=_remember_safely,
+                                    args=(_memory.ingest, tid, alert["memory_text"]),
+                                    kwargs={
+                                        "owner_name": twin_rec.get("display_name"),
+                                        "zone": twin_rec.get("timezone"),
+                                    },
+                                    daemon=True,
+                                ).start()
+                except Exception:
+                    pass
+
     asyncio.create_task(_loop())
 
 
@@ -3675,6 +3725,13 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
     """Stream autonomous multi-step LLM Function-Calling execution (Memory -> People -> Cloud Browser -> Email)."""
     twin = _twin_or_404(twin_id)
     _maybe_capture_followup(twin_id, body.prompt, twin.get("timezone"))
+    if incoming.classify(body.prompt) not in ("path", "link"):
+        threading.Thread(
+            target=_remember_safely,
+            args=(_memory.ingest, twin_id, body.prompt),
+            kwargs={"owner_name": twin.get("display_name"), "zone": twin.get("timezone")},
+            daemon=True,
+        ).start()
 
     def _recall(tid: str, q: str) -> list[str]:
         try:

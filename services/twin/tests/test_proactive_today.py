@@ -72,3 +72,9 @@ def test_proactive_store_lifecycle_and_brief() -> None:
     closed = store.update_followup("twin_demo", fup["id"], status="done")
     assert closed is not None and closed["status"] == "done"
     assert len(store.list_followups("twin_demo")) == 0
+
+
+def test_noise_email_filter() -> None:
+    pe = _load("proactive_engine.py", "loka_twin_proactive_engine_test3")
+    assert pe._is_noise_email("no-reply@github.com", "Security alert") is True
+    assert pe._is_noise_email("Alice <alice@sequoia.com>", "Re: Seed round intro") is False

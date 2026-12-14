@@ -630,3 +630,208 @@ def compose_daily_brief(
         },
         "generated_at": _utc_now().isoformat(),
     }
+
+
+# ── Silent Background Patrol (Gmail new human emails + GitHub commits/PRs + Contact replies) ──
+
+_PATROL_LOCK = threading.Lock()
+_SEEN_MAIL_IDS: dict[str, set[str]] = {}
+_SEEN_GH_IDS: dict[str, set[str]] = {}
+
+_NOISE_SENDER_RE = re.compile(
+    r"(no-?reply|donotreply|mailer-daemon|notifications?@|newsletter|marketing|updates?@|billing@|digest@)",
+    re.I,
+)
+
+
+def _is_noise_email(sender: str, subject: str) -> bool:
+    if _NOISE_SENDER_RE.search(sender or ""):
+        return True
+    low_sub = (subject or "").lower()
+    return any(k in low_sub for k in ("unsubscribe", "verification code", "验证码", "security alert", "receipt for"))
+
+
+def patrol_gmail(
+    twin_id: str,
+    *,
+    connectors_mod: Any,
+    people_store: Any = None,
+) -> list[dict[str, Any]]:
+    """Check connected Gmail for brand-new important unread human emails (anti-spam + baseline seed)."""
+    if connectors_mod is None:
+        return []
+    held_mail = connectors_mod.held(twin_id, "mail")
+    mail_creds = (held_mail or {}).get("config") if isinstance(held_mail, dict) else None
+    if not isinstance(mail_creds, dict) or mail_creds.get("method") != "google_oauth":
+        return []
+    try:
+        from . import gmail_oauth
+
+        msgs = gmail_oauth.list_and_read_gmail(
+            mail_creds,
+            query="newer_than:1d",
+            unread_only=True,
+            max_results=8,
+            twin_id=twin_id,
+            connectors_mod=connectors_mod,
+        )
+    except Exception as exc:
+        log.debug("patrol_gmail skipped for %s: %s", twin_id, exc)
+        return []
+
+    alerts: list[dict[str, Any]] = []
+    with _PATROL_LOCK:
+        first_run = twin_id not in _SEEN_MAIL_IDS
+        seen = _SEEN_MAIL_IDS.setdefault(twin_id, set())
+        if first_run:
+            for m in msgs:
+                if m.get("id"):
+                    seen.add(str(m["id"]))
+            return []
+
+        fresh = [m for m in msgs if m.get("id") and str(m["id"]) not in seen]
+        for m in fresh:
+            seen.add(str(m["id"]))
+
+    # Match against Contacts + filter noise
+    contacts = []
+    if people_store is not None:
+        try:
+            contacts = people_store.list_contacts(twin_id)
+        except Exception:
+            contacts = []
+    contact_by_email = {
+        str(c.get("email") or "").strip().lower(): c
+        for c in contacts
+        if c.get("email")
+    }
+
+    for m in fresh[:3]:
+        sender = str(m.get("from") or "")
+        subject = str(m.get("subject") or "(无主题)")
+        snippet = str(m.get("snippet") or "").strip()
+        if _is_noise_email(sender, subject):
+            continue
+        email_match = re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+", sender)
+        sender_addr = email_match.group(0).lower() if email_match else ""
+        sender_name = sender.split("<")[0].strip().strip('"') or sender_addr or sender
+
+        matched_contact = contact_by_email.get(sender_addr)
+        if matched_contact and people_store is not None:
+            try:
+                people_store.add_contact_message(
+                    twin_id,
+                    matched_contact["id"],
+                    direction="inbound",
+                    channel="email",
+                    text=f"[{subject}] {snippet}",
+                    status="replied",
+                )
+            except Exception:
+                pass
+            alerts.append({
+                "source": "proactive-mail",
+                "event_type": "contact_reply",
+                "urgency": "high",
+                "title": f"💌 联系人回信 · {matched_contact.get('name', sender_name)}",
+                "body": f"💌 联系人 {matched_contact.get('name', sender_name)} 回复了你的邮件《{subject}》：\n“{snippet[:160]}”\n\n我已经同步到联系人线程里了，需要我帮你起草下一轮回复吗？",
+                "memory_text": f"联系人 {matched_contact.get('name', sender_name)} 回复邮件《{subject}》：{snippet[:120]}",
+            })
+        else:
+            alerts.append({
+                "source": "proactive-mail",
+                "event_type": "important_email",
+                "urgency": "normal",
+                "title": f"📧 新邮件 · {sender_name}",
+                "body": f"📧 刚收到来自 {sender_name} 的新邮件《{subject}》：\n“{snippet[:160]}”\n\n需要我帮你总结详情或起草回复吗？",
+                "memory_text": f"收到 {sender_name} 的邮件《{subject}》：{snippet[:120]}",
+            })
+    return alerts
+
+
+def patrol_github(
+    twin_id: str,
+    *,
+    connectors_mod: Any,
+) -> list[dict[str, Any]]:
+    """Check connected GitHub for brand-new commits, merged/opened PRs, and issue/PR comments."""
+    if connectors_mod is None:
+        return []
+    gh = connectors_mod.held(twin_id, "git")
+    tok = str(((gh or {}).get("config") or {}).get("token") or "")
+    if not tok:
+        return []
+    try:
+        import httpx
+
+        headers = {
+            "Authorization": f"Bearer {tok}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "Loka-Twin-Patrol",
+        }
+        with httpx.Client(timeout=12.0, headers=headers) as client:
+            me = client.get("https://api.github.com/user")
+            if me.status_code >= 400:
+                return []
+            login = str(me.json().get("login") or "").strip()
+            if not login:
+                return []
+            ev_resp = client.get(f"https://api.github.com/users/{login}/received_events", params={"per_page": 12})
+            if ev_resp.status_code >= 400:
+                return []
+            events = ev_resp.json()
+            if not isinstance(events, list):
+                return []
+    except Exception as exc:
+        log.debug("patrol_github skipped for %s: %s", twin_id, exc)
+        return []
+
+    with _PATROL_LOCK:
+        first_run = twin_id not in _SEEN_GH_IDS
+        seen = _SEEN_GH_IDS.setdefault(twin_id, set())
+        if first_run:
+            for e in events:
+                if e.get("id"):
+                    seen.add(str(e["id"]))
+            return []
+        fresh = [e for e in events if e.get("id") and str(e["id"]) not in seen]
+        for e in fresh:
+            seen.add(str(e["id"]))
+
+    lines: list[str] = []
+    for e in fresh[:5]:
+        etype = str(e.get("type") or "")
+        actor = str((e.get("actor") or {}).get("login") or "")
+        repo = str((e.get("repo") or {}).get("name") or "")
+        payload = e.get("payload") or {}
+        if etype == "PushEvent":
+            commits = payload.get("commits") or []
+            if commits:
+                msg = str(commits[-1].get("message") or "").splitlines()[0][:80]
+                lines.append(f"• {actor} 向 {repo} 提交了 {len(commits)} 个 commit：{msg}")
+        elif etype == "PullRequestEvent":
+            action = str(payload.get("action") or "")
+            pr = payload.get("pull_request") or {}
+            title = str(pr.get("title") or "")[:80]
+            num = pr.get("number") or ""
+            if action == "closed" and pr.get("merged"):
+                lines.append(f"• {actor} 在 {repo} 合并了 PR #{num}《{title}》")
+            elif action == "opened":
+                lines.append(f"• {actor} 在 {repo} 新建了 PR #{num}《{title}》")
+        elif etype in ("IssueCommentEvent", "PullRequestReviewCommentEvent"):
+            comment_body = str((payload.get("comment") or {}).get("body") or "").splitlines()[0][:80]
+            issue_title = str(((payload.get("issue") or payload.get("pull_request") or {}).get("title")) or "")[:60]
+            if comment_body:
+                lines.append(f"• {actor} 在 {repo}《{issue_title}》下评论：{comment_body}")
+
+    if not lines:
+        return []
+    summary = "\n".join(lines)
+    return [{
+        "source": "proactive-github",
+        "event_type": "github_activity",
+        "urgency": "normal",
+        "title": f"🐙 GitHub 新动态（{len(lines)} 条）",
+        "body": f"🐙 刚监测到你关注的仓库有新进展：\n{summary}\n\n需要我帮你看具体改动或总结影响吗？",
+        "memory_text": f"GitHub 动态：{summary[:180]}",
+    }]
