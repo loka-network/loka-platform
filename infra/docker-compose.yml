@@ -246,7 +246,7 @@ services:
   steel:
     image: ghcr.io/steel-dev/steel-browser:latest
     ports:
-      - "127.0.0.1:3000:3000"
+      - "3000:3000"
     shm_size: "2gb"
     environment:
       CHROME_HEADLESS: "true"
