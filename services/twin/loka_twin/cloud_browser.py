@@ -82,19 +82,51 @@ def _ensure_browserbase_context(twin_id: str) -> str | None:
     return None
 
 
+def _is_steel_session_live(session_id: str) -> bool:
+    steel_base = _env("LOKA_STEEL_URL").rstrip("/")
+    if not steel_base or not session_id:
+        return False
+    try:
+        headers = {"Content-Type": "application/json"}
+        if _env("LOKA_STEEL_API_KEY"):
+            headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
+        with httpx.Client(timeout=5.0) as client:
+            r = client.get(f"{steel_base}/v1/sessions/{session_id}", headers=headers)
+            if r.status_code >= 400:
+                return False
+            return str(r.json().get("status") or "").lower() == "live"
+    except Exception:
+        return False
+
+
 def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/feed/") -> dict[str, Any]:
     """Start or resume this Twin's persistent cloud browser session."""
     with _LOCK:
         existing = _SESSIONS.get(twin_id)
-        if existing and existing.get("status") != "closed":
-            if target_url and target_url != existing.get("current_url"):
-                existing["current_url"] = target_url
-                existing["action_log"].append({
-                    "at": _utc_iso(),
-                    "action": "navigate",
-                    "detail": f"Navigated to {target_url}",
-                })
-            return dict(existing)
+        existing_copy = dict(existing) if existing and existing.get("status") != "closed" else None
+
+    if existing_copy is not None:
+        still_live = True
+        if existing_copy.get("provider") == "steel":
+            still_live = _is_steel_session_live(str(existing_copy.get("session_id") or ""))
+        if still_live:
+            with _LOCK:
+                cur = _SESSIONS.get(twin_id)
+                if cur and cur.get("status") != "closed":
+                    if target_url and target_url != cur.get("current_url"):
+                        cur["current_url"] = target_url
+                        cur["action_log"].append({
+                            "at": _utc_iso(),
+                            "action": "navigate",
+                            "detail": f"Navigated to {target_url}",
+                        })
+                        if cur.get("provider") == "steel":
+                            steel_base = _env("LOKA_STEEL_URL").rstrip("/")
+                            hdrs = {"Content-Type": "application/json"}
+                            if _env("LOKA_STEEL_API_KEY"):
+                                hdrs["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
+                            _steel_navigate(steel_base, hdrs, str(cur.get("session_id") or ""), target_url)
+                    return dict(cur)
 
     status = browser_provider_status()
     provider = status["active_provider"]
@@ -145,7 +177,7 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
                 s_resp = client.post(
                     f"{steel_base}/v1/sessions",
                     headers=headers,
-                    json={"useProxy": False, "solveCaptcha": False},
+                    json={"useProxy": False, "solveCaptcha": False, "timeout": 1800000},
                 )
                 s_resp.raise_for_status()
                 s_data = s_resp.json()
