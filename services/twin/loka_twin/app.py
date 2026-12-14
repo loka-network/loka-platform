@@ -34,7 +34,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from loka_memory import Memory
@@ -49,6 +49,9 @@ from . import judge as judging
 from . import profile as profiling
 from .observers import git_observer
 from . import connectors
+from . import agent_runtime
+from . import cloud_browser
+from . import composio_oauth
 from . import outreach_mail
 from . import outreach_social
 from . import people_engine
@@ -3543,3 +3546,140 @@ async def _start_people_scheduler() -> None:
                 pass
 
     asyncio.create_task(_loop())
+
+
+# ═══════════ Twin 2.0: Autonomous Agent Loop (SSE) · Cloud Takeover Browser · 1-Click OAuth ═══════════
+
+class AgentRunBody(BaseModel):
+    prompt: str = Field(min_length=1, max_length=2000)
+
+
+class BrowserStartBody(BaseModel):
+    url: str = Field(default="https://www.linkedin.com/feed/", max_length=800)
+
+
+class BrowserActionBody(BaseModel):
+    action: Literal["navigate", "takeover_start", "takeover_resume", "prepare_dm", "close"]
+    url: str | None = Field(default=None, max_length=800)
+    text: str | None = Field(default=None, max_length=2000)
+    reason: str | None = Field(default=None, max_length=400)
+
+
+class OneClickOAuthBody(BaseModel):
+    return_origin: str | None = Field(default=None, max_length=240)
+
+
+@app.post("/v1/twins/{twin_id}/agent/run")
+def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
+    """Stream autonomous multi-step tool execution (Memory -> Exa People -> Cloud Browser -> Outreach)."""
+    _twin_or_404(twin_id)
+
+    def _recall(tid: str, q: str) -> int:
+        try:
+            res = _memory.recall(tid, q, limit=6)
+            return len(getattr(res, "nodes", []) or [])
+        except Exception:
+            return 0
+
+    return StreamingResponse(
+        agent_runtime.stream_agent_run(
+            twin_id,
+            body.prompt,
+            people_store=_people_store,
+            memory_recall_fn=_recall,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/v1/twins/{twin_id}/browser/session")
+def get_cloud_browser_session(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return {
+        "providers": cloud_browser.browser_provider_status(),
+        "session": cloud_browser.get_session(twin_id),
+    }
+
+
+@app.post("/v1/twins/{twin_id}/browser/session")
+async def start_cloud_browser_session(twin_id: str, body: BrowserStartBody | None = None) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    opts = body or BrowserStartBody()
+    session = await run_in_threadpool(cloud_browser.start_session, twin_id, target_url=opts.url)
+    return {"providers": cloud_browser.browser_provider_status(), "session": session}
+
+
+@app.post("/v1/twins/{twin_id}/browser/action")
+async def cloud_browser_action(twin_id: str, body: BrowserActionBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    session = await run_in_threadpool(
+        cloud_browser.perform_action,
+        twin_id,
+        body.action,
+        url=body.url,
+        text=body.text,
+        reason=body.reason,
+    )
+    return {"providers": cloud_browser.browser_provider_status(), "session": session}
+
+
+@app.delete("/v1/twins/{twin_id}/browser/session")
+async def close_cloud_browser_session(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    session = await run_in_threadpool(cloud_browser.close_session, twin_id)
+    return {"session": session}
+
+
+@app.get("/v1/twins/{twin_id}/oauth/providers")
+def get_one_click_oauth_providers(twin_id: str) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    return composio_oauth.oauth_providers_status()
+
+
+@app.post("/v1/twins/{twin_id}/oauth/{scope}/connect")
+async def start_one_click_oauth(twin_id: str, scope: str, body: OneClickOAuthBody | None = None) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    origin = _public_origin((body or OneClickOAuthBody()).return_origin)
+    return await run_in_threadpool(composio_oauth.initiate_one_click_oauth, twin_id, scope, public_origin=origin)
+
+
+@app.get("/v1/oauth/github/callback")
+async def github_oauth_callback(code: str = "", state: str = "") -> RedirectResponse:
+    if not code or not state:
+        return RedirectResponse(url="/twin?section=settings&connect_error=git", status_code=302)
+    try:
+        tok = await run_in_threadpool(composio_oauth.exchange_github_code, code, state)
+    except Exception:
+        return RedirectResponse(url="/twin?section=settings&connect_error=git", status_code=302)
+    connectors.hold(
+        tok["twin_id"],
+        "git",
+        {"method": "token", "token": tok["access_token"]},
+        f"GitHub · {tok['login']}",
+    )
+    _store.set_grant(tok["twin_id"], "git", True)
+    return RedirectResponse(url=tok["return_to"], status_code=302)
+
+
+@app.get("/v1/oauth/google/callback")
+async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResponse:
+    if not code or not state:
+        return RedirectResponse(url="/twin?section=settings&connect_error=mail", status_code=302)
+    try:
+        tok = await run_in_threadpool(composio_oauth.exchange_google_code, code, state)
+    except Exception:
+        return RedirectResponse(url="/twin?section=settings&connect_error=mail", status_code=302)
+    connectors.hold(
+        tok["twin_id"],
+        "mail",
+        {
+            "method": "google_oauth",
+            "access_token": tok["access_token"],
+            "refresh_token": tok.get("refresh_token"),
+            "user": tok["email"],
+        },
+        tok["email"],
+    )
+    _store.set_grant(tok["twin_id"], "mail", True)
+    return RedirectResponse(url=tok["return_to"], status_code=302)

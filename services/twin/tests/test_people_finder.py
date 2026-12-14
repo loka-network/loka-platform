@@ -305,3 +305,68 @@ def test_inbound_social_reply_ingestion_and_dedup():
         text="Sounds cool — send over a quick deck!",
         external_id="uni_msg_01",
     ) is None
+
+
+
+def test_cloud_browser_lifecycle_and_takeover(monkeypatch):
+    cb = _load("cloud_browser.py", "loka_twin_cloud_browser_test")
+    for k in ("LOKA_BROWSERBASE_API_KEY", "LOKA_BROWSERBASE_PROJECT_ID", "LOKA_STEEL_URL"):
+        monkeypatch.delenv(k, raising=False)
+    s = cb.start_session("t_cb", target_url="https://www.linkedin.com/in/yokoli")
+    assert s["provider"] == "preview"
+    assert s["status"] == "running"
+    assert "yokoli" in s["current_url"]
+
+    s2 = cb.perform_action("t_cb", "takeover_start", reason="Please sign in")
+    assert s2["status"] == "needs_takeover"
+    s3 = cb.perform_action("t_cb", "takeover_resume")
+    assert s3["status"] == "running"
+    s4 = cb.close_session("t_cb")
+    assert s4["status"] == "closed"
+
+
+def test_one_click_oauth_github_and_google(monkeypatch):
+    co = _load("composio_oauth.py", "loka_twin_composio_oauth_test")
+    monkeypatch.delenv("LOKA_COMPOSIO_API_KEY", raising=False)
+    monkeypatch.setenv("LOKA_GITHUB_CLIENT_ID", "gh_cid")
+    monkeypatch.setenv("LOKA_GITHUB_CLIENT_SECRET", "gh_sec")
+    res = co.initiate_one_click_oauth("t1", "git", public_origin="https://loka.twin.capital")
+    assert res["configured"] is True
+    assert res["provider"] == "github_oauth"
+    assert "github.com/login/oauth/authorize" in res["url"]
+
+    monkeypatch.setenv("LOKA_GOOGLE_CLIENT_ID", "g_cid")
+    monkeypatch.setenv("LOKA_GOOGLE_CLIENT_SECRET", "g_sec")
+    gres = co.initiate_one_click_oauth("t1", "mail", public_origin="https://loka.twin.capital")
+    assert gres["configured"] is True
+    assert gres["provider"] == "google_oauth"
+    assert "gmail.send" in gres["url"]
+
+
+def test_agent_runtime_sse_multi_step_people_and_browser(monkeypatch):
+    # Load package-relative modules cleanly
+    import types
+    pkg = types.ModuleType("loka_twin_rt_pkg")
+    pkg.__path__ = [str(Path(__file__).resolve().parents[1] / "loka_twin")]
+    sys.modules["loka_twin_rt_pkg"] = pkg
+    cb = _load("cloud_browser.py", "loka_twin_rt_pkg.cloud_browser")
+    pe = _load("people_engine.py", "loka_twin_rt_pkg.people_engine")
+    ps = _load("people_store.py", "loka_twin_rt_pkg.people_store")
+    ar = _load("agent_runtime.py", "loka_twin_rt_pkg.agent_runtime")
+
+    store = ps.PeopleStore(None)
+    chunks = list(
+        ar.stream_agent_run(
+            "t_agent",
+            "帮我找 AI 种子轮投资人，并在 LinkedIn 打开主页准备发私信",
+            people_store=store,
+            memory_recall_fn=lambda tid, q: 4,
+        )
+    )
+    joined = "".join(chunks)
+    assert "event: step" in joined
+    assert "event: workspace" in joined
+    assert '"mode": "results"' in joined
+    assert '"mode": "browser"' in joined
+    assert "event: answer" in joined
+    assert "event: done" in joined

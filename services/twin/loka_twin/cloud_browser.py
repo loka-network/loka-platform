@@ -1,0 +1,255 @@
+"""Manus-style Persistent Cloud Takeover Browser for Loka Twin.
+
+Supports two production cloud browser backends with persistent login cookies
+and interactive Human-in-the-Loop Live View takeover:
+1. Browserbase (`LOKA_BROWSERBASE_API_KEY` + `LOKA_BROWSERBASE_PROJECT_ID`)
+   - Per-Twin persistent Context (cookies survive across sessions)
+   - Residential proxies enabled by default
+   - Real interactive `debuggerFullscreenUrl` embedded in frontend Live Workspace
+2. Self-hosted Steel.dev (`LOKA_STEEL_URL`, optional `LOKA_STEEL_API_KEY`)
+   - Persistent session context + `sessionViewerUrl` for live takeover
+
+When neither key is configured yet, runs a clean preview session state so the
+Live Workspace & Human-in-the-Loop takeover UX can be tested and demonstrated
+immediately, then seamlessly upgrades to live remote Chromium once keys are set.
+"""
+from __future__ import annotations
+
+import os
+import threading
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+import httpx
+
+TIMEOUT = 20.0
+
+_LOCK = threading.Lock()
+# twin_id -> active session dict
+_SESSIONS: dict[str, dict[str, Any]] = {}
+# twin_id -> persistent Browserbase context_id (kept across sessions)
+_CONTEXTS: dict[str, str] = {}
+
+
+def _utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _env(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+def browser_provider_status() -> dict[str, Any]:
+    bb_ready = bool(_env("LOKA_BROWSERBASE_API_KEY") and _env("LOKA_BROWSERBASE_PROJECT_ID"))
+    steel_ready = bool(_env("LOKA_STEEL_URL"))
+    active = "browserbase" if bb_ready else ("steel" if steel_ready else "preview")
+    return {
+        "active_provider": active,
+        "browserbase_configured": bb_ready,
+        "steel_configured": steel_ready,
+    }
+
+
+def _bb_headers() -> dict[str, str]:
+    return {
+        "x-bb-api-key": _env("LOKA_BROWSERBASE_API_KEY"),
+        "Content-Type": "application/json",
+    }
+
+
+def _ensure_browserbase_context(twin_id: str) -> str | None:
+    with _LOCK:
+        existing = _CONTEXTS.get(twin_id)
+    if existing:
+        return existing
+    project_id = _env("LOKA_BROWSERBASE_PROJECT_ID")
+    try:
+        with httpx.Client(timeout=TIMEOUT) as client:
+            resp = client.post(
+                "https://api.browserbase.com/v1/contexts",
+                headers=_bb_headers(),
+                json={"projectId": project_id},
+            )
+            resp.raise_for_status()
+            ctx_id = str(resp.json().get("id") or "")
+            if ctx_id:
+                with _LOCK:
+                    _CONTEXTS[twin_id] = ctx_id
+                return ctx_id
+    except Exception:
+        return None
+    return None
+
+
+def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/feed/") -> dict[str, Any]:
+    """Start or resume this Twin's persistent cloud browser session."""
+    with _LOCK:
+        existing = _SESSIONS.get(twin_id)
+        if existing and existing.get("status") != "closed":
+            if target_url and target_url != existing.get("current_url"):
+                existing["current_url"] = target_url
+                existing["action_log"].append({
+                    "at": _utc_iso(),
+                    "action": "navigate",
+                    "detail": f"Navigated to {target_url}",
+                })
+            return dict(existing)
+
+    status = browser_provider_status()
+    provider = status["active_provider"]
+    session_id = f"cb_{uuid.uuid4().hex[:10]}"
+    live_view_url: str | None = None
+    cdp_url: str | None = None
+    error: str | None = None
+
+    if provider == "browserbase":
+        try:
+            ctx_id = _ensure_browserbase_context(twin_id)
+            body: dict[str, Any] = {
+                "projectId": _env("LOKA_BROWSERBASE_PROJECT_ID"),
+                "proxies": True,
+                "keepAlive": True,
+            }
+            if ctx_id:
+                body["browserSettings"] = {"context": {"id": ctx_id, "persist": True}}
+            with httpx.Client(timeout=TIMEOUT) as client:
+                s_resp = client.post(
+                    "https://api.browserbase.com/v1/sessions",
+                    headers=_bb_headers(),
+                    json=body,
+                )
+                s_resp.raise_for_status()
+                s_data = s_resp.json()
+                session_id = str(s_data.get("id") or session_id)
+                cdp_url = s_data.get("connectUrl")
+                d_resp = client.get(
+                    f"https://api.browserbase.com/v1/sessions/{session_id}/debug",
+                    headers=_bb_headers(),
+                )
+                d_resp.raise_for_status()
+                d_data = d_resp.json()
+                live_view_url = d_data.get("debuggerFullscreenUrl") or d_data.get("debuggerUrl")
+        except Exception as exc:
+            error = str(exc)[:240]
+            provider = "preview"
+
+    elif provider == "steel":
+        steel_base = _env("LOKA_STEEL_URL").rstrip("/")
+        headers = {"Content-Type": "application/json"}
+        if _env("LOKA_STEEL_API_KEY"):
+            headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
+        try:
+            with httpx.Client(timeout=TIMEOUT) as client:
+                s_resp = client.post(
+                    f"{steel_base}/v1/sessions",
+                    headers=headers,
+                    json={"useProxy": True, "solveCaptcha": False},
+                )
+                s_resp.raise_for_status()
+                s_data = s_resp.json()
+                session_id = str(s_data.get("id") or session_id)
+                live_view_url = s_data.get("sessionViewerUrl")
+                cdp_url = s_data.get("websocketUrl")
+        except Exception as exc:
+            error = str(exc)[:240]
+            provider = "preview"
+
+    session = {
+        "session_id": session_id,
+        "twin_id": twin_id,
+        "provider": provider,
+        "status": "running",
+        "current_url": target_url,
+        "live_view_url": live_view_url,
+        "cdp_url": cdp_url,
+        "needs_takeover_reason": None,
+        "error": error,
+        "started_at": _utc_iso(),
+        "action_log": [
+            {
+                "at": _utc_iso(),
+                "action": "session_started",
+                "detail": f"Started {provider} cloud browser session at {target_url}",
+            }
+        ],
+    }
+    with _LOCK:
+        _SESSIONS[twin_id] = session
+    return dict(session)
+
+
+def get_session(twin_id: str) -> dict[str, Any] | None:
+    with _LOCK:
+        s = _SESSIONS.get(twin_id)
+        return dict(s) if s else None
+
+
+def perform_action(
+    twin_id: str,
+    action: str,
+    *,
+    url: str | None = None,
+    text: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Perform a browser action or human-in-the-loop takeover transition."""
+    session = get_session(twin_id)
+    if session is None or session.get("status") == "closed":
+        session = start_session(twin_id, target_url=url or "https://www.linkedin.com/feed/")
+
+    with _LOCK:
+        s = _SESSIONS[twin_id]
+        if action == "navigate" and url:
+            s["current_url"] = url
+            s["status"] = "running"
+            s["action_log"].append({"at": _utc_iso(), "action": "navigate", "detail": f"Opened {url}"})
+        elif action == "takeover_start":
+            s["status"] = "needs_takeover"
+            s["needs_takeover_reason"] = reason or "Sign in or complete verification in the live browser, then hand control back to your Twin."
+            s["action_log"].append({
+                "at": _utc_iso(),
+                "action": "takeover_start",
+                "detail": s["needs_takeover_reason"],
+            })
+        elif action == "takeover_resume":
+            s["status"] = "running"
+            s["needs_takeover_reason"] = None
+            s["action_log"].append({
+                "at": _utc_iso(),
+                "action": "takeover_resume",
+                "detail": "User handed browser control back to Twin (session cookies persisted).",
+            })
+        elif action == "prepare_dm":
+            if url:
+                s["current_url"] = url
+            s["status"] = "needs_takeover"
+            s["needs_takeover_reason"] = reason or "Confirm login on LinkedIn / X if prompted, then review & send the drafted DM."
+            s["action_log"].append({
+                "at": _utc_iso(),
+                "action": "prepare_dm",
+                "detail": f"Prepared DM at {s['current_url']}: {(text or '')[:100]}",
+            })
+        elif action == "close":
+            s["status"] = "closed"
+            s["action_log"].append({
+                "at": _utc_iso(),
+                "action": "closed",
+                "detail": "Session closed (persistent cookies retained).",
+            })
+        return dict(s)
+
+
+def close_session(twin_id: str) -> dict[str, Any]:
+    session = get_session(twin_id)
+    if session and session.get("provider") == "browserbase" and session.get("session_id"):
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                client.post(
+                    f"https://api.browserbase.com/v1/sessions/{session['session_id']}",
+                    headers=_bb_headers(),
+                    json={"projectId": _env("LOKA_BROWSERBASE_PROJECT_ID"), "status": "REQUEST_RELEASE"},
+                )
+        except Exception:
+            pass
+    return perform_action(twin_id, "close")
