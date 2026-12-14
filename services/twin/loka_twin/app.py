@@ -3693,6 +3693,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
             memory_recall_fn=_recall,
             imap_config=_mail_config_for(twin_id),
             connectors_mod=connectors,
+            history=_history(twin_id)[-6:],
         ):
             if not saved_answer and chunk.startswith("event: answer\n"):
                 try:
@@ -3704,7 +3705,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
                             "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
                             "twin_id": twin_id,
                             "state_text": body.prompt,
-                            "trigger": "tell",
+                            "trigger": "told",
                             "observed_at": _now(),
                             "features": {
                                 "reply": ans_text,

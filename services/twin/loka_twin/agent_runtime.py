@@ -488,6 +488,7 @@ def stream_agent_run(
     imap_config: dict[str, Any] | None = None,
     connectors_mod: Any = None,
     llm_reply_fn: Any = None,
+    history: list[dict[str, str]] | None = None,
 ) -> Iterator[str]:
     """Run an autonomous LLM Function-Calling ReAct loop streaming live SSE events."""
     clean = prompt.strip()
@@ -505,10 +506,13 @@ def stream_agent_run(
         return
 
     base, key, model = cfg
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": clean},
-    ]
+    messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for h in (history or [])[-6:]:
+        role = h.get("role")
+        content = str(h.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content[:800]})
+    messages.append({"role": "user", "content": clean})
     steps_done = 0
     inline_actions: list[dict[str, Any]] = []
     seen_action_keys: set[str] = set()
