@@ -545,6 +545,17 @@ def compose_daily_brief(
         except Exception as exc:
             log.debug("Brief email probe skipped: %s", exc)
 
+    calendar_excerpt = ""
+    if connectors_mod is not None:
+        try:
+            held_cal = connectors_mod.held(twin_id, "calendar")
+            cal_cfg = (held_cal or {}).get("config") if isinstance(held_cal, dict) else None
+            if isinstance(cal_cfg, dict) and cal_cfg.get("method") == "google_oauth" and cal_cfg.get("access_token"):
+                cal_doc = connectors_mod.gcal_fetch(cal_cfg["access_token"], cal_cfg.get("refresh_token"))
+                calendar_excerpt = str(cal_doc.get("excerpt") or "")[:600]
+        except Exception as exc:
+            log.debug("Brief calendar probe skipped: %s", exc)
+
     contacts_pending: list[dict[str, Any]] = []
     schedules: list[dict[str, Any]] = []
     if people_store is not None:
@@ -568,6 +579,12 @@ def compose_daily_brief(
         lines.append(f"早安，{twin_name}。我帮你把今天最值得优先处理的几件事理了一遍：")
     else:
         lines.append(f"辛苦了，{twin_name}。帮你收束一下今天的未完事项，明天直接接着推进：")
+
+    if calendar_excerpt and "No upcoming events" not in calendar_excerpt:
+        lines.append("\n📅 近期日程安排：")
+        for line in calendar_excerpt.splitlines()[:5]:
+            if line.strip():
+                lines.append(line.strip())
 
     if followups:
         lines.append("\n📌 待跟进事项：")

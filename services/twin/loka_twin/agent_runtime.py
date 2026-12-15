@@ -237,15 +237,54 @@ TWIN_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "read_calendar",
+            "description": "Read the user's upcoming and recent events from their connected Google Calendar to plan their day or prepare for meetings.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "focus": {"type": "string", "description": "Optional day or topic to focus on."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_gdrive",
+            "description": "Read recently modified documents and notes from the user's connected Google Drive.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional document topic or keyword."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_notion",
+            "description": "Read recently updated pages and databases from the user's connected Notion workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string", "description": "Optional page title or topic."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "request_oauth_connection",
-            "description": "Display a 1-click official OAuth authorization button directly inside this chat reply so the user can connect Gmail, GitHub, or Slack right now without leaving chat.",
+            "description": "Display a 1-click official OAuth authorization button directly inside this chat reply so the user can connect Gmail, Google Calendar, Google Drive, GitHub, Slack, or Notion right now without leaving chat.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "provider": {
                         "type": "string",
-                        "enum": ["mail", "git", "slack"],
-                        "description": "'mail' for Gmail, 'git' for GitHub, 'slack' for Slack.",
+                        "enum": ["mail", "calendar", "gdrive", "git", "slack", "notion"],
+                        "description": "'mail' for Gmail, 'calendar' for Google Calendar, 'gdrive' for Google Drive, 'git' for GitHub, 'slack' for Slack, 'notion' for Notion.",
                     },
                 },
                 "required": ["provider"],
@@ -351,13 +390,24 @@ def _tool_label(name: str, args: dict[str, Any], is_zh: bool) -> str:
         return "读取 GitHub 仓库与最近提交" if is_zh else "Reading GitHub repos & recent commits"
     if name == "read_slack":
         return "读取 Slack 频道与聊天记录" if is_zh else "Reading Slack channels & messages"
+    if name == "read_calendar":
+        return "读取 Google 日历与近期日程" if is_zh else "Reading Google Calendar schedule"
+    if name == "read_gdrive":
+        return "读取 Google Drive 最近文档" if is_zh else "Reading Google Drive documents"
+    if name == "read_notion":
+        return "读取 Notion 工作区页面与笔记" if is_zh else "Reading Notion pages & notes"
     if name == "request_oauth_connection":
         p = str(args.get("provider") or "mail")
-        if p == "slack":
-            return "准备一键授权 Slack" if is_zh else "Preparing 1-click Slack OAuth"
-        return ("准备一键授权 Gmail" if p == "mail" else "准备一键授权 GitHub") if is_zh else (
-            "Preparing 1-click Gmail OAuth" if p == "mail" else "Preparing 1-click GitHub OAuth"
-        )
+        labels = {
+            "mail": ("准备一键授权 Gmail", "Preparing 1-click Gmail OAuth"),
+            "calendar": ("准备一键授权 Google 日历", "Preparing 1-click Google Calendar OAuth"),
+            "gdrive": ("准备一键授权 Google Drive", "Preparing 1-click Google Drive OAuth"),
+            "git": ("准备一键授权 GitHub", "Preparing 1-click GitHub OAuth"),
+            "slack": ("准备一键授权 Slack", "Preparing 1-click Slack OAuth"),
+            "notion": ("准备一键授权 Notion", "Preparing 1-click Notion OAuth"),
+        }
+        zh_lbl, en_lbl = labels.get(p, ("准备一键授权", "Preparing 1-click OAuth"))
+        return zh_lbl if is_zh else en_lbl
     if name == "browser_inspect_and_act":
         return f"在云端浏览器打开 {args.get('url', '')}" if is_zh else f"Opening {args.get('url', '')} in Cloud Browser"
     return name
@@ -654,27 +704,79 @@ def _execute_tool(
         except Exception as exc:
             return {"connected": True, "error": str(exc)[:220]}, None, "done"
 
+    if name == "read_calendar":
+        if connectors_mod is None:
+            return {"connected": False}, None, "done"
+        cal = connectors_mod.held(twin_id, "calendar")
+        cfg = (cal or {}).get("config") or {}
+        if not cfg:
+            return {
+                "connected": False,
+                "action": {"type": "oauth", "scope": "calendar", "labelZh": "一键授权 Google 日历", "labelEn": "Connect Google Calendar"},
+                "hint": "Google Calendar not connected yet. Tell the user to click the inline button right below this reply.",
+            }, None, "done"
+        try:
+            if cfg.get("method") == "google_oauth" and cfg.get("access_token"):
+                doc = connectors_mod.gcal_fetch(cfg["access_token"], cfg.get("refresh_token"), account=str(cal.get("account") or "Google Calendar"))
+            else:
+                doc = connectors_mod.calendar_fetch(cfg["url"])
+            return {"connected": True, "account": cal.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
+        except Exception as exc:
+            return {"connected": True, "error": str(exc)[:220]}, None, "done"
+
+    if name == "read_gdrive":
+        if connectors_mod is None:
+            return {"connected": False}, None, "done"
+        gd = connectors_mod.held(twin_id, "gdrive")
+        cfg = (gd or {}).get("config") or {}
+        tok = str(cfg.get("access_token") or cfg.get("token") or "")
+        if not tok:
+            return {
+                "connected": False,
+                "action": {"type": "oauth", "scope": "gdrive", "labelZh": "一键授权 Google Drive", "labelEn": "Connect Google Drive"},
+                "hint": "Google Drive not connected yet. Tell the user to click the inline button right below this reply.",
+            }, None, "done"
+        try:
+            doc = connectors_mod.gdrive_fetch(tok)
+            return {"connected": True, "account": gd.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
+        except Exception as exc:
+            return {"connected": True, "error": str(exc)[:220]}, None, "done"
+
+    if name == "read_notion":
+        if connectors_mod is None:
+            return {"connected": False}, None, "done"
+        nt = connectors_mod.held(twin_id, "notion")
+        tok = str(((nt or {}).get("config") or {}).get("token") or "")
+        if not tok:
+            return {
+                "connected": False,
+                "action": {"type": "oauth", "scope": "notion", "labelZh": "一键授权 Notion", "labelEn": "Connect Notion"},
+                "hint": "Notion not connected yet. Tell the user to click the inline 'Connect Notion' button right below this reply.",
+            }, None, "done"
+        try:
+            doc = connectors_mod.notion_fetch(tok)
+            return {"connected": True, "account": nt.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
+        except Exception as exc:
+            return {"connected": True, "error": str(exc)[:220]}, None, "done"
+
     if name == "request_oauth_connection":
         provider = str(args.get("provider") or "mail").strip().lower()
-        if provider == "git":
-            return {
-                "ready": True,
-                "provider": "git",
-                "action": {"type": "oauth", "scope": "git", "labelZh": "一键授权 GitHub", "labelEn": "Connect GitHub"},
-                "instruction": "The 'Connect GitHub' button is now attached directly below your reply. Tell the user concisely to click it.",
-            }, None, "done"
-        if provider == "slack":
-            return {
-                "ready": True,
-                "provider": "slack",
-                "action": {"type": "oauth", "scope": "slack", "labelZh": "一键授权 Slack", "labelEn": "Connect Slack"},
-                "instruction": "The 'Connect Slack' button is now attached directly below your reply. Tell the user concisely to click it.",
-            }, None, "done"
+        oauth_map = {
+            "mail": ("一键授权 Gmail", "Connect Gmail"),
+            "calendar": ("一键授权 Google 日历", "Connect Google Calendar"),
+            "gdrive": ("一键授权 Google Drive", "Connect Google Drive"),
+            "git": ("一键授权 GitHub", "Connect GitHub"),
+            "slack": ("一键授权 Slack", "Connect Slack"),
+            "notion": ("一键授权 Notion", "Connect Notion"),
+        }
+        if provider not in oauth_map:
+            provider = "mail"
+        zh_lbl, en_lbl = oauth_map[provider]
         return {
             "ready": True,
-            "provider": "mail",
-            "action": {"type": "oauth", "scope": "mail", "labelZh": "一键授权 Gmail", "labelEn": "Connect Gmail"},
-            "instruction": "The 'Connect Gmail' button is now attached directly below your reply. Tell the user concisely to click it.",
+            "provider": provider,
+            "action": {"type": "oauth", "scope": provider, "labelZh": zh_lbl, "labelEn": en_lbl},
+            "instruction": f"The '{en_lbl}' button is now attached directly below your reply. Tell the user concisely to click it.",
         }, None, "done"
 
     if name == "browser_inspect_and_act":
@@ -799,6 +901,12 @@ def stream_agent_run(
     gh_account = (gh_held or {}).get("account") if ((gh_held or {}).get("config") or {}).get("token") else None
     sl_held = connectors_mod.held(twin_id, "slack") if connectors_mod is not None else None
     sl_account = (sl_held or {}).get("account") if ((sl_held or {}).get("config") or {}).get("token") else None
+    cal_held = connectors_mod.held(twin_id, "calendar") if connectors_mod is not None else None
+    cal_account = (cal_held or {}).get("account") if (cal_held or {}).get("config") else None
+    gd_held = connectors_mod.held(twin_id, "gdrive") if connectors_mod is not None else None
+    gd_account = (gd_held or {}).get("account") if (gd_held or {}).get("config") else None
+    nt_held = connectors_mod.held(twin_id, "notion") if connectors_mod is not None else None
+    nt_account = (nt_held or {}).get("account") if ((nt_held or {}).get("config") or {}).get("token") else None
     mail_account = (imap_config or {}).get("user") if imap_config else None
     profile_name = (twin_profile or {}).get("display_name") or ""
     profile_about = (twin_profile or {}).get("about") or ""
@@ -806,10 +914,13 @@ def stream_agent_run(
     live_context = (
         f"\n\n[Live Twin Context]\n"
         f"- User: {profile_name or 'Owner'}" + (f" ({profile_about[:180]})" if profile_about else "") + "\n"
-        f"- Gmail status: {'CONNECTED (' + str(mail_account) + ')' if mail_account else 'NOT CONNECTED (call request_oauth_connection with provider=mail when user wants to connect/read mail)'}\n"
-        f"- GitHub status: {'CONNECTED (' + str(gh_account) + ')' if gh_account else 'NOT CONNECTED (call request_oauth_connection with provider=git when user wants to connect/read GitHub)'}\n"
-        f"- Slack status: {'CONNECTED (' + str(sl_account) + ')' if sl_account else 'NOT CONNECTED (call request_oauth_connection with provider=slack when user wants to connect/read Slack)'}\n"
-        f"- Cloud Browser: AVAILABLE (call browser_inspect_and_act for X/Twitter, LinkedIn, Feishu, Notion, or any web page)\n"
+        f"- Gmail: {'CONNECTED (' + str(mail_account) + ')' if mail_account else 'NOT CONNECTED (call request_oauth_connection provider=mail)'}\n"
+        f"- Google Calendar: {'CONNECTED (' + str(cal_account) + ')' if cal_account else 'NOT CONNECTED (call request_oauth_connection provider=calendar)'}\n"
+        f"- Google Drive: {'CONNECTED (' + str(gd_account) + ')' if gd_account else 'NOT CONNECTED (call request_oauth_connection provider=gdrive)'}\n"
+        f"- GitHub: {'CONNECTED (' + str(gh_account) + ')' if gh_account else 'NOT CONNECTED (call request_oauth_connection provider=git)'}\n"
+        f"- Slack: {'CONNECTED (' + str(sl_account) + ')' if sl_account else 'NOT CONNECTED (call request_oauth_connection provider=slack)'}\n"
+        f"- Notion: {'CONNECTED (' + str(nt_account) + ')' if nt_account else 'NOT CONNECTED (call request_oauth_connection provider=notion)'}\n"
+        f"- Cloud Browser: AVAILABLE (call browser_inspect_and_act for X/Twitter, LinkedIn, Feishu, or any web page)\n"
     )
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT + live_context}]

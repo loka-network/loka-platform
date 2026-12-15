@@ -30,17 +30,20 @@ def oauth_providers_status() -> dict[str, Any]:
     google = bool(_env("LOKA_GOOGLE_CLIENT_ID") and _env("LOKA_GOOGLE_CLIENT_SECRET"))
     github = bool(_env("LOKA_GITHUB_CLIENT_ID") and _env("LOKA_GITHUB_CLIENT_SECRET"))
     slack = bool(_env("LOKA_SLACK_CLIENT_ID") and _env("LOKA_SLACK_CLIENT_SECRET"))
+    notion = bool(_env("LOKA_NOTION_CLIENT_ID") and _env("LOKA_NOTION_CLIENT_SECRET"))
     return {
         "composio_configured": composio,
         "google_oauth_configured": google,
         "github_oauth_configured": github,
         "slack_oauth_configured": slack,
+        "notion_oauth_configured": notion,
         "one_click_apps": {
             "mail": composio or google,
-            "git": composio or github,
             "calendar": composio or google,
+            "gdrive": composio or google,
+            "git": composio or github,
             "slack": composio or slack,
-            "notion": composio,
+            "notion": composio or notion,
         },
     }
 
@@ -121,17 +124,22 @@ def initiate_one_click_oauth(
             "error": None,
         }
 
-    # 3. Direct Google OAuth 2.0 (Gmail read + send)
-    if scope == "mail" and _env("LOKA_GOOGLE_CLIENT_ID") and _env("LOKA_GOOGLE_CLIENT_SECRET"):
+    # 3. Direct Google OAuth 2.0 (Gmail / Google Calendar / Google Drive — shares one Google OAuth app)
+    if scope in ("mail", "calendar", "gdrive") and _env("LOKA_GOOGLE_CLIENT_ID") and _env("LOKA_GOOGLE_CLIENT_SECRET"):
+        google_scopes = {
+            "mail": "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send email profile",
+            "calendar": "https://www.googleapis.com/auth/calendar.readonly email profile",
+            "gdrive": "https://www.googleapis.com/auth/drive.readonly email profile",
+        }[scope]
         redirect_uri = f"{origin}/api/twin/v1/oauth/google/callback"
-        state = _save_state(twin_id, "mail", redirect_uri, return_to)
+        state = _save_state(twin_id, scope, redirect_uri, return_to)
         params = urllib.parse.urlencode({
             "client_id": _env("LOKA_GOOGLE_CLIENT_ID"),
             "redirect_uri": redirect_uri,
             "response_type": "code",
             "access_type": "offline",
             "prompt": "consent",
-            "scope": "https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send email profile",
+            "scope": google_scopes,
             "state": state,
         })
         return {
@@ -155,6 +163,24 @@ def initiate_one_click_oauth(
             "configured": True,
             "provider": "slack_oauth",
             "url": f"https://slack.com/oauth/v2/authorize?{params}",
+            "error": None,
+        }
+
+    # 5. Direct Notion Public OAuth 2.0
+    if scope == "notion" and _env("LOKA_NOTION_CLIENT_ID") and _env("LOKA_NOTION_CLIENT_SECRET"):
+        redirect_uri = f"{origin}/api/twin/v1/oauth/notion/callback"
+        state = _save_state(twin_id, "notion", redirect_uri, return_to)
+        params = urllib.parse.urlencode({
+            "client_id": _env("LOKA_NOTION_CLIENT_ID"),
+            "response_type": "code",
+            "owner": "user",
+            "redirect_uri": redirect_uri,
+            "state": state,
+        })
+        return {
+            "configured": True,
+            "provider": "notion_oauth",
+            "url": f"https://api.notion.com/v1/oauth/authorize?{params}",
             "error": None,
         }
 
@@ -217,10 +243,11 @@ def exchange_google_code(code: str, state: str) -> dict[str, Any]:
         ).json()
     return {
         "twin_id": st["twin_id"],
+        "scope": st.get("scope") or "mail",
         "return_to": st["return_to"],
         "access_token": access_token,
         "refresh_token": tok.get("refresh_token"),
-        "email": me.get("email") or "Gmail",
+        "email": me.get("email") or "Google",
     }
 
 
@@ -253,4 +280,34 @@ def exchange_slack_code(code: str, state: str) -> dict[str, Any]:
         "return_to": st["return_to"],
         "access_token": access_token,
         "team": team_name,
+    }
+
+
+def exchange_notion_code(code: str, state: str) -> dict[str, Any]:
+    with _LOCK:
+        st = _OAUTH_STATES.pop(state, None)
+    if st is None:
+        raise ValueError("invalid_oauth_state")
+    with httpx.Client(timeout=TIMEOUT) as client:
+        resp = client.post(
+            "https://api.notion.com/v1/oauth/token",
+            auth=(_env("LOKA_NOTION_CLIENT_ID"), _env("LOKA_NOTION_CLIENT_SECRET")),
+            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            json={
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": st["redirect_uri"],
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        access_token = str(data.get("access_token") or "")
+        if not access_token:
+            raise ValueError("notion_missing_access_token")
+        workspace = str(data.get("workspace_name") or "Notion")
+    return {
+        "twin_id": st["twin_id"],
+        "return_to": st["return_to"],
+        "access_token": access_token,
+        "workspace": workspace,
     }

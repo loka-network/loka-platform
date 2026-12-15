@@ -795,3 +795,91 @@ def gdrive_fetch(token: str) -> dict[str, Any]:
         "features": {"files": len(lines)},
         "account": f"Google Drive · {account}",
     }
+
+
+# ════════════════════════════════════ Google Calendar OAuth ═══════════════════════════════
+
+GCAL_API = "https://www.googleapis.com/calendar/v3"
+
+
+def _refresh_google_access_token(refresh_token: str) -> str | None:
+    client_id = os.environ.get("LOKA_GOOGLE_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("LOKA_GOOGLE_CLIENT_SECRET", "").strip()
+    if not (client_id and client_secret and refresh_token):
+        return None
+    try:
+        with httpx.Client(timeout=TIMEOUT) as client:
+            r = client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "refresh_token": refresh_token,
+                    "grant_type": "refresh_token",
+                },
+            )
+            if r.status_code == 200:
+                return str((r.json() or {}).get("access_token") or "") or None
+    except Exception:
+        return None
+    return None
+
+
+def gcal_fetch(access_token: str, refresh_token: str | None = None, *, account: str = "Google Calendar") -> dict[str, Any]:
+    """Read upcoming and recent events from Google Calendar API v3 (OAuth read-only)."""
+    now = datetime.now(timezone.utc)
+    time_min = (now - timedelta(days=3)).isoformat()
+    time_max = (now + timedelta(days=14)).isoformat()
+    params = {
+        "timeMin": time_min,
+        "timeMax": time_max,
+        "singleEvents": "true",
+        "orderBy": "startTime",
+        "maxResults": 30,
+    }
+    tok = access_token
+    try:
+        with httpx.Client(timeout=TIMEOUT) as client:
+            r = client.get(
+                f"{GCAL_API}/calendars/primary/events",
+                headers={"Authorization": f"Bearer {tok}"},
+                params=params,
+            )
+            if r.status_code == 401 and refresh_token:
+                new_tok = _refresh_google_access_token(refresh_token)
+                if new_tok:
+                    tok = new_tok
+                    r = client.get(
+                        f"{GCAL_API}/calendars/primary/events",
+                        headers={"Authorization": f"Bearer {tok}"},
+                        params=params,
+                    )
+            if r.status_code == 401:
+                raise ConnectError("Google Calendar token expired. Please reconnect Google Calendar.")
+            if r.status_code >= 400:
+                raise ConnectError(f"Google Calendar rejected the request (HTTP {r.status_code}).")
+            items = [e for e in ((r.json() or {}).get("items") or []) if isinstance(e, dict)]
+    except ConnectError:
+        raise
+    except httpx.HTTPError as exc:
+        raise ConnectError("Cannot fetch events from Google Calendar API.") from exc
+
+    lines: list[str] = []
+    for ev in items[:25]:
+        summary = str(ev.get("summary") or "Untitled event").strip()
+        start_obj = ev.get("start") or {}
+        when = str(start_obj.get("dateTime") or start_obj.get("date") or "")[:16].replace("T", " ")
+        loc = str(ev.get("location") or "").strip()
+        lines.append(f"- [{when}] {summary}" + (f" ({loc})" if loc else ""))
+
+    excerpt = "\n".join(lines)[:EXCERPT_CHARS] if lines else "No upcoming events in the next 14 days."
+    return {
+        "scope": "calendar",
+        "kind": "calendar",
+        "title": f"Google Calendar · {account}",
+        "meta": f"{len(lines)} events",
+        "excerpt": excerpt,
+        "state_text": f"Upcoming and recent Google Calendar events:\n{excerpt[:2000]}",
+        "features": {"events": len(lines)},
+        "account": account,
+    }

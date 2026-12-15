@@ -142,6 +142,7 @@ async def require_token(request: Request, call_next: Any) -> Any:
         "/v1/oauth/google/callback",
         "/v1/oauth/github/callback",
         "/v1/oauth/slack/callback",
+        "/v1/oauth/notion/callback",
         "/v1/outreach/x/callback",
     ) or path.startswith("/v1/browser/viewer/") or path.startswith("/v1/browser/cdp-stream/"):
         return await call_next(request)
@@ -858,13 +859,15 @@ def _fetcher(scope: str, config: dict[str, Any]) -> Callable[[], dict[str, Any]]
         return lambda: connectors.mail_fetch(config["provider"], config.get("host"),
                                              config["user"], config["password"])
     if scope == "calendar":
+        if config.get("method") == "google_oauth" and config.get("access_token"):
+            return lambda: connectors.gcal_fetch(config["access_token"], config.get("refresh_token"))
         return lambda: connectors.calendar_fetch(config["url"])
     if scope == "notion":
         return lambda: connectors.notion_fetch(config["token"])
     if scope == "slack":
         return lambda: connectors.slack_fetch(config["token"])
     if scope == "gdrive":
-        return lambda: connectors.gdrive_fetch(config["token"])
+        return lambda: connectors.gdrive_fetch(config.get("access_token") or config["token"])
     raise HTTPException(400, t("connectors.cannot_connect", scope=scope))
 
 
@@ -3928,22 +3931,58 @@ async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResp
         tok = await run_in_threadpool(composio_oauth.exchange_google_code, code, state)
     except Exception:
         return RedirectResponse(url="/twin?connect_error=mail", status_code=302)
-    connectors.hold(
-        tok["twin_id"],
-        "mail",
-        {
-            "method": "google_oauth",
-            "access_token": tok["access_token"],
-            "refresh_token": tok.get("refresh_token"),
-            "user": tok["email"],
-        },
-        tok["email"],
-    )
-    _store.set_grant(tok["twin_id"], "mail", True)
-    _note(
-        tok["twin_id"],
-        f"✅ Gmail（{tok['email']}）已一键授权连接成功！现在直接对我说「帮我看最近 7 天的未读邮件」或让我帮你起草发信即可。",
-    )
+    scope = str(tok.get("scope") or "mail")
+    if scope == "calendar":
+        connectors.hold(
+            tok["twin_id"],
+            "calendar",
+            {
+                "method": "google_oauth",
+                "access_token": tok["access_token"],
+                "refresh_token": tok.get("refresh_token"),
+                "user": tok["email"],
+            },
+            f"Google 日历 · {tok['email']}",
+        )
+        _store.set_grant(tok["twin_id"], "calendar", True)
+        _note(
+            tok["twin_id"],
+            f"✅ Google 日历（{tok['email']}）已一键授权连接成功！现在直接问我「今天有什么安排」或让我帮你做每日简报即可。",
+        )
+    elif scope == "gdrive":
+        connectors.hold(
+            tok["twin_id"],
+            "gdrive",
+            {
+                "method": "google_oauth",
+                "access_token": tok["access_token"],
+                "refresh_token": tok.get("refresh_token"),
+                "user": tok["email"],
+            },
+            f"Google Drive · {tok['email']}",
+        )
+        _store.set_grant(tok["twin_id"], "gdrive", True)
+        _note(
+            tok["twin_id"],
+            f"✅ Google Drive（{tok['email']}）已一键授权连接成功！现在直接让我读你的云端文档即可。",
+        )
+    else:
+        connectors.hold(
+            tok["twin_id"],
+            "mail",
+            {
+                "method": "google_oauth",
+                "access_token": tok["access_token"],
+                "refresh_token": tok.get("refresh_token"),
+                "user": tok["email"],
+            },
+            tok["email"],
+        )
+        _store.set_grant(tok["twin_id"], "mail", True)
+        _note(
+            tok["twin_id"],
+            f"✅ Gmail（{tok['email']}）已一键授权连接成功！现在直接对我说「帮我看最近 7 天的未读邮件」或让我帮你起草发信即可。",
+        )
     return RedirectResponse(url=tok["return_to"], status_code=302)
 
 
@@ -3965,6 +4004,28 @@ async def slack_oauth_callback(code: str = "", state: str = "") -> RedirectRespo
     _note(
         tok["twin_id"],
         f"✅ Slack（{tok['team']}）已一键授权连接成功！现在直接对我说「帮我看看最近 Slack 频道的讨论」即可。",
+    )
+    return RedirectResponse(url=tok["return_to"], status_code=302)
+
+
+@app.get("/v1/oauth/notion/callback")
+async def notion_oauth_callback(code: str = "", state: str = "") -> RedirectResponse:
+    if not code or not state:
+        return RedirectResponse(url="/twin?connect_error=notion", status_code=302)
+    try:
+        tok = await run_in_threadpool(composio_oauth.exchange_notion_code, code, state)
+    except Exception:
+        return RedirectResponse(url="/twin?connect_error=notion", status_code=302)
+    connectors.hold(
+        tok["twin_id"],
+        "notion",
+        {"method": "token", "token": tok["access_token"]},
+        f"Notion · {tok['workspace']}",
+    )
+    _store.set_grant(tok["twin_id"], "notion", True)
+    _note(
+        tok["twin_id"],
+        f"✅ Notion（{tok['workspace']}）已一键授权连接成功！现在直接对我说「帮我总结最近的 Notion 笔记」即可。",
     )
     return RedirectResponse(url=tok["return_to"], status_code=302)
 
