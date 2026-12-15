@@ -153,6 +153,23 @@ class AsyncCDPClient:
             except Exception:
                 pass
 
+    async def notify(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        """Fire-and-forget CDP command (zero RPC wait — ideal for 60fps mouse/wheel/key input)."""
+        req_id = self._next_id
+        self._next_id += 1
+        body: dict[str, Any] = {"id": req_id, "method": method}
+        if params:
+            body["params"] = params
+        if session_id:
+            body["sessionId"] = session_id
+        await self._send_frame(0x1, json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
     async def call(
         self,
         method: str,
@@ -236,7 +253,7 @@ async def stream_cdp_to_websocket(
         )
         cur_info = next((t for t in page_targets if t.get("targetId") == target_id), None)
         cur_url = str((cur_info or {}).get("url") or "")
-        if initial_url and cur_url in ("", "about:blank"):
+        if initial_url and initial_url.startswith(("http://", "https://")) and initial_url.rstrip("/") != cur_url.rstrip("/"):
             await cdp.call("Page.navigate", {"url": initial_url}, session_id=sid)
             cur_url = initial_url
 
@@ -244,7 +261,7 @@ async def stream_cdp_to_websocket(
             "Page.startScreencast",
             {
                 "format": "jpeg",
-                "quality": 58,
+                "quality": 65,
                 "maxWidth": VIEWPORT_W,
                 "maxHeight": VIEWPORT_H,
                 "everyNthFrame": 1,
@@ -281,10 +298,10 @@ async def stream_cdp_to_websocket(
 
         async def _cdp_to_client() -> None:
             while True:
-                ev = await cdp.next_event(timeout=1.2)
+                ev = await cdp.next_event(timeout=2.5)
                 if ev is None:
-                    # Keep canvas crisp even when Chrome screencast is idle (e.g. static page / QR login)
-                    if asyncio.get_running_loop().time() - last_frame_at[0] >= 1.2:
+                    # Keep canvas crisp when Chrome screencast is completely idle (e.g. static QR login)
+                    if asyncio.get_running_loop().time() - last_frame_at[0] >= 2.5:
                         await _push_snapshot()
                         last_frame_at[0] = asyncio.get_running_loop().time()
                     continue
@@ -296,9 +313,7 @@ async def stream_cdp_to_websocket(
                     frame_sid = params.get("sessionId")
                     data_b64 = params.get("data")
                     if frame_sid is not None:
-                        asyncio.create_task(
-                            cdp.call("Page.screencastFrameAck", {"sessionId": frame_sid}, session_id=sid)
-                        )
+                        await cdp.notify("Page.screencastFrameAck", {"sessionId": frame_sid}, session_id=sid)
                     if data_b64:
                         last_frame_at[0] = asyncio.get_running_loop().time()
                         await websocket.send_json({"type": "frame", "data": data_b64})
@@ -315,20 +330,19 @@ async def stream_cdp_to_websocket(
                 if kind == "resize":
                     rw = max(360, min(1920, int(msg.get("width") or VIEWPORT_W)))
                     rh = max(360, min(1440, int(msg.get("height") or VIEWPORT_H)))
-                    await cdp.call(
+                    await cdp.notify(
                         "Emulation.setDeviceMetricsOverride",
                         {"width": rw, "height": rh, "deviceScaleFactor": 1, "mobile": False},
                         session_id=sid,
                     )
-                    await cdp.call(
+                    await cdp.notify(
                         "Page.startScreencast",
-                        {"format": "jpeg", "quality": 58, "maxWidth": rw, "maxHeight": rh, "everyNthFrame": 1},
+                        {"format": "jpeg", "quality": 65, "maxWidth": rw, "maxHeight": rh, "everyNthFrame": 1},
                         session_id=sid,
                     )
-                    asyncio.create_task(_push_snapshot())
                     continue
                 if kind == "mouse":
-                    await cdp.call(
+                    await cdp.notify(
                         "Input.dispatchMouseEvent",
                         {
                             "type": msg.get("event", "mousePressed"),
@@ -340,7 +354,7 @@ async def stream_cdp_to_websocket(
                         session_id=sid,
                     )
                 elif kind == "wheel":
-                    await cdp.call(
+                    await cdp.notify(
                         "Input.dispatchMouseEvent",
                         {
                             "type": "mouseWheel",
@@ -362,24 +376,17 @@ async def stream_cdp_to_websocket(
                         params_k["text"] = str(msg["text"])
                     if msg.get("windowsVirtualKeyCode"):
                         params_k["windowsVirtualKeyCode"] = int(msg["windowsVirtualKeyCode"])
-                    await cdp.call("Input.dispatchKeyEvent", params_k, session_id=sid)
+                    await cdp.notify("Input.dispatchKeyEvent", params_k, session_id=sid)
                 elif kind == "text":
                     txt = str(msg.get("text") or "")
                     if txt:
-                        await cdp.call("Input.insertText", {"text": txt}, session_id=sid)
+                        await cdp.notify("Input.insertText", {"text": txt}, session_id=sid)
                 elif kind == "navigate":
                     u = str(msg.get("url") or "").strip()
                     if u:
-                        await cdp.call("Page.navigate", {"url": u}, session_id=sid)
+                        await cdp.notify("Page.navigate", {"url": u}, session_id=sid)
                 elif kind == "reload":
-                    await cdp.call("Page.reload", {}, session_id=sid)
-                if kind in ("mouse", "key", "text", "navigate", "reload"):
-                    if kind != "mouse" or msg.get("event") == "mouseReleased":
-                        if asyncio.get_running_loop().time() - last_frame_at[0] >= 0.25:
-                            asyncio.create_task(_push_snapshot())
-                elif kind == "wheel":
-                    if asyncio.get_running_loop().time() - last_frame_at[0] >= 0.18:
-                        asyncio.create_task(_push_snapshot())
+                    await cdp.notify("Page.reload", {}, session_id=sid)
 
         t1 = asyncio.create_task(_cdp_to_client())
         t2 = asyncio.create_task(_client_to_cdp())
@@ -839,6 +846,8 @@ def render_viewer_html(session_id: str) -> str:
         const msg = JSON.parse(ev.data);
         if (msg.type === 'frame' && msg.data) {{
           img.src = 'data:image/jpeg;base64,' + msg.data;
+        }} else if (msg.type === 'url' && msg.url) {{
+          try {{ window.parent.postMessage({{ type: 'loka-browser-url', url: msg.url }}, '*'); }} catch {{}}
         }} else if (msg.type === 'error') {{
           pill.textContent = msg.message || '连接中断';
           pill.classList.remove('hidden');
@@ -851,6 +860,12 @@ def render_viewer_html(session_id: str) -> str:
       setTimeout(() => {{ retryMs = Math.min(retryMs * 1.6, 8000); connect(); }}, retryMs);
     }};
   }}
+
+  window.addEventListener('message', (ev) => {{
+    if (ev.data && ev.data.type === 'navigate' && ev.data.url) {{
+      send({{ type: 'navigate', url: ev.data.url }});
+    }}
+  }});
 
   window.addEventListener('resize', () => {{
     clearTimeout(resizeTimer);
@@ -872,17 +887,17 @@ def render_viewer_html(session_id: str) -> str:
       send({{ type: 'mouse', event: 'mouseMoved', x: p.x, y: p.y, button: 'left', clickCount: 0 }});
     }}
   }});
-  let wheelAccX = 0, wheelAccY = 0, wheelLastPos = {{ x: 400, y: 400 }}, wheelTimer = null;
+  let wheelAccX = 0, wheelAccY = 0, wheelLastPos = {{ x: 400, y: 400 }}, wheelRaf = 0;
   cv.addEventListener('wheel', (e) => {{
     e.preventDefault();
     wheelLastPos = coords(e);
     wheelAccX += e.deltaX;
     wheelAccY += e.deltaY;
-    if (!wheelTimer) {{
-      wheelTimer = setTimeout(() => {{
+    if (!wheelRaf) {{
+      wheelRaf = requestAnimationFrame(() => {{
         send({{ type: 'wheel', x: wheelLastPos.x, y: wheelLastPos.y, deltaX: Math.round(wheelAccX), deltaY: Math.round(wheelAccY) }});
-        wheelAccX = 0; wheelAccY = 0; wheelTimer = null;
-      }}, 45);
+        wheelAccX = 0; wheelAccY = 0; wheelRaf = 0;
+      }});
     }}
   }}, {{ passive: false }});
 
