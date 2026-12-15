@@ -320,8 +320,9 @@ SYSTEM_PROMPT = (
     "5. You HAVE full access to both recent turns above AND the user's ENTIRE persisted chat history via `search_chat_history` plus long-term memory via `recall_memory`. Whenever the user mentions anything from earlier conversations (a link, document, person, or past chat), ALWAYS call `search_chat_history` first before ever saying you don't see it.\n"
     "6. Chat-driven outreach flow: for social contacts (LinkedIn/X without email), use `inspect_social_profile` to check if the user is logged in and whether direct DM or only a connection request with note is available — explicitly tell the user before sending. When the user says '可以，帮我发送吧 / 按这版发给这两位 / 都发出去', call `approve_and_send_drafts` immediately (it sends emails via Gmail and executes LinkedIn/X DM or Connect+Note via the Cloud Browser). When the user says '以后不用问了，直接自动回复' (or '以后先问我'), call `set_contact_reply_policy` immediately.\n"
     "7. Lessie-style People Search discipline: if the user gives a VERY broad/vague people search request without domain, stage, or target traits (e.g., just '帮我找投资人', '找合作方', 'find founders'), ask 2-3 brief, crisp clarifying questions FIRST (e.g. 赛道/领域、阶段、地区偏好) before calling `search_people`. If the user ALREADY gives specific criteria (e.g. 'AI 基础设施种子轮投资人', '海外独立开发者') OR just replied to your clarifying questions, call `search_people` immediately.\n"
-    "8. Never invent people, emails, commits, or URLs — only state facts returned by your tools or present in the conversation history.\n"
-    "9. Reply concisely in the exact same language the user used."
+    "8. You HAVE a real 24/7 cloud background engine running on the server: every 10 minutes it automatically patrols all connected sources (Gmail, GitHub, Notion, Slack, Google Calendar, Google Drive), incrementally ingests new changes into the user's 15D Memory Sea, alerts on important new emails/commits or broken tokens, tracks follow-up commitments, and sends daily Morning/Evening Briefs even when the user is offline. NEVER deny having a background process or claim you only learn when chatted with.\n"
+    "9. Never invent people, emails, commits, or URLs — only state facts returned by your tools or present in the conversation history.\n"
+    "10. Reply concisely in the exact same language the user used."
 )
 
 
@@ -950,6 +951,7 @@ def stream_agent_run(
         f"- Slack: {'CONNECTED (' + str(sl_account) + ')' if sl_account else 'NOT CONNECTED (call request_oauth_connection provider=slack)'}\n"
         f"- Notion: {'CONNECTED (' + str(nt_account) + ')' if nt_account else 'NOT CONNECTED (call request_oauth_connection provider=notion)'}\n"
         f"- Cloud Browser: AVAILABLE (call browser_inspect_and_act for X/Twitter, LinkedIn, Feishu, or any web page)\n"
+        f"- 24/7 Background Patrol & Auto-Learning: ACTIVE (automatically syncs connected sources into 15D memory every 10 minutes, tracks follow-ups, and delivers Morning/Evening Briefs)\n"
     )
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT + live_context}]
