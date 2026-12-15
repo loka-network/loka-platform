@@ -99,7 +99,14 @@ def list_and_read_gmail(
         twin_id=twin_id,
         connectors_mod=connectors_mod,
     )
-    resp.raise_for_status()
+    if resp.status_code >= 400:
+        detail = ""
+        try:
+            err = (resp.json() or {}).get("error") or {}
+            detail = str(err.get("message") or err.get("status") or "").strip()
+        except Exception:
+            detail = resp.text[:200].strip()
+        raise RuntimeError(f"Gmail HTTP {resp.status_code}: {detail or resp.reason_phrase}")
     ids = [m["id"] for m in (resp.json().get("messages") or []) if m.get("id")]
     out: list[dict[str, Any]] = []
     for mid in ids[:max_results]:

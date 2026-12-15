@@ -657,7 +657,13 @@ def _execute_tool(
                 )
                 return {"connected": True, "provider": "google_oauth", "count": len(msgs), "emails": msgs}, None, "done"
             except Exception as exc:
-                return {"connected": True, "error": str(exc)[:220]}, None, "done"
+                err_txt = str(exc)[:300]
+                return {
+                    "connected": True,
+                    "error": err_txt,
+                    "action": {"type": "oauth", "scope": "mail", "labelZh": "重新一键授权 Gmail", "labelEn": "Reconnect Gmail"},
+                    "hint": "State the exact error message above clearly. A 1-click Reconnect Gmail button is already attached below your reply.",
+                }, None, "done"
         if connectors_mod is not None and imap_config.get("user") and imap_config.get("password"):
             try:
                 doc = connectors_mod.mail_fetch(
@@ -686,7 +692,12 @@ def _execute_tool(
             doc = connectors_mod.github_fetch(tok)
             return {"connected": True, "account": gh.get("account"), "excerpt": str(doc.get("excerpt") or "")[:2000]}, None, "done"
         except Exception as exc:
-            return {"connected": True, "error": str(exc)[:220]}, None, "done"
+            return {
+                "connected": True,
+                "error": str(exc)[:240],
+                "action": {"type": "oauth", "scope": "git", "labelZh": "重新一键授权 GitHub", "labelEn": "Reconnect GitHub"},
+                "hint": "GitHub token failed or expired. Tell the user concisely and point them to the Reconnect GitHub button already attached below your reply.",
+            }, None, "done"
 
     if name == "read_slack":
         if connectors_mod is None:
@@ -703,7 +714,11 @@ def _execute_tool(
             doc = connectors_mod.slack_fetch(tok)
             return {"connected": True, "account": sl.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
         except Exception as exc:
-            return {"connected": True, "error": str(exc)[:220]}, None, "done"
+            return {
+                "connected": True,
+                "error": str(exc)[:240],
+                "action": {"type": "oauth", "scope": "slack", "labelZh": "重新一键授权 Slack", "labelEn": "Reconnect Slack"},
+            }, None, "done"
 
     if name == "read_calendar":
         if connectors_mod is None:
@@ -723,7 +738,11 @@ def _execute_tool(
                 doc = connectors_mod.calendar_fetch(cfg["url"])
             return {"connected": True, "account": cal.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
         except Exception as exc:
-            return {"connected": True, "error": str(exc)[:220]}, None, "done"
+            return {
+                "connected": True,
+                "error": str(exc)[:240],
+                "action": {"type": "oauth", "scope": "calendar", "labelZh": "重新一键授权 Google 日历", "labelEn": "Reconnect Google Calendar"},
+            }, None, "done"
 
     if name == "read_gdrive":
         if connectors_mod is None:
@@ -741,7 +760,11 @@ def _execute_tool(
             doc = connectors_mod.gdrive_fetch(tok)
             return {"connected": True, "account": gd.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
         except Exception as exc:
-            return {"connected": True, "error": str(exc)[:220]}, None, "done"
+            return {
+                "connected": True,
+                "error": str(exc)[:240],
+                "action": {"type": "oauth", "scope": "gdrive", "labelZh": "重新一键授权 Google Drive", "labelEn": "Reconnect Google Drive"},
+            }, None, "done"
 
     if name == "read_notion":
         if connectors_mod is None:
@@ -758,7 +781,11 @@ def _execute_tool(
             doc = connectors_mod.notion_fetch(tok)
             return {"connected": True, "account": nt.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
         except Exception as exc:
-            return {"connected": True, "error": str(exc)[:220]}, None, "done"
+            return {
+                "connected": True,
+                "error": str(exc)[:240],
+                "action": {"type": "oauth", "scope": "notion", "labelZh": "重新一键授权 Notion", "labelEn": "Reconnect Notion"},
+            }, None, "done"
 
     if name == "request_oauth_connection":
         provider = str(args.get("provider") or "mail").strip().lower()

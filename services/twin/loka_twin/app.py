@@ -3901,6 +3901,76 @@ async def start_one_click_oauth(twin_id: str, scope: str, body: OneClickOAuthBod
     return await run_in_threadpool(composio_oauth.initiate_one_click_oauth, twin_id, scope, public_origin=origin)
 
 
+def _spawn_oauth_auto_learn(twin_id: str, scope: str, label: str) -> None:
+    """Immediately read & learn from a newly OAuth-connected source in the background.
+
+    - On success: ingests real content into 15D Memory Sea and proactively reports what was learned.
+    - On failure (e.g. 403 Gmail API disabled / 401 expired token): proactively alerts the user
+      with the exact provider error right away instead of staying silent until asked.
+    """
+    def _worker() -> None:
+        try:
+            held = connectors.held(twin_id, scope)
+            cfg = (held or {}).get("config") or {}
+            if not cfg:
+                return
+            summary = ""
+            ingest_text = ""
+            if scope == "mail" and cfg.get("method") == "google_oauth":
+                from . import gmail_oauth
+                msgs = gmail_oauth.list_and_read_gmail(
+                    cfg, query="newer_than:14d", max_results=10, twin_id=twin_id, connectors_mod=connectors
+                )
+                connectors.mark_synced(twin_id, scope, len(msgs))
+                lines = [f"- {m.get('from', '')}: {m.get('subject', '')} ({m.get('snippet', '')[:100]})" for m in msgs[:8]]
+                ingest_text = f"Recent Gmail emails ({label}):\n" + "\n".join(lines)
+                summary = f"已自动读取并学习了你的 **{label}**（最近 14 天共 {len(msgs)} 封邮件），后续会自动跟进新邮件动态。"
+            elif scope == "calendar" and cfg.get("method") == "google_oauth":
+                doc = connectors.gcal_fetch(cfg["access_token"], cfg.get("refresh_token"), account=label)
+                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("events") or 0))
+                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '近期日程')}），每日简报将自动包含你的日程。"
+            elif scope == "gdrive":
+                doc = connectors.gdrive_fetch(cfg.get("access_token") or cfg.get("token") or "")
+                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("files") or 0))
+                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '云端文档')}）。"
+            elif scope == "git":
+                doc = connectors.github_fetch(cfg["token"])
+                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("repos") or 0))
+                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '最近仓库与提交')}），后续会自动追踪代码进展。"
+            elif scope == "slack":
+                doc = connectors.slack_fetch(cfg["token"])
+                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("messages") or 0))
+                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '频道讨论')}）。"
+            elif scope == "notion":
+                doc = connectors.notion_fetch(cfg["token"])
+                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("pages") or 0))
+                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '最近笔记')}）。"
+
+            if ingest_text:
+                try:
+                    _memory.ingest(twin_id, ingest_text[:3500], role="context")
+                except Exception:
+                    pass
+            if summary:
+                _note(twin_id, f"🧠 {summary}")
+        except Exception as exc:
+            err = str(exc)[:260]
+            hint = ""
+            if scope == "mail" and "403" in err:
+                hint = "\n\n常见原因：① Google Cloud Console 的「API 和服务 → 库」里还没点启用 **Gmail API**；② 授权弹窗里漏勾选了 Gmail 读取权限。"
+            _note(
+                twin_id,
+                f"⚠️ **{label}** 刚完成授权，但我首次自动读取失败了：`{err}`{hint}\n处理完后在「设置」里点一下重新授权，我会立刻自动重读。",
+            )
+
+    threading.Thread(target=_worker, name=f"oauth-learn-{scope}", daemon=True).start()
+
+
 @app.get("/v1/oauth/github/callback")
 async def github_oauth_callback(code: str = "", state: str = "") -> RedirectResponse:
     if not code or not state:
@@ -3916,10 +3986,7 @@ async def github_oauth_callback(code: str = "", state: str = "") -> RedirectResp
         f"GitHub · {tok['login']}",
     )
     _store.set_grant(tok["twin_id"], "git", True)
-    _note(
-        tok["twin_id"],
-        f"✅ GitHub（{tok['login']}）已一键授权连接成功！现在直接对我说「帮我看看最近 GitHub 仓库和提交进展」即可。",
-    )
+    _spawn_oauth_auto_learn(tok["twin_id"], "git", f"GitHub（{tok['login']}）")
     return RedirectResponse(url=tok["return_to"], status_code=302)
 
 
@@ -3945,10 +4012,7 @@ async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResp
             f"Google 日历 · {tok['email']}",
         )
         _store.set_grant(tok["twin_id"], "calendar", True)
-        _note(
-            tok["twin_id"],
-            f"✅ Google 日历（{tok['email']}）已一键授权连接成功！现在直接问我「今天有什么安排」或让我帮你做每日简报即可。",
-        )
+        _spawn_oauth_auto_learn(tok["twin_id"], "calendar", f"Google 日历（{tok['email']}）")
     elif scope == "gdrive":
         connectors.hold(
             tok["twin_id"],
@@ -3962,10 +4026,7 @@ async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResp
             f"Google Drive · {tok['email']}",
         )
         _store.set_grant(tok["twin_id"], "gdrive", True)
-        _note(
-            tok["twin_id"],
-            f"✅ Google Drive（{tok['email']}）已一键授权连接成功！现在直接让我读你的云端文档即可。",
-        )
+        _spawn_oauth_auto_learn(tok["twin_id"], "gdrive", f"Google Drive（{tok['email']}）")
     else:
         connectors.hold(
             tok["twin_id"],
@@ -3979,10 +4040,7 @@ async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResp
             tok["email"],
         )
         _store.set_grant(tok["twin_id"], "mail", True)
-        _note(
-            tok["twin_id"],
-            f"✅ Gmail（{tok['email']}）已一键授权连接成功！现在直接对我说「帮我看最近 7 天的未读邮件」或让我帮你起草发信即可。",
-        )
+        _spawn_oauth_auto_learn(tok["twin_id"], "mail", f"Gmail（{tok['email']}）")
     return RedirectResponse(url=tok["return_to"], status_code=302)
 
 
@@ -4001,10 +4059,7 @@ async def slack_oauth_callback(code: str = "", state: str = "") -> RedirectRespo
         f"Slack · {tok['team']}",
     )
     _store.set_grant(tok["twin_id"], "slack", True)
-    _note(
-        tok["twin_id"],
-        f"✅ Slack（{tok['team']}）已一键授权连接成功！现在直接对我说「帮我看看最近 Slack 频道的讨论」即可。",
-    )
+    _spawn_oauth_auto_learn(tok["twin_id"], "slack", f"Slack（{tok['team']}）")
     return RedirectResponse(url=tok["return_to"], status_code=302)
 
 
@@ -4023,10 +4078,7 @@ async def notion_oauth_callback(code: str = "", state: str = "") -> RedirectResp
         f"Notion · {tok['workspace']}",
     )
     _store.set_grant(tok["twin_id"], "notion", True)
-    _note(
-        tok["twin_id"],
-        f"✅ Notion（{tok['workspace']}）已一键授权连接成功！现在直接对我说「帮我总结最近的 Notion 笔记」即可。",
-    )
+    _spawn_oauth_auto_learn(tok["twin_id"], "notion", f"Notion（{tok['workspace']}）")
     return RedirectResponse(url=tok["return_to"], status_code=302)
 
 
