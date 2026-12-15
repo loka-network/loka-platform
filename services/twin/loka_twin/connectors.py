@@ -200,6 +200,25 @@ def drop(twin_id: str, scope: str) -> None:
             pass
 
 
+def list_connected_pairs() -> list[tuple[str, str]]:
+    """Return all (twin_id, scope) pairs across both in-memory cache and Postgres."""
+    pairs: set[tuple[str, str]] = set(_held.keys())
+    if _pool is not None:
+        try:
+            with _pool.connection() as conn:
+                rows = conn.execute(
+                    "SELECT twin_id, scope FROM twin_connector_credentials"
+                ).fetchall()
+            for r in rows:
+                tid = r["twin_id"] if isinstance(r, dict) else r[0]
+                sc = r["scope"] if isinstance(r, dict) else r[1]
+                if tid and sc:
+                    pairs.add((str(tid), str(sc)))
+        except Exception:
+            pass
+    return sorted(pairs)
+
+
 def status(twin_id: str, scope: str) -> dict[str, Any] | None:
     """What the screen may show about a connection: never the credential itself."""
     h = held(twin_id, scope)

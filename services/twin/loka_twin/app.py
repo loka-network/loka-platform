@@ -3654,15 +3654,19 @@ async def _start_people_scheduler() -> None:
             except Exception:
                 pass
 
-            # 4. Today-AI Silent Patrol (every 10 minutes: Gmail new emails / contact replies + GitHub commits/PRs)
+            # 4. Today-AI Continuous Auto-Learn & Silent Patrol (every 10 minutes across ALL connected sources)
             if tick_count % 10 == 1:
                 try:
+                    connected_pairs = await run_in_threadpool(connectors.list_connected_pairs)
                     patrol_twins: set[str] = {
                         st["twin_id"]
                         for st in await run_in_threadpool(_proactive_store.list_all_settings)
                     }
-                    for (tid_key, _scope) in list(connectors._held.keys()):
+                    by_twin_scopes: dict[str, list[str]] = {}
+                    for tid_key, sc_key in connected_pairs:
                         patrol_twins.add(tid_key)
+                        by_twin_scopes.setdefault(tid_key, []).append(sc_key)
+
                     for tid in patrol_twins:
                         twin_rec = await run_in_threadpool(_store.get_twin, tid)
                         if not twin_rec:
@@ -3700,6 +3704,15 @@ async def _start_people_scheduler() -> None:
                                     },
                                     daemon=True,
                                 ).start()
+
+                        # Continuous learning + proactive failure alerting for all connected sources
+                        for sc in by_twin_scopes.get(tid, []):
+                            await run_in_threadpool(
+                                _patrol_and_learn_source,
+                                tid,
+                                sc,
+                                twin_rec,
+                            )
                 except Exception:
                     pass
 
@@ -3901,72 +3914,92 @@ async def start_one_click_oauth(twin_id: str, scope: str, body: OneClickOAuthBod
     return await run_in_threadpool(composio_oauth.initiate_one_click_oauth, twin_id, scope, public_origin=origin)
 
 
-def _spawn_oauth_auto_learn(twin_id: str, scope: str, label: str) -> None:
-    """Immediately read & learn from a newly OAuth-connected source in the background.
+_SOURCE_LEARN_HASH: dict[tuple[str, str], str] = {}
+_SOURCE_ERR_ALERTED: dict[tuple[str, str], str] = {}
 
-    - On success: ingests real content into 15D Memory Sea and proactively reports what was learned.
-    - On failure (e.g. 403 Gmail API disabled / 401 expired token): proactively alerts the user
-      with the exact provider error right away instead of staying silent until asked.
-    """
-    def _worker() -> None:
-        try:
-            held = connectors.held(twin_id, scope)
-            cfg = (held or {}).get("config") or {}
-            if not cfg:
-                return
-            summary = ""
-            ingest_text = ""
-            if scope == "mail" and cfg.get("method") == "google_oauth":
-                from . import gmail_oauth
-                msgs = gmail_oauth.list_and_read_gmail(
-                    cfg, query="newer_than:14d", max_results=10, twin_id=twin_id, connectors_mod=connectors
-                )
-                connectors.mark_synced(twin_id, scope, len(msgs))
-                lines = [f"- {m.get('from', '')}: {m.get('subject', '')} ({m.get('snippet', '')[:100]})" for m in msgs[:8]]
-                ingest_text = f"Recent Gmail emails ({label}):\n" + "\n".join(lines)
-                summary = f"已自动读取并学习了你的 **{label}**（最近 14 天共 {len(msgs)} 封邮件），后续会自动跟进新邮件动态。"
-            elif scope == "calendar" and cfg.get("method") == "google_oauth":
-                doc = connectors.gcal_fetch(cfg["access_token"], cfg.get("refresh_token"), account=label)
-                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("events") or 0))
-                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
-                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '近期日程')}），每日简报将自动包含你的日程。"
-            elif scope == "gdrive":
-                doc = connectors.gdrive_fetch(cfg.get("access_token") or cfg.get("token") or "")
-                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("files") or 0))
-                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
-                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '云端文档')}）。"
-            elif scope == "git":
-                doc = connectors.github_fetch(cfg["token"])
-                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("repos") or 0))
-                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
-                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '最近仓库与提交')}），后续会自动追踪代码进展。"
-            elif scope == "slack":
-                doc = connectors.slack_fetch(cfg["token"])
-                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("messages") or 0))
-                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
-                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '频道讨论')}）。"
-            elif scope == "notion":
-                doc = connectors.notion_fetch(cfg["token"])
-                connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("pages") or 0))
-                ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
-                summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '最近笔记')}）。"
 
-            if ingest_text:
-                try:
-                    _memory.ingest(twin_id, ingest_text[:3500], role="context")
-                except Exception:
-                    pass
-            if summary:
-                _note(twin_id, f"🧠 {summary}")
-        except Exception as exc:
-            err = str(exc)[:260]
-            hint = ""
-            if scope == "mail" and "403" in err:
-                hint = "\n\n常见原因：① Google Cloud Console 的「API 和服务 → 库」里还没点启用 **Gmail API**；② 授权弹窗里漏勾选了 Gmail 读取权限。"
-            _note(
-                twin_id,
-                f"⚠️ **{label}** 刚完成授权，但我首次自动读取失败了：`{err}`{hint}\n处理完后在「设置」里点一下重新授权，我会立刻自动重读。",
+def _patrol_and_learn_source(twin_id: str, scope: str, twin_rec: dict[str, Any], *, announce_success: bool = False) -> None:
+    """Fetch a connected source, incrementally ingest new content into 15D memory, and proactively alert on auth/API errors."""
+    import hashlib
+
+    held = connectors.held(twin_id, scope)
+    cfg = (held or {}).get("config") or {}
+    if not cfg:
+        return
+    label = str((held or {}).get("account") or scope)
+    try:
+        summary = ""
+        ingest_text = ""
+        if scope == "mail" and cfg.get("method") == "google_oauth":
+            from . import gmail_oauth
+            msgs = gmail_oauth.list_and_read_gmail(
+                cfg, query="newer_than:14d", max_results=10, twin_id=twin_id, connectors_mod=connectors
             )
+            connectors.mark_synced(twin_id, scope, len(msgs))
+            lines = [f"- {m.get('from', '')}: {m.get('subject', '')} ({m.get('snippet', '')[:100]})" for m in msgs[:8]]
+            ingest_text = f"Recent Gmail emails ({label}):\n" + "\n".join(lines)
+            summary = f"已自动读取并学习了你的 **Gmail（{label}）**（最近 14 天共 {len(msgs)} 封邮件），后续会自动跟进新邮件动态。"
+        elif scope == "calendar" and cfg.get("method") == "google_oauth":
+            doc = connectors.gcal_fetch(cfg["access_token"], cfg.get("refresh_token"), account=label)
+            connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("events") or 0))
+            ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+            summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '近期日程')}），每日简报将自动包含你的日程。"
+        elif scope == "gdrive":
+            doc = connectors.gdrive_fetch(cfg.get("access_token") or cfg.get("token") or "")
+            connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("files") or 0))
+            ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+            summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '云端文档')}）。"
+        elif scope == "git":
+            doc = connectors.github_fetch(cfg["token"])
+            connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("repos") or 0))
+            ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+            summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '最近仓库与提交')}），后续会自动追踪代码进展。"
+        elif scope == "slack":
+            doc = connectors.slack_fetch(cfg["token"])
+            connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("messages") or 0))
+            ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+            summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '频道讨论')}）。"
+        elif scope == "notion":
+            doc = connectors.notion_fetch(cfg["token"])
+            connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("pages") or 0))
+            ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
+            summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '最近笔记')}）。"
+        else:
+            return
+
+        _SOURCE_ERR_ALERTED.pop((twin_id, scope), None)
+        if ingest_text:
+            digest = hashlib.sha256(ingest_text[:3500].encode("utf-8", errors="ignore")).hexdigest()[:16]
+            if _SOURCE_LEARN_HASH.get((twin_id, scope)) != digest:
+                _SOURCE_LEARN_HASH[(twin_id, scope)] = digest
+                _remember_safely(
+                    _memory.ingest,
+                    twin_id,
+                    ingest_text[:3500],
+                    owner_name=twin_rec.get("display_name"),
+                    zone=twin_rec.get("timezone"),
+                )
+        if announce_success and summary:
+            _note(twin_id, f"🧠 {summary}")
+    except Exception as exc:
+        err = str(exc)[:260]
+        if not announce_success and _SOURCE_ERR_ALERTED.get((twin_id, scope)) == err:
+            return
+        _SOURCE_ERR_ALERTED[(twin_id, scope)] = err
+        hint = ""
+        if scope == "mail" and "403" in err:
+            hint = "\n\n常见原因：① Google Cloud Console 的「API 和服务 → 库」里还没点启用 **Gmail API**；② 授权弹窗里漏勾选了 Gmail 读取权限。"
+        _note(
+            twin_id,
+            f"⚠️ **{label}** 自动读取失败：`{err}`{hint}\n处理完后在「设置」里点一下重新授权，我会立刻自动重读并持续学习。",
+        )
+
+
+def _spawn_oauth_auto_learn(twin_id: str, scope: str, label: str) -> None:
+    """Immediately read & learn from a newly OAuth-connected source in the background."""
+    def _worker() -> None:
+        twin_rec = _store.get_twin(twin_id) or {}
+        _patrol_and_learn_source(twin_id, scope, twin_rec, announce_success=True)
 
     threading.Thread(target=_worker, name=f"oauth-learn-{scope}", daemon=True).start()
 
