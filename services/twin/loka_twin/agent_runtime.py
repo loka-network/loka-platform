@@ -1180,13 +1180,30 @@ def stream_agent_run(
             "actions": inline_actions,
         })
         yield _sse("done", {"ok": True})
-    except Exception:
-        # Seamless fallback if upstream LLM rejects tools or times out
-        yield from _fallback_pipeline(
-            twin_id,
-            clean,
-            is_zh,
-            people_store=people_store,
-            memory_recall_fn=memory_recall_fn,
-            imap_config=imap_config,
-        )
+    except Exception as exc:
+        err_detail = str(exc)[:260]
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+            code = exc.response.status_code
+            try:
+                body = exc.response.json()
+                msg = (body.get("error") or {}).get("message") or body.get("message") or exc.response.text[:180]
+            except Exception:
+                msg = exc.response.text[:180]
+            if code == 402:
+                err_detail = f"HTTP 402（大模型 API 余额不足：{msg}）" if is_zh else f"HTTP 402 (Insufficient LLM API balance: {msg})"
+            elif code == 401:
+                err_detail = f"HTTP 401（大模型 API Key 无效：{msg}）" if is_zh else f"HTTP 401 (Invalid LLM API key: {msg})"
+            elif code == 429:
+                err_detail = f"HTTP 429（大模型请求限流：{msg}）" if is_zh else f"HTTP 429 (LLM rate limited: {msg})"
+            else:
+                err_detail = f"HTTP {code}: {msg}"
+        yield _sse("answer", {
+            "text": (
+                f"⚠️ 大模型调用失败：{err_detail}\n请检查服务器 `infra/twin.env` 里的模型余额、Key 或模型名配置。"
+                if is_zh
+                else f"⚠️ LLM request failed: {err_detail}"
+            ),
+            "steps_count": steps_done,
+            "actions": inline_actions,
+        })
+        yield _sse("done", {"ok": False})
