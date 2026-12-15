@@ -78,3 +78,11 @@ def test_noise_email_filter() -> None:
     pe = _load("proactive_engine.py", "loka_twin_proactive_engine_test3")
     assert pe._is_noise_email("no-reply@github.com", "Security alert") is True
     assert pe._is_noise_email("Alice <alice@sequoia.com>", "Re: Seed round intro") is False
+
+
+def test_cdp_viewer_html_render() -> None:
+    cv = _load("cdp_viewer.py", "loka_twin_cdp_viewer_test")
+    html = cv.render_viewer_html("sess_abc123")
+    assert "<canvas" in html
+    assert "cdp-stream" in html
+    assert "sess_abc123" in html

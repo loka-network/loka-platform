@@ -43,7 +43,15 @@ def _env(name: str) -> str:
 def browser_provider_status() -> dict[str, Any]:
     bb_ready = bool(_env("LOKA_BROWSERBASE_API_KEY") and _env("LOKA_BROWSERBASE_PROJECT_ID"))
     steel_ready = bool(_env("LOKA_STEEL_URL"))
-    active = "browserbase" if bb_ready else ("steel" if steel_ready else "preview")
+    forced = _env("LOKA_BROWSER_PROVIDER").lower()
+    if forced == "browserbase" and bb_ready:
+        active = "browserbase"
+    elif steel_ready:
+        active = "steel"
+    elif bb_ready:
+        active = "browserbase"
+    else:
+        active = "preview"
     return {
         "active_provider": active,
         "browserbase_configured": bb_ready,

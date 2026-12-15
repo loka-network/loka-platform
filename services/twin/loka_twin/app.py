@@ -51,6 +51,7 @@ from . import profile as profiling
 from .observers import git_observer
 from . import connectors
 from . import agent_runtime
+from . import cdp_viewer
 from . import cloud_browser
 from . import composio_oauth
 from . import outreach_mail
@@ -141,7 +142,7 @@ async def require_token(request: Request, call_next: Any) -> Any:
         "/v1/oauth/google/callback",
         "/v1/oauth/github/callback",
         "/v1/outreach/x/callback",
-    ) or path.startswith("/v1/browser/viewer/"):
+    ) or path.startswith("/v1/browser/viewer/") or path.startswith("/v1/browser/cdp-stream/"):
         return await call_next(request)
     # External platforms (e.g. Loka Round Exchange) may push webhook events with a shared secret.
     webhook_secret = os.getenv("LOKA_WEBHOOK_SECRET")
@@ -3819,23 +3820,30 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
 
 @app.get("/v1/browser/viewer/{session_id}")
 async def proxy_steel_viewer(session_id: str) -> Any:
-    """Serve Steel's interactive debug viewer with the exact session_id wired into its cast WebSocket URL."""
+    """Serve our 100% free self-hosted HTML5 Canvas interactive CDP viewer (bypasses Steel's buggy cast player)."""
     from fastapi.responses import HTMLResponse
-    import httpx
 
-    steel_base = (os.getenv("LOKA_STEEL_URL") or "http://steel:3000").strip().rstrip("/")
     clean_sid = re.sub(r"[^a-zA-Z0-9_-]", "", session_id)
     if not clean_sid:
         raise HTTPException(400, "invalid session id")
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{steel_base}/v1/sessions/debug", params={"interactive": "true"})
-            resp.raise_for_status()
-            html = resp.text
-    except Exception as exc:
-        raise HTTPException(502, f"steel viewer unreachable: {exc}")
-    html = html.replace("/v1/sessions/cast", f"/v1/sessions/{clean_sid}/cast")
-    return HTMLResponse(content=html, status_code=200)
+    return HTMLResponse(content=cdp_viewer.render_viewer_html(clean_sid), status_code=200)
+
+
+@app.websocket("/v1/browser/cdp-stream/{session_id}")
+async def browser_cdp_stream(websocket: WebSocket, session_id: str) -> None:
+    """Native Chrome CDP WebSocket bridge: streams live JPEG frames and forwards mouse/keyboard/IME input."""
+    steel_base = (os.getenv("LOKA_STEEL_URL") or "http://steel:3000").strip().rstrip("/")
+    cdp_ws_url = steel_base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/"
+    initial_url = ""
+    for sess in list(cloud_browser._SESSIONS.values()):
+        if str(sess.get("session_id") or "") == session_id:
+            initial_url = str(sess.get("current_url") or "")
+            break
+    await cdp_viewer.stream_cdp_to_websocket(
+        websocket,
+        cdp_ws_url=cdp_ws_url,
+        initial_url=initial_url,
+    )
 
 
 @app.get("/v1/twins/{twin_id}/browser/session")
