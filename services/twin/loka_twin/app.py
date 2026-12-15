@@ -4069,11 +4069,19 @@ async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResp
                 "access_token": tok["access_token"],
                 "refresh_token": tok.get("refresh_token"),
                 "user": tok["email"],
+                "granted_scopes": tok.get("granted_scopes", ""),
             },
             tok["email"],
         )
         _store.set_grant(tok["twin_id"], "mail", True)
-        _spawn_oauth_auto_learn(tok["twin_id"], "mail", f"Gmail（{tok['email']}）")
+        granted = str(tok.get("granted_scopes") or "")
+        if granted and "gmail" not in granted:
+            _note(
+                tok["twin_id"],
+                f"⚠️ Gmail（{tok['email']}）回调完成了，但 Google 授权页里**没有勾选读取邮件权限**（实际授予的权限里不含 `gmail.readonly`），所以会出现 403。请在「设置」里再点一次 Gmail 重新授权，并在 Google 弹窗里把**「查看您的电子邮件」勾选框打上勾**。",
+            )
+        else:
+            _spawn_oauth_auto_learn(tok["twin_id"], "mail", f"Gmail（{tok['email']}）")
     return RedirectResponse(url=tok["return_to"], status_code=302)
 
 

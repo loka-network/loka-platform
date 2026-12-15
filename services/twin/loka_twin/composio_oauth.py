@@ -138,6 +138,7 @@ def initiate_one_click_oauth(
             "redirect_uri": redirect_uri,
             "response_type": "code",
             "access_type": "offline",
+            "include_granted_scopes": "true",
             "prompt": "consent",
             "scope": google_scopes,
             "state": state,
@@ -244,6 +245,7 @@ def exchange_google_code(code: str, state: str) -> dict[str, Any]:
     return {
         "twin_id": st["twin_id"],
         "scope": st.get("scope") or "mail",
+        "granted_scopes": str(tok.get("scope") or ""),
         "return_to": st["return_to"],
         "access_token": access_token,
         "refresh_token": tok.get("refresh_token"),

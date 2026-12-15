@@ -693,7 +693,7 @@ def slack_check(token: str) -> str:
 
 
 def slack_fetch(token: str) -> dict[str, Any]:
-    """Read recent messages from Slack channels the read-only token has been invited to."""
+    """Read recent messages from Slack channels & DMs that the authorized user/bot is a member of."""
     account = slack_check(token)
     headers = {"Authorization": f"Bearer {token}"}
     lines: list[str] = []
@@ -701,20 +701,29 @@ def slack_fetch(token: str) -> dict[str, Any]:
     msg_count = 0
     try:
         with httpx.Client(timeout=TIMEOUT, headers=headers) as client:
+            # Prefer users.conversations so User Tokens (xoxp-) return channels & DMs the user is actually in
             cr = client.get(
-                f"{SLACK_API}/conversations.list",
-                params={"limit": 12, "exclude_archived": "true", "types": "public_channel,private_channel"},
+                f"{SLACK_API}/users.conversations",
+                params={"limit": 20, "exclude_archived": "true", "types": "public_channel,private_channel,im"},
             )
             cdata = cr.json() if cr.content else {}
             if not cdata.get("ok"):
+                cr = client.get(
+                    f"{SLACK_API}/conversations.list",
+                    params={"limit": 20, "exclude_archived": "true", "types": "public_channel,private_channel,im"},
+                )
+                cdata = cr.json() if cr.content else {}
+            if not cdata.get("ok"):
                 raise ConnectError(f"Slack channel list failed: {cdata.get('error') or 'missing channels:read scope'}")
-            channels = [c for c in (cdata.get("channels") or []) if isinstance(c, dict)][:8]
+            raw_channels = [c for c in (cdata.get("channels") or []) if isinstance(c, dict)]
+            # Put channels the user is a member of (or DMs) first
+            channels = sorted(raw_channels, key=lambda c: (0 if (c.get("is_member") or c.get("is_im")) else 1))[:12]
             for ch in channels:
                 cid = ch.get("id")
-                cname = ch.get("name") or cid
+                cname = ch.get("name") or ("DM" if ch.get("is_im") else cid)
                 if not cid:
                     continue
-                hr = client.get(f"{SLACK_API}/conversations.history", params={"channel": cid, "limit": 8})
+                hr = client.get(f"{SLACK_API}/conversations.history", params={"channel": cid, "limit": 10})
                 hdata = hr.json() if hr.content else {}
                 if not hdata.get("ok"):
                     continue
@@ -724,16 +733,16 @@ def slack_fetch(token: str) -> dict[str, Any]:
                     continue
                 chan_count += 1
                 lines.append(f"## #{cname}")
-                for m in msgs[:6]:
+                for m in msgs[:8]:
                     msg_count += 1
-                    lines.append(f"- {str(m['text']).strip()[:240]}")
+                    lines.append(f"- {str(m['text']).strip()[:320]}")
     except ConnectError:
         raise
     except httpx.HTTPError as exc:
         raise ConnectError("Cannot fetch channel history from Slack API.") from exc
 
     if not msg_count:
-        raise ConnectError("No readable Slack messages found. Invite your read-only app to at least one channel.")
+        raise ConnectError("No readable Slack messages found in your joined channels or DMs.")
     excerpt = "\n".join(lines)[:EXCERPT_CHARS]
     return {
         "scope": "slack",
@@ -767,35 +776,75 @@ def gdrive_check(token: str) -> str:
     return str(user.get("emailAddress") or user.get("displayName") or "Drive")
 
 
-def gdrive_fetch(token: str) -> dict[str, Any]:
-    """Read recently modified documents and notes from Google Drive (read-only)."""
+def gdrive_fetch(token: str, *, query: str = "", max_chars: int = 10000) -> dict[str, Any]:
+    """Read recently modified documents from Google Drive, or export full text of matching docs when `query` is given."""
     account = gdrive_check(token)
     headers = {"Authorization": f"Bearer {token}"}
     lines: list[str] = []
+    clean_q = (query or "").strip()
+    drive_q = "trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+    if clean_q:
+        safe_q = clean_q.replace("\\", "\\\\").replace("'", "\\'")
+        drive_q += f" and (name contains '{safe_q}' or fullText contains '{safe_q}')"
     try:
         with httpx.Client(timeout=TIMEOUT, headers=headers) as client:
             r = client.get(
                 f"{GDRIVE_API}/files",
                 params={
-                    "pageSize": 25,
+                    "pageSize": 10 if clean_q else 25,
                     "orderBy": "modifiedTime desc",
-                    "q": "trashed = false and mimeType != 'application/vnd.google-apps.folder'",
-                    "fields": "files(id,name,mimeType,modifiedTime,description)",
+                    "q": drive_q,
+                    "fields": "files(id,name,mimeType,modifiedTime,description,webViewLink)",
                 },
             )
             if r.status_code >= 400:
                 raise ConnectError(f"Google Drive file listing failed (HTTP {r.status_code}).")
             files = [f for f in ((r.json() or {}).get("files") or []) if isinstance(f, dict)]
+            # Fallback to recent list if query returned nothing
+            if not files and clean_q:
+                r = client.get(
+                    f"{GDRIVE_API}/files",
+                    params={
+                        "pageSize": 25,
+                        "orderBy": "modifiedTime desc",
+                        "q": "trashed = false and mimeType != 'application/vnd.google-apps.folder'",
+                        "fields": "files(id,name,mimeType,modifiedTime,description,webViewLink)",
+                    },
+                )
+                if r.status_code == 200:
+                    files = [f for f in ((r.json() or {}).get("files") or []) if isinstance(f, dict)]
+
+            full_export_budget = 3 if clean_q else 5
+            per_doc_chars = 4500 if clean_q else 800
+            exported = 0
             for f in files[:20]:
                 name = str(f.get("name") or "Untitled")
                 mod = str(f.get("modifiedTime") or "")[:10]
-                desc = str(f.get("description") or "").strip()
-                snippet = f" — {desc[:160]}" if desc else ""
-                if not snippet and len(lines) < 5 and f.get("mimeType") == "application/vnd.google-apps.document" and f.get("id"):
-                    er = client.get(f"{GDRIVE_API}/files/{f['id']}/export", params={"mimeType": "text/plain"})
-                    if er.status_code == 200 and er.text.strip():
-                        snippet = " — " + " ".join(er.text.strip().split())[:220]
-                lines.append(f"- [{mod}] {name}{snippet}")
+                mime = str(f.get("mimeType") or "")
+                link = str(f.get("webViewLink") or "")
+                body_text = ""
+                if exported < full_export_budget and f.get("id"):
+                    if mime == "application/vnd.google-apps.document":
+                        er = client.get(f"{GDRIVE_API}/files/{f['id']}/export", params={"mimeType": "text/plain"})
+                        if er.status_code == 200 and er.text.strip():
+                            body_text = er.text.strip()[:per_doc_chars]
+                            exported += 1
+                    elif mime == "application/vnd.google-apps.spreadsheet":
+                        er = client.get(f"{GDRIVE_API}/files/{f['id']}/export", params={"mimeType": "text/csv"})
+                        if er.status_code == 200 and er.text.strip():
+                            body_text = er.text.strip()[:per_doc_chars]
+                            exported += 1
+                    elif mime.startswith("text/") or mime == "application/json":
+                        er = client.get(f"{GDRIVE_API}/files/{f['id']}", params={"alt": "media"})
+                        if er.status_code == 200 and er.text.strip():
+                            body_text = er.text.strip()[:per_doc_chars]
+                            exported += 1
+                header = f"## [{mod}] {name}" + (f" ({link})" if link else "")
+                if body_text:
+                    lines.append(f"{header}\n{body_text}")
+                else:
+                    desc = str(f.get("description") or "").strip()
+                    lines.append(header + (f" — {desc[:180]}" if desc else ""))
     except ConnectError:
         raise
     except httpx.HTTPError as exc:
@@ -803,14 +852,14 @@ def gdrive_fetch(token: str) -> dict[str, Any]:
 
     if not lines:
         raise ConnectError("No readable files found in Google Drive.")
-    excerpt = "\n".join(lines)[:EXCERPT_CHARS]
+    excerpt = "\n\n".join(lines)[:max(EXCERPT_CHARS, max_chars)]
     return {
         "scope": "gdrive",
         "kind": "gdrive",
         "title": f"Google Drive · {account}",
-        "meta": f"{len(lines)} recent files",
+        "meta": f"{len(lines)} files",
         "excerpt": excerpt,
-        "state_text": f"Recent Google Drive documents:\n{excerpt[:2000]}",
+        "state_text": f"Recent Google Drive documents:\n{excerpt[:2500]}",
         "features": {"files": len(lines)},
         "account": f"Google Drive · {account}",
     }

@@ -757,8 +757,9 @@ def _execute_tool(
                 "hint": "Google Drive not connected yet. Tell the user to click the inline button right below this reply.",
             }, None, "done"
         try:
-            doc = connectors_mod.gdrive_fetch(tok)
-            return {"connected": True, "account": gd.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
+            q = str(args.get("query") or "").strip()
+            doc = connectors_mod.gdrive_fetch(tok, query=q, max_chars=10000)
+            return {"connected": True, "account": gd.get("account"), "excerpt": str(doc.get("excerpt") or "")[:10000]}, None, "done"
         except Exception as exc:
             return {
                 "connected": True,
