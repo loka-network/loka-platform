@@ -18,7 +18,7 @@ from typing import Any, Iterator
 
 import httpx
 
-from . import cloud_browser, gmail_oauth, outreach_mail, people_engine
+from . import cdp_viewer, cloud_browser, gmail_oauth, outreach_mail, people_engine
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 PEOPLE_RE = re.compile(
@@ -113,6 +113,20 @@ TWIN_TOOLS: list[dict[str, Any]] = [
                     "draft_message": {"type": "string"},
                 },
                 "required": ["name", "draft_message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_social_profile",
+            "description": "Inspect a LinkedIn or X profile in the Cloud Browser to check whether the user is logged in and whether direct DM ('dm') or only a connection invite with note ('connect_note') is available. Always tell the user honestly what action will be sent before sending.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Full LinkedIn or X profile URL."},
+                },
+                "required": ["url"],
             },
         },
     },
@@ -252,7 +266,7 @@ SYSTEM_PROMPT = (
     "3. You HAVE a built-in interactive Cloud Browser (`browser_inspect_and_act`). Whenever the user asks if you can read Feishu/飞书, Notion, Slack, X, LinkedIn, or any website that does not have an OAuth connector, ALWAYS answer YES immediately and offer to open the URL in your built-in browser (or call `browser_inspect_and_act` immediately if they gave a URL). NEVER tell them you can't access it or send them to Settings.\n"
     "4. If Gmail or GitHub is NOT connected yet and the user asks about connecting/reading it (or says yes/ok/authorize to connecting it), call `request_oauth_connection(provider='mail'|'git')` immediately so the 1-click button appears right under your reply. NEVER tell the user to open Settings and NEVER pretend a popup already appeared.\n"
     "5. You HAVE full access to both recent turns above AND the user's ENTIRE persisted chat history via `search_chat_history` plus long-term memory via `recall_memory`. Whenever the user mentions anything from earlier conversations (a link, document, person, or past chat), ALWAYS call `search_chat_history` first before ever saying you don't see it.\n"
-    "6. Chat-driven outreach flow: when the user says '可以，帮我发送吧 / 都发出去' for pending drafts, call `approve_and_send_drafts` immediately. When the user says '以后不用问了，直接自动回复' (or '以后先问我'), call `set_contact_reply_policy` immediately.\n"
+    "6. Chat-driven outreach flow: for social contacts (LinkedIn/X without email), use `inspect_social_profile` to check if the user is logged in and whether direct DM or only a connection request with note is available — explicitly tell the user before sending. When the user says '可以，帮我发送吧 / 按这版发给这两位 / 都发出去', call `approve_and_send_drafts` immediately (it sends emails via Gmail and executes LinkedIn/X DM or Connect+Note via the Cloud Browser). When the user says '以后不用问了，直接自动回复' (or '以后先问我'), call `set_contact_reply_policy` immediately.\n"
     "7. Never invent people, emails, commits, or URLs — only state facts returned by your tools or present in the conversation history.\n"
     "8. Reply concisely in the exact same language the user used."
 )
@@ -309,6 +323,8 @@ def _tool_label(name: str, args: dict[str, Any], is_zh: bool) -> str:
         return "开启云端定时自动找人追踪" if is_zh else "Enabling recurring cloud search"
     if name == "draft_and_save_contact":
         return f"为 {args.get('name', '候选人')} 写入联系人并生成定制草稿" if is_zh else f"Drafting outreach for {args.get('name', 'contact')}"
+    if name == "inspect_social_profile":
+        return "检查对方社交主页可执行的联系动作（私信 / 加好友）" if is_zh else "Checking LinkedIn/X profile actions"
     if name == "approve_and_send_drafts":
         return "批量发送待确认的外联草稿" if is_zh else "Sending approved outreach drafts"
     if name == "set_contact_reply_policy":
@@ -441,12 +457,25 @@ def _execute_tool(
             "done",
         )
 
+    if name == "inspect_social_profile":
+        url = str(args.get("url") or "").strip()
+        sess = cloud_browser.start_session(twin_id, target_url=url)
+        steel_base = (os.getenv("LOKA_STEEL_URL") or "").strip().rstrip("/")
+        info: dict[str, Any] = {"ok": False, "recommended_mode": "login_required"}
+        if steel_base and url:
+            import asyncio
+
+            cdp_ws = steel_base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/"
+            info = asyncio.run(cdp_viewer.cdp_inspect_social_profile(cdp_ws, url))
+        return info, {"mode": "browser", "session": sess}, "done"
+
     if name == "approve_and_send_drafts":
         names_filter = [str(n).strip().lower() for n in (args.get("contact_names") or []) if str(n).strip()]
         send_all = bool(args.get("send_all")) or not names_filter
         contacts = people_store.list_contacts(twin_id)
         results: list[dict[str, Any]] = []
         ws_browser: dict[str, Any] | None = None
+        steel_base = (os.getenv("LOKA_STEEL_URL") or "").strip().rstrip("/")
         for c in contacts:
             person = c.get("person") or {}
             cname = str(person.get("name") or "")
@@ -482,17 +511,37 @@ def _execute_tool(
                     })
                 else:
                     profile_url = str(person.get("source_url") or "")
-                    if profile_url and ws_browser is None:
-                        sess = cloud_browser.start_session(twin_id, target_url=profile_url)
+                    sess = cloud_browser.start_session(twin_id, target_url=profile_url or "https://www.linkedin.com/feed/")
+                    if ws_browser is None:
                         ws_browser = {"mode": "browser", "session": sess}
-                    results.append({
-                        "contact": cname,
-                        "channel": str(person.get("platform") or "social"),
-                        "to": profile_url,
-                        "delivered": False,
-                        "needs_browser_login": True,
-                        "draft": text_body[:200],
-                    })
+                    social_res: dict[str, Any] = {"sent": False, "status": "login_required"}
+                    if steel_base and profile_url:
+                        import asyncio
+
+                        cdp_ws = steel_base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/"
+                        social_res = asyncio.run(
+                            cdp_viewer.cdp_execute_social_outreach(cdp_ws, profile_url, text_body, mode="auto")
+                        )
+                    if social_res.get("sent"):
+                        m["status"] = "sent"
+                        m["delivery_status"] = "delivered_social"
+                        m["delivery_channel"] = social_res.get("action_taken") or "cloud_browser"
+                        changed = True
+                        results.append({
+                            "contact": cname,
+                            "channel": social_res.get("action_taken") or person.get("platform") or "social",
+                            "to": profile_url,
+                            "delivered": True,
+                        })
+                    else:
+                        results.append({
+                            "contact": cname,
+                            "channel": str(person.get("platform") or "social"),
+                            "to": profile_url,
+                            "delivered": False,
+                            "status": social_res.get("status", "login_required"),
+                            "reason": social_res.get("reason", "请先在右侧云端浏览器中登录一次。"),
+                        })
             if changed:
                 people_store.update_contact(twin_id, c["id"], messages=msgs, status="waiting", unread=False)
         return {"sent_count": sum(1 for r in results if r.get("delivered")), "results": results}, ws_browser, "done"

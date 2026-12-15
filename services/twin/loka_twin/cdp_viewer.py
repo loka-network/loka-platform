@@ -492,6 +492,245 @@ async def cdp_read_full_page(
         await cdp.close()
 
 
+async def _attach_url(cdp: AsyncCDPClient, url: str) -> tuple[str, str]:
+    """Attach to an existing tab or create one and navigate to `url`; returns (target_id, session_id)."""
+    targets_res = await cdp.call("Target.getTargets")
+    page_targets = [
+        t for t in (targets_res.get("targetInfos") or [])
+        if t.get("type") == "page" and not str(t.get("url") or "").startswith("devtools://")
+    ]
+    target_id = ""
+    base_url = url.split("?")[0].rstrip("/")
+    for t in reversed(page_targets):
+        if base_url and str(t.get("url") or "").rstrip("/").startswith(base_url):
+            target_id = str(t["targetId"])
+            break
+    if not target_id and page_targets:
+        target_id = str(page_targets[-1]["targetId"])
+    if not target_id:
+        created = await cdp.call("Target.createTarget", {"url": url})
+        target_id = str(created.get("targetId") or "")
+
+    await cdp.call("Target.activateTarget", {"targetId": target_id})
+    attached = await cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+    sid = str(attached.get("sessionId") or "")
+    await cdp.call("Page.enable", session_id=sid)
+    await cdp.call("Runtime.enable", session_id=sid)
+    cur_info = next((t for t in page_targets if t.get("targetId") == target_id), None)
+    if not cur_info or not str(cur_info.get("url") or "").rstrip("/").startswith(base_url):
+        await cdp.call("Page.navigate", {"url": url}, session_id=sid)
+        await asyncio.sleep(2.4)
+    else:
+        await asyncio.sleep(0.8)
+    return target_id, sid
+
+
+async def cdp_inspect_social_profile(cdp_ws_url: str, url: str) -> dict[str, Any]:
+    """Inspect a LinkedIn or X profile in the live Cloud Browser to check login state
+    and whether direct DM (`message`) or connection invite (`connect`) is available."""
+    cdp = AsyncCDPClient(cdp_ws_url)
+    try:
+        await cdp.connect(timeout=10.0)
+        _, sid = await _attach_url(cdp, url)
+        js = """(() => {
+          const href = location.href.toLowerCase();
+          const txt = (document.body?.innerText || '').slice(0, 2000).toLowerCase();
+          const platform = href.includes('linkedin.com') ? 'linkedin' : (href.includes('x.com') || href.includes('twitter.com') ? 'x' : 'other');
+          const loginWall = /\\/(login|signin|authwall|checkpoint|i\\/flow\\/login)/.test(href)
+            || (platform === 'linkedin' && (txt.includes('join linkedin') || txt.includes('sign in to view')))
+            || (platform === 'x' && txt.includes('sign in to x'));
+          const btns = Array.from(document.querySelectorAll('button, a[role="button"]'))
+            .map(b => (b.innerText || b.getAttribute('aria-label') || '').trim())
+            .filter(Boolean);
+          const hasMsg = btns.some(t => /^(message|发消息|发私信|私信)$/i.test(t) || /send dm|message /i.test(t))
+            || !!document.querySelector('[data-testid="sendDMFromProfile"]');
+          const hasConnect = btns.some(t => /^(connect|建立联系|加为好友|邀请)$/i.test(t) || /invite .* to connect/i.test(t));
+          const hasPending = btns.some(t => /^(pending|已发送|等待回应)$/i.test(t));
+          const hasFollow = btns.some(t => /^(follow|关注)$/i.test(t));
+          return JSON.stringify({
+            platform,
+            current_url: location.href,
+            title: document.title || '',
+            logged_in: !loginWall,
+            can_message: !loginWall && hasMsg,
+            can_connect: !loginWall && hasConnect,
+            pending: !loginWall && hasPending,
+            can_follow: !loginWall && hasFollow,
+          });
+        })()"""
+        r = await cdp.call("Runtime.evaluate", {"expression": js, "returnByValue": True}, session_id=sid, timeout=8.0)
+        raw = str(((r.get("result") or {}).get("value")) or "{}")
+        info = json.loads(raw)
+        if not info.get("logged_in"):
+            info["recommended_mode"] = "login_required"
+        elif info.get("can_message"):
+            info["recommended_mode"] = "dm"
+        elif info.get("can_connect"):
+            info["recommended_mode"] = "connect_note"
+        elif info.get("pending"):
+            info["recommended_mode"] = "already_pending"
+        else:
+            info["recommended_mode"] = "manual"
+        info["ok"] = True
+        return info
+    except Exception as exc:
+        return {"ok": False, "logged_in": False, "recommended_mode": "manual", "error": str(exc)[:200]}
+    finally:
+        await cdp.close()
+
+
+async def cdp_execute_social_outreach(
+    cdp_ws_url: str,
+    url: str,
+    message: str,
+    *,
+    mode: str = "auto",
+) -> dict[str, Any]:
+    """Send a DM or Connection Request (with note) on LinkedIn / X using the user's logged-in Cloud Browser."""
+    cdp = AsyncCDPClient(cdp_ws_url)
+    try:
+        await cdp.connect(timeout=10.0)
+        _, sid = await _attach_url(cdp, url)
+
+        async def _eval_json(expr: str) -> dict[str, Any]:
+            r = await cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, session_id=sid, timeout=8.0)
+            try:
+                return json.loads(str(((r.get("result") or {}).get("value")) or "{}"))
+            except Exception:
+                return {}
+
+        # 1. Check login / CAPTCHA wall first
+        check = await _eval_json("""(() => {
+          const href = location.href.toLowerCase();
+          const txt = (document.body?.innerText || '').slice(0, 2000).toLowerCase();
+          const platform = href.includes('linkedin.com') ? 'linkedin' : (href.includes('x.com') || href.includes('twitter.com') ? 'x' : 'other');
+          const loginWall = /\\/(login|signin|authwall|checkpoint|i\\/flow\\/login)/.test(href)
+            || (platform === 'linkedin' && (txt.includes('join linkedin') || txt.includes('sign in to view')))
+            || (platform === 'x' && txt.includes('sign in to x'));
+          const captcha = txt.includes('captcha') || txt.includes('verify you are human') || txt.includes('security verification');
+          return JSON.stringify({ platform, loginWall, captcha });
+        })()""")
+        if check.get("loginWall") or check.get("captcha"):
+            return {
+                "sent": False,
+                "status": "login_required",
+                "platform": check.get("platform", "social"),
+                "reason": "请在右侧云端浏览器里完成登录或安全验证，完成后告诉我「登录好了」，我立刻继续发送。",
+            }
+
+        platform = check.get("platform", "other")
+
+        # 2. LinkedIn DM or Connect + Note
+        if platform == "linkedin":
+            if mode in ("auto", "dm"):
+                clicked_msg = await _eval_json("""(() => {
+                  const btn = Array.from(document.querySelectorAll('button, a[role="button"]')).find(b => {
+                    const t = (b.innerText || b.getAttribute('aria-label') || '').trim();
+                    return /^(message|发消息|发私信)$/i.test(t) || /^message\\s/i.test(t);
+                  });
+                  if (!btn) return JSON.stringify({ ok: false });
+                  btn.click();
+                  return JSON.stringify({ ok: true });
+                })()""")
+                if clicked_msg.get("ok"):
+                    await asyncio.sleep(1.2)
+                    focused = await _eval_json("""(() => {
+                      const box = document.querySelector('.msg-form__contenteditable[contenteditable="true"], div[role="textbox"][contenteditable="true"]');
+                      if (!box) return JSON.stringify({ ok: false });
+                      box.focus();
+                      return JSON.stringify({ ok: true });
+                    })()""")
+                    if focused.get("ok"):
+                        await cdp.call("Input.insertText", {"text": message}, session_id=sid)
+                        await asyncio.sleep(0.4)
+                        sent_res = await _eval_json("""(() => {
+                          const sb = document.querySelector('.msg-form__send-button, button[type="submit"].msg-form__send-button');
+                          if (sb && !sb.disabled) { sb.click(); return JSON.stringify({ ok: true }); }
+                          return JSON.stringify({ ok: false });
+                        })()""")
+                        if sent_res.get("ok"):
+                            return {"sent": True, "action_taken": "linkedin_dm", "platform": "linkedin"}
+
+            if mode in ("auto", "connect_note"):
+                clicked_conn = await _eval_json("""(() => {
+                  const btn = Array.from(document.querySelectorAll('button')).find(b => {
+                    const t = (b.innerText || b.getAttribute('aria-label') || '').trim();
+                    return /^(connect|建立联系|加为好友)$/i.test(t) || /invite .* to connect/i.test(t);
+                  });
+                  if (!btn) return JSON.stringify({ ok: false });
+                  btn.click();
+                  return JSON.stringify({ ok: true });
+                })()""")
+                if clicked_conn.get("ok"):
+                    await asyncio.sleep(1.0)
+                    # Click "Add a note" if present
+                    await _eval_json("""(() => {
+                      const nb = Array.from(document.querySelectorAll('button')).find(b =>
+                        /add a note|添加备注/i.test((b.innerText || b.getAttribute('aria-label') || '').trim())
+                      );
+                      if (nb) nb.click();
+                      return JSON.stringify({ ok: !!nb });
+                    })()""")
+                    await asyncio.sleep(0.6)
+                    focused = await _eval_json("""(() => {
+                      const ta = document.querySelector('textarea[name="message"], textarea#custom-message');
+                      if (!ta) return JSON.stringify({ ok: false });
+                      ta.focus();
+                      return JSON.stringify({ ok: true });
+                    })()""")
+                    if focused.get("ok"):
+                        await cdp.call("Input.insertText", {"text": message[:295]}, session_id=sid)
+                        await asyncio.sleep(0.4)
+                    sent_res = await _eval_json("""(() => {
+                      const sb = Array.from(document.querySelectorAll('button')).find(b =>
+                        /^(send|send invitation|send without a note|发送|发送邀请)$/i.test((b.innerText || '').trim())
+                        && !b.disabled
+                      );
+                      if (sb) { sb.click(); return JSON.stringify({ ok: true }); }
+                      return JSON.stringify({ ok: false });
+                    })()""")
+                    if sent_res.get("ok"):
+                        return {"sent": True, "action_taken": "linkedin_connect_note", "platform": "linkedin"}
+
+        # 3. X (Twitter) DM
+        if platform == "x":
+            clicked_dm = await _eval_json("""(() => {
+              const btn = document.querySelector('[data-testid="sendDMFromProfile"]');
+              if (!btn) return JSON.stringify({ ok: false });
+              btn.click();
+              return JSON.stringify({ ok: true });
+            })()""")
+            if clicked_dm.get("ok"):
+                await asyncio.sleep(1.4)
+                focused = await _eval_json("""(() => {
+                  const box = document.querySelector('[data-testid="dmComposerTextInput"]');
+                  if (!box) return JSON.stringify({ ok: false });
+                  box.focus();
+                  return JSON.stringify({ ok: true });
+                })()""")
+                if focused.get("ok"):
+                    await cdp.call("Input.insertText", {"text": message}, session_id=sid)
+                    await asyncio.sleep(0.4)
+                    sent_res = await _eval_json("""(() => {
+                      const sb = document.querySelector('[data-testid="dmComposerSendButton"]');
+                      if (sb && !sb.disabled) { sb.click(); return JSON.stringify({ ok: true }); }
+                      return JSON.stringify({ ok: false });
+                    })()""")
+                    if sent_res.get("ok"):
+                        return {"sent": True, "action_taken": "x_dm", "platform": "x"}
+
+        return {
+            "sent": False,
+            "status": "needs_user_click",
+            "platform": platform,
+            "reason": "已在右侧浏览器打开对方主页，但未找到直接可点的私信/加好友按钮（对方可能限制了陌生人私信），你可以在右侧页面确认一下。",
+        }
+    except Exception as exc:
+        return {"sent": False, "status": "error", "reason": str(exc)[:200]}
+    finally:
+        await cdp.close()
+
+
 def render_viewer_html(session_id: str) -> str:
     """Full-bleed, zero-chrome interactive HTML5 Canvas viewer (no duplicate URL bar, auto-resizes to pane)."""
     return f"""<!DOCTYPE html>
