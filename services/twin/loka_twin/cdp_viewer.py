@@ -305,6 +305,21 @@ async def stream_cdp_to_websocket(
                 raw = await websocket.receive_text()
                 msg = json.loads(raw)
                 kind = msg.get("type")
+                if kind == "resize":
+                    rw = max(360, min(1920, int(msg.get("width") or VIEWPORT_W)))
+                    rh = max(360, min(1440, int(msg.get("height") or VIEWPORT_H)))
+                    await cdp.call(
+                        "Emulation.setDeviceMetricsOverride",
+                        {"width": rw, "height": rh, "deviceScaleFactor": 1, "mobile": False},
+                        session_id=sid,
+                    )
+                    await cdp.call(
+                        "Page.startScreencast",
+                        {"format": "jpeg", "quality": 75, "maxWidth": rw, "maxHeight": rh, "everyNthFrame": 1},
+                        session_id=sid,
+                    )
+                    asyncio.create_task(_push_snapshot())
+                    continue
                 if kind == "mouse":
                     await cdp.call(
                         "Input.dispatchMouseEvent",
@@ -374,8 +389,111 @@ async def stream_cdp_to_websocket(
             pass
 
 
+async def cdp_read_full_page(
+    cdp_ws_url: str,
+    url: str,
+    *,
+    max_scrolls: int = 12,
+    max_chars: int = 12000,
+) -> dict[str, Any]:
+    """Use real Chrome CDP to open/attach to `url`, auto-scroll through virtualized containers
+    (Feishu/Lark, Notion, X, LinkedIn), and stitch together the full deduplicated text."""
+    cdp = AsyncCDPClient(cdp_ws_url)
+    try:
+        await cdp.connect(timeout=10.0)
+        targets_res = await cdp.call("Target.getTargets")
+        page_targets = [
+            t for t in (targets_res.get("targetInfos") or [])
+            if t.get("type") == "page" and not str(t.get("url") or "").startswith("devtools://")
+        ]
+        target_id = ""
+        for t in reversed(page_targets):
+            if url and str(t.get("url") or "").startswith(url.split("?")[0]):
+                target_id = str(t["targetId"])
+                break
+        if not target_id and page_targets:
+            target_id = str(page_targets[-1]["targetId"])
+        if not target_id:
+            created = await cdp.call("Target.createTarget", {"url": url})
+            target_id = str(created.get("targetId") or "")
+
+        await cdp.call("Target.activateTarget", {"targetId": target_id})
+        attached = await cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
+        sid = str(attached.get("sessionId") or "")
+        await cdp.call("Page.enable", session_id=sid)
+        await cdp.call("Runtime.enable", session_id=sid)
+
+        cur_info = next((t for t in page_targets if t.get("targetId") == target_id), None)
+        if not cur_info or not str(cur_info.get("url") or "").startswith(url.split("?")[0]):
+            await cdp.call("Page.navigate", {"url": url}, session_id=sid)
+            await asyncio.sleep(2.5)
+        else:
+            await asyncio.sleep(0.8)
+
+        async def _eval_str(expr: str) -> str:
+            r = await cdp.call(
+                "Runtime.evaluate",
+                {"expression": expr, "returnByValue": True},
+                session_id=sid,
+                timeout=8.0,
+            )
+            return str(((r.get("result") or {}).get("value")) or "")
+
+        title = (await _eval_str("document.title || ''")).strip()
+        seen_lines: set[str] = set()
+        collected: list[str] = []
+        total_len = 0
+
+        # Scroll back to top first so we capture from the beginning
+        await _eval_str(
+            "(() => { window.scrollTo(0, 0); document.querySelectorAll('*').forEach(el => { if (el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 200) el.scrollTop = 0; }); })()"
+        )
+        await asyncio.sleep(0.4)
+
+        stale_rounds = 0
+        for step in range(max_scrolls):
+            chunk = await _eval_str("(document.body && document.body.innerText) ? document.body.innerText : ''")
+            added_this_round = 0
+            for raw_line in chunk.splitlines():
+                line = raw_line.strip()
+                if not line or line in seen_lines:
+                    continue
+                seen_lines.add(line)
+                collected.append(line)
+                total_len += len(line) + 1
+                added_this_round += 1
+                if total_len >= max_chars:
+                    break
+            if total_len >= max_chars:
+                break
+            if step > 0 and added_this_round == 0:
+                stale_rounds += 1
+                if stale_rounds >= 2:
+                    break
+            else:
+                stale_rounds = 0
+
+            # Scroll BOTH window and any virtualized inner scroll container (Feishu / Notion)
+            await _eval_str(
+                "(() => { window.scrollBy(0, 650); document.querySelectorAll('*').forEach(el => { if (el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 200) el.scrollTop += 650; }); })()"
+            )
+            await cdp.call(
+                "Input.dispatchMouseEvent",
+                {"type": "mouseWheel", "x": 400, "y": 400, "deltaX": 0, "deltaY": 650},
+                session_id=sid,
+            )
+            await asyncio.sleep(0.55)
+
+        full_text = "\n".join(collected)[:max_chars]
+        return {"ok": True, "title": title, "text": full_text, "chars": len(full_text)}
+    except Exception as exc:
+        return {"ok": False, "title": "", "text": "", "chars": 0, "error": str(exc)[:200]}
+    finally:
+        await cdp.close()
+
+
 def render_viewer_html(session_id: str) -> str:
-    """Self-contained interactive HTML5 Canvas viewer for our native CDP screencast."""
+    """Full-bleed, zero-chrome interactive HTML5 Canvas viewer (no duplicate URL bar, auto-resizes to pane)."""
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -388,44 +506,32 @@ def render_viewer_html(session_id: str) -> str:
     width: 100%; height: 100%; overflow: hidden;
     background: #070b14; color: #e2e8f0;
     font: 12px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
-    display: flex; flex-direction: column;
   }}
-  .bar {{
-    height: 30px; padding: 0 10px;
-    display: flex; align-items: center; gap: 8px;
-    background: #0d1322; border-bottom: 1px solid rgba(148,178,232,0.14);
-    flex-shrink: 0;
-  }}
-  .dot {{ width: 7px; height: 7px; border-radius: 99px; background: #fbbf24; }}
-  .dot.live {{ background: #34d399; box-shadow: 0 0 8px rgba(52,211,153,0.6); }}
-  .dot.err {{ background: #f87171; }}
-  .status {{ font-size: 11.5px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }}
-  .btn {{
-    border: 1px solid rgba(148,178,232,0.22); background: rgba(255,255,255,0.05);
-    color: #cbd5e1; border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer;
-  }}
-  .btn:hover {{ background: rgba(255,255,255,0.12); color: #fff; }}
   .stage {{
-    flex: 1; position: relative; display: grid; place-items: center;
-    background: #05070e; overflow: hidden;
+    position: fixed; inset: 0;
+    background: #070b14; overflow: hidden;
   }}
   canvas {{
-    max-width: 100%; max-height: 100%; width: 100%; height: 100%;
-    object-fit: contain; outline: none; cursor: default;
+    display: block; width: 100%; height: 100%;
+    outline: none; cursor: default;
   }}
+  .loading-pill {{
+    position: fixed; top: 12px; left: 50%; transform: translateX(-50%);
+    padding: 5px 12px; border-radius: 999px;
+    background: rgba(13, 19, 34, 0.88); border: 1px solid rgba(148,178,232,0.22);
+    color: #cbd5e1; font-size: 11.5px; pointer-events: none;
+    transition: opacity 220ms ease;
+  }}
+  .loading-pill.hidden {{ opacity: 0; }}
   .ime {{
     position: fixed; bottom: 8px; left: 8px; opacity: 0; pointer-events: none; width: 1px; height: 1px;
   }}
 </style>
 </head>
 <body>
-  <div class="bar">
-    <span class="dot" id="dot"></span>
-    <span class="status" id="status">正在连接云端 Chrome…</span>
-    <button class="btn" id="reloadBtn" title="刷新页面">↻ 刷新</button>
-  </div>
   <div class="stage">
     <canvas id="cv" width="{VIEWPORT_W}" height="{VIEWPORT_H}" tabindex="0"></canvas>
+    <div class="loading-pill" id="pill">正在连接云端浏览器…</div>
     <input class="ime" id="ime" autocomplete="off" />
   </div>
 <script>
@@ -433,29 +539,34 @@ def render_viewer_html(session_id: str) -> str:
   const sid = {json.dumps(session_id)};
   const cv = document.getElementById('cv');
   const ctx = cv.getContext('2d');
-  const dot = document.getElementById('dot');
-  const statusEl = document.getElementById('status');
+  const pill = document.getElementById('pill');
   const ime = document.getElementById('ime');
   const img = new Image();
   let ws = null;
   let retryMs = 1000;
   let vw = {VIEWPORT_W}, vh = {VIEWPORT_H};
+  let resizeTimer = null;
 
-  img.onload = () => {{ ctx.drawImage(img, 0, 0, cv.width, cv.height); }};
+  img.onload = () => {{
+    pill.classList.add('hidden');
+    ctx.drawImage(img, 0, 0, cv.width, cv.height);
+  }};
 
-  function setStatus(cls, text) {{
-    dot.className = 'dot ' + cls;
-    statusEl.textContent = text;
+  function syncSize() {{
+    const rect = cv.getBoundingClientRect();
+    const w = Math.max(360, Math.round(rect.width));
+    const h = Math.max(360, Math.round(rect.height));
+    if (w !== vw || h !== vh) {{
+      vw = w; vh = h;
+      cv.width = w; cv.height = h;
+    }}
+    send({{ type: 'resize', width: w, height: h }});
   }}
 
   function coords(e) {{
     const rect = cv.getBoundingClientRect();
-    const scale = Math.min(rect.width / vw, rect.height / vh);
-    const drawW = vw * scale, drawH = vh * scale;
-    const ox = rect.left + (rect.width - drawW) / 2;
-    const oy = rect.top + (rect.height - drawH) / 2;
-    const x = Math.max(0, Math.min(vw, (e.clientX - ox) / scale));
-    const y = Math.max(0, Math.min(vh, (e.clientY - oy) / scale));
+    const x = Math.max(0, Math.min(vw, ((e.clientX - rect.left) / rect.width) * vw));
+    const y = Math.max(0, Math.min(vh, ((e.clientY - rect.top) / rect.height) * vh));
     return {{ x: Math.round(x), y: Math.round(y) }};
   }}
 
@@ -466,26 +577,35 @@ def render_viewer_html(session_id: str) -> str:
   function connect() {{
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${{proto}}//${{location.host}}/api/twin/v1/browser/cdp-stream/${{encodeURIComponent(sid)}}`;
-    setStatus('', '正在连接云端 Chrome…');
+    pill.textContent = '正在连接云端浏览器…';
+    pill.classList.remove('hidden');
     ws = new WebSocket(url);
-    ws.onopen = () => {{ retryMs = 1000; setStatus('live', '已连接 · 可直接点击/扫码/输入'); }};
+    ws.onopen = () => {{
+      retryMs = 1000;
+      syncSize();
+    }};
     ws.onmessage = (ev) => {{
       try {{
         const msg = JSON.parse(ev.data);
         if (msg.type === 'frame' && msg.data) {{
           img.src = 'data:image/jpeg;base64,' + msg.data;
-        }} else if (msg.type === 'url' && msg.url) {{
-          setStatus('live', msg.url);
         }} else if (msg.type === 'error') {{
-          setStatus('err', msg.message || '连接中断');
+          pill.textContent = msg.message || '连接中断';
+          pill.classList.remove('hidden');
         }}
       }} catch {{}}
     }};
     ws.onclose = () => {{
-      setStatus('err', '连接已断开，正在重连…');
+      pill.textContent = '正在重连…';
+      pill.classList.remove('hidden');
       setTimeout(() => {{ retryMs = Math.min(retryMs * 1.6, 8000); connect(); }}, retryMs);
     }};
   }}
+
+  window.addEventListener('resize', () => {{
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(syncSize, 180);
+  }});
 
   cv.addEventListener('mousedown', (e) => {{
     cv.focus();
@@ -528,7 +648,6 @@ def render_viewer_html(session_id: str) -> str:
     if (ime.value) {{ send({{ type: 'text', text: ime.value }}); ime.value = ''; }}
   }});
 
-  document.getElementById('reloadBtn').addEventListener('click', () => send({{ type: 'reload' }}));
   connect();
 }})();
 </script>

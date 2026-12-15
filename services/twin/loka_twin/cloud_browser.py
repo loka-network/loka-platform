@@ -404,24 +404,39 @@ def inspect_and_act(
 
     steel_base = _env("LOKA_STEEL_URL").rstrip("/")
     if session.get("provider") == "steel" and steel_base:
-        headers = {"Content-Type": "application/json"}
-        if _env("LOKA_STEEL_API_KEY"):
-            headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
+        # 1. Primary: real CDP auto-scroll full-page reader (handles Feishu/Notion virtual scroll & keeps login cookies)
         try:
-            with httpx.Client(timeout=20.0) as client:
-                r = client.post(
-                    f"{steel_base}/v1/scrape",
-                    headers=headers,
-                    json={"url": url, "format": ["markdown"]},
-                )
-                if r.status_code < 400:
-                    data = r.json()
-                    meta = data.get("metadata") or {}
-                    title = str(meta.get("title") or "")
-                    content = data.get("content") or {}
-                    snippet = str(content.get("markdown") or content.get("html") or "")[:900]
+            import asyncio
+            from . import cdp_viewer
+
+            cdp_ws = steel_base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/"
+            res_cdp = asyncio.run(cdp_viewer.cdp_read_full_page(cdp_ws, url, max_scrolls=12, max_chars=12000))
+            if res_cdp.get("ok") and res_cdp.get("text"):
+                title = str(res_cdp.get("title") or "")
+                snippet = str(res_cdp.get("text") or "")
         except Exception:
             pass
+
+        # 2. Fallback: Steel /v1/scrape if CDP reader returned empty
+        if not snippet:
+            headers = {"Content-Type": "application/json"}
+            if _env("LOKA_STEEL_API_KEY"):
+                headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
+            try:
+                with httpx.Client(timeout=20.0) as client:
+                    r = client.post(
+                        f"{steel_base}/v1/scrape",
+                        headers=headers,
+                        json={"url": url, "format": ["markdown"]},
+                    )
+                    if r.status_code < 400:
+                        data = r.json()
+                        meta = data.get("metadata") or {}
+                        title = str(meta.get("title") or "")
+                        content = data.get("content") or {}
+                        snippet = str(content.get("markdown") or content.get("html") or "")[:8000]
+            except Exception:
+                pass
 
     low_hay = f"{url} {title} {snippet}".lower()
     if any(k in low_hay for k in ("authwall", "sign in", "log in", "login", "join linkedin", "checkpoint", "captcha")):
