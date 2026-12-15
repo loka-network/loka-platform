@@ -328,8 +328,8 @@ async def stream_cdp_to_websocket(
                 msg = json.loads(raw)
                 kind = msg.get("type")
                 if kind == "resize":
-                    rw = max(360, min(1920, int(msg.get("width") or VIEWPORT_W)))
-                    rh = max(360, min(1440, int(msg.get("height") or VIEWPORT_H)))
+                    rw = max(1024, min(1920, int(msg.get("width") or VIEWPORT_W)))
+                    rh = max(680, min(1440, int(msg.get("height") or VIEWPORT_H)))
                     await cdp.notify(
                         "Emulation.setDeviceMetricsOverride",
                         {"width": rw, "height": rh, "deviceScaleFactor": 1, "mobile": False},
@@ -811,8 +811,11 @@ def render_viewer_html(session_id: str) -> str:
 
   function syncSize() {{
     const rect = cv.getBoundingClientRect();
-    const w = Math.max(360, Math.round(rect.width));
-    const h = Math.max(360, Math.round(rect.height));
+    const cssW = Math.max(360, Math.round(rect.width));
+    const cssH = Math.max(360, Math.round(rect.height));
+    // Always render remote Chrome at >= 1024px desktop width so Feishu / LinkedIn never collapse to mobile view
+    const w = Math.max(1024, cssW);
+    const h = Math.max(680, Math.round(w * (cssH / cssW)));
     if (w !== vw || h !== vh) {{
       vw = w; vh = h;
       cv.width = w; cv.height = h;

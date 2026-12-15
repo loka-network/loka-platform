@@ -319,7 +319,8 @@ SYSTEM_PROMPT = (
     "4. If Gmail or GitHub is NOT connected yet and the user asks about connecting/reading it (or says yes/ok/authorize to connecting it), call `request_oauth_connection(provider='mail'|'git')` immediately so the 1-click button appears right under your reply. NEVER tell the user to open Settings and NEVER pretend a popup already appeared.\n"
     "5. You HAVE full access to both recent turns above AND the user's ENTIRE persisted chat history via `search_chat_history` plus long-term memory via `recall_memory`. Whenever the user mentions anything from earlier conversations (a link, document, person, or past chat), ALWAYS call `search_chat_history` first before ever saying you don't see it.\n"
     "6. Chat-driven outreach flow: for social contacts (LinkedIn/X without email), use `inspect_social_profile` to check if the user is logged in and whether direct DM or only a connection request with note is available — explicitly tell the user before sending. When the user says '可以，帮我发送吧 / 按这版发给这两位 / 都发出去', call `approve_and_send_drafts` immediately (it sends emails via Gmail and executes LinkedIn/X DM or Connect+Note via the Cloud Browser). When the user says '以后不用问了，直接自动回复' (or '以后先问我'), call `set_contact_reply_policy` immediately.\n"
-    "7. Lessie-style People Search discipline: if the user gives a VERY broad/vague people search request without domain, stage, or target traits (e.g., just '帮我找投资人', '找合作方', 'find founders'), ask 2-3 brief, crisp clarifying questions FIRST (e.g. 赛道/领域、阶段、地区偏好) before calling `search_people`. If the user ALREADY gives specific criteria (e.g. 'AI 基础设施种子轮投资人', '海外独立开发者') OR just replied to your clarifying questions, call `search_people` immediately.\n"
+    "7. Lessie-style People Search discipline: if the user gives a VERY broad/vague people search request without domain, stage, or target traits (e.g., just '帮我找投资人', '找合作方', 'find founders'), ask ONE short clarifying question FIRST (at most one sentence, no forms). If the user ALREADY gives specific criteria OR just answered your question, call `search_people` immediately. Refinements like '只要亚洲的 / 再多找几个 / 去掉第3个' mean: call `search_people` again with the refined query.\n"
+    "7b. After `search_people` returns, the UI ALREADY renders a compact people card (name, org, why matched, contact icons) right under your reply. NEVER repeat the list as a table or bullet list of all people. Reply in 1-3 short sentences: how many found, name the 2-3 strongest picks with one reason each (mention any warm connection), and offer the next step (e.g. '要我给前 3 位写消息吗？').\n"
     "8. You HAVE a real 24/7 cloud background engine running on the server: every 10 minutes it automatically patrols all connected sources (Gmail, GitHub, Notion, Slack, Google Calendar, Google Drive), incrementally ingests new changes into the user's 15D Memory Sea, alerts on important new emails/commits or broken tokens, tracks follow-up commitments, and sends daily Morning/Evening Briefs even when the user is offline. NEVER deny having a background process or claim you only learn when chatted with.\n"
     "9. Never invent people, emails, commits, or URLs — only state facts returned by your tools or present in the conversation history.\n"
     "10. Reply concisely in the exact same language the user used."
@@ -328,6 +329,150 @@ SYSTEM_PROMPT = (
 
 def _sse(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _annotate_warm_paths(
+    twin_id: str,
+    matches: list[dict[str, Any]],
+    *,
+    imap_config: dict[str, Any] | None,
+    connectors_mod: Any = None,
+) -> None:
+    """Happenstance-style warm path: mark candidates who already appear in the user's own Gmail.
+
+    Best-effort and bounded (top 6, short timeouts). Only an exact email hit counts as
+    "exchanged emails"; a full-name hit is reported more cautiously.
+    """
+    if not imap_config or imap_config.get("method") != "google_oauth" or not imap_config.get("access_token"):
+        return
+    for m in matches[:6]:
+        if not isinstance(m, dict) or m.get("warm"):
+            continue
+        email = str(m.get("email") or "").strip()
+        name = str(m.get("name") or "").strip()
+        if email:
+            q = f"from:{email} OR to:{email}"
+        elif len(name) >= 5 and " " in name:
+            q = f'"{name}" newer_than:3y'
+        else:
+            continue
+        try:
+            hits = gmail_oauth.list_and_read_gmail(
+                imap_config, query=q, max_results=1, twin_id=twin_id, connectors_mod=connectors_mod
+            )
+        except Exception:
+            return  # token/scope problem: stop probing, don't spam errors
+        if hits:
+            date = str(hits[0].get("date") or "")
+            year = re.search(r"(20\d\d)", date)
+            when = f"{year.group(1)} 年" if year else "之前"
+            m["warm"] = (
+                f"你们 {when}有过邮件往来" if email else f"你的邮箱里提到过他（{when}）"
+            )
+
+
+_SUGGEST_CACHE: dict[str, tuple[float, list[str]]] = {}
+
+
+def _fallback_people_prompts(profile: dict[str, Any], is_zh: bool) -> list[str]:
+    about = str(profile.get("about") or profile.get("resident_context") or "").strip()
+    topic = re.split(r"[，,。.;；\n]", about)[0][:24] if about else ""
+    if is_zh:
+        if topic:
+            return [
+                f"帮我找关注「{topic}」方向的种子轮投资人",
+                f"帮我找「{topic}」领域可以合作的项目方或公司",
+                f"帮我找可能愿意试用「{topic}」相关产品的早期用户",
+            ]
+        return [
+            "帮我找关注 AI 方向的种子轮投资人",
+            "帮我找正在做 AI Agent 的早期创始人",
+            "帮我找愿意试用新产品的早期用户",
+        ]
+    if topic:
+        return [
+            f"Find seed investors interested in {topic}",
+            f"Find potential partners working on {topic}",
+            f"Find early users who might try a {topic} product",
+        ]
+    return [
+        "Find seed investors focused on AI",
+        "Find early-stage founders building AI agents",
+        "Find early users willing to try a new product",
+    ]
+
+
+def people_prompt_suggestions(
+    twin_id: str,
+    *,
+    profile: dict[str, Any],
+    memory: str = "",
+    recent: list[str] | None = None,
+    refresh: bool = False,
+) -> dict[str, Any]:
+    """Write 3 one-line people-search prompts tailored to this user (cached 30 min)."""
+    import time as _time
+
+    sample = " ".join([str(profile.get("about") or ""), " ".join(recent or [])])
+    is_zh = bool(re.search(r"[\u4e00-\u9fff]", sample)) or not sample.strip()
+    cached = _SUGGEST_CACHE.get(twin_id)
+    if cached and not refresh and _time.time() - cached[0] < 1800:
+        return {"suggestions": cached[1], "source": "cache"}
+
+    cfg = _llm_config()
+    suggestions: list[str] = []
+    if cfg:
+        base, key, model = cfg
+        brief = (
+            f"Name: {profile.get('display_name') or ''}\n"
+            f"About: {str(profile.get('about') or profile.get('resident_context') or '')[:400]}\n"
+            f"Current focus: {str(profile.get('current_thing') or '')[:200]}\n"
+            f"Memory:\n{memory[:1500]}\n"
+            f"Recent chat:\n" + "\n".join((recent or [])[-10:])
+        )
+        instr = (
+            "You write people-search prompts for this user's AI twin. Based on who they are, what they are building, "
+            "and what they recently discussed, write exactly 3 different, specific, one-line requests to find people "
+            "who would genuinely help them right now (e.g. investors for their exact sector/stage, technical advisors, "
+            "partners, early users). Each must start with '帮我找' if Chinese, or 'Find' if English, be under 34 Chinese "
+            "characters / 16 English words, and name concrete sector/stage/region when known. "
+            f"Write in {'Chinese' if is_zh else 'English'}. Output ONLY a JSON array of 3 strings."
+        )
+        try:
+            is_deepseek = "deepseek" in base.lower() or "deepseek" in model.lower()
+            extra: dict[str, Any] = (
+                {"thinking": {"type": "disabled"}} if is_deepseek
+                else {"chat_template_kwargs": {"enable_thinking": False}}
+            )
+            resp = httpx.post(
+                f"{base}/chat/completions",
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "system", "content": instr},
+                        {"role": "user", "content": brief},
+                    ],
+                    "temperature": 0.6,
+                    "max_tokens": 300,
+                    **extra,
+                },
+                timeout=20.0,
+            )
+            resp.raise_for_status()
+            text = str(resp.json()["choices"][0]["message"].get("content") or "")
+            m = re.search(r"\[[\s\S]*\]", text)
+            arr = json.loads(m.group(0)) if m else []
+            suggestions = [str(s).strip().strip('"') for s in arr if str(s).strip()][:3]
+        except Exception:
+            suggestions = []
+
+    source = "llm"
+    if len(suggestions) < 3:
+        suggestions = (suggestions + _fallback_people_prompts(profile, is_zh))[:3]
+        source = "fallback" if not cfg else "mixed"
+    _SUGGEST_CACHE[twin_id] = (_time.time(), suggestions)
+    return {"suggestions": suggestions, "source": source}
 
 
 def _llm_config() -> tuple[str, str, str] | None:
@@ -463,6 +608,7 @@ def _execute_tool(
             ranking_pref=pref,
         )
         saved = people_store.save_search(twin_id, raw_res)
+        _annotate_warm_paths(twin_id, saved.get("matches") or [], imap_config=imap_config, connectors_mod=connectors_mod)
         compact = [
             {
                 "id": m.get("id"),
@@ -473,8 +619,9 @@ def _execute_tool(
                 "email": m.get("email"),
                 "source_url": m.get("source_url"),
                 "evidence": str(m.get("evidenceEn") or m.get("evidence") or "")[:180],
+                "warm": m.get("warm"),
             }
-            for m in saved.get("matches", [])[:6]
+            for m in saved.get("matches", [])[:8]
         ]
         return (
             {"providers_used": saved.get("providers_used"), "total": len(compact), "matches": compact},

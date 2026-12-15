@@ -332,10 +332,10 @@ def _voice_system_base(twin_id: str, twin: dict[str, Any], now: datetime) -> str
     )
 
 
-def _history(twin_id: str) -> list[tuple[str, str]]:
+def _history(twin_id: str, session: str | None = None) -> list[tuple[str, str]]:
     """The thread as the voice reads it: who said what, oldest first."""
     turns: list[tuple[str, str]] = []
-    for item in _thread_items(twin_id, limit=voice.HISTORY_TURNS * 2):
+    for item in _thread_items(twin_id, limit=voice.HISTORY_TURNS * 2, session=session):
         kind = item["kind"]
         if kind == "said_by_user":
             turns.append(("user", item["text"]))
@@ -2328,19 +2328,35 @@ def _public_ask(ask: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _thread_items(twin_id: str, limit: int = 50) -> list[dict[str, Any]]:
+MAIN_SESSION = "main"
+
+
+def _ctx_session(context: dict[str, Any]) -> str:
+    return str((context.get("features") or {}).get("session_id") or MAIN_SESSION)
+
+
+def _thread_items(twin_id: str, limit: int = 50, session: str | None = None) -> list[dict[str, Any]]:
     """Every line of the conversation, oldest first, assembled from the ledger.
 
     A turn they started is one context (what they said) and at most one answer: the judgment
     sealed for it when the reply carried a claim, otherwise the reply kept on the context. Both
     are never shown, or the same answer appears twice.
+
+    `session` scopes the thread to one chat window. The main session also carries everything
+    the twin raised on its own (notes, briefs, claims, asks); side sessions only hold the turns
+    typed in them. Memory is shared across all of them either way.
     """
+    sess = session or MAIN_SESSION
+    is_main = sess == MAIN_SESSION
     items: list[dict[str, Any]] = []
-    judgments = _store.list_judgments(twin_id)
+    judgments = _store.list_judgments(twin_id) if is_main else []
     spoken_for = {j["context_id"] for j in judgments
                   if j.get("spoke") and j.get("utterance_text")}
 
-    for context in _store.list_contexts(twin_id, trigger="told", limit=limit):
+    fetch = limit if is_main else min(2000, max(limit * 6, 300))
+    for context in _store.list_contexts(twin_id, trigger="told", limit=fetch):
+        if _ctx_session(context) != sess:
+            continue
         items.append({
             "kind": "said_by_user",
             "at": context["observed_at"],
@@ -2358,7 +2374,13 @@ def _thread_items(twin_id: str, limit: int = 50) -> list[dict[str, Any]]:
                 "text": features["reply"],
                 "bubbles": features.get("bubbles") or voice.bubbles(features["reply"]),
                 "why_not": features.get("unjudgeable"),
+                "people": features.get("people") or None,
+                "people_query": features.get("people_query") or None,
             })
+
+    if not is_main:
+        items.sort(key=lambda row: (str(row["at"]), 0 if row["kind"] == "said_by_user" else 1))
+        return items[-limit:]
 
     for note in _store.list_contexts(twin_id, trigger="note", limit=limit):
         features = note.get("features") or {}
@@ -2414,8 +2436,33 @@ def _thread_items(twin_id: str, limit: int = 50) -> list[dict[str, Any]]:
     return items[-limit:]
 
 
+@app.get("/v1/twins/{twin_id}/sessions")
+def list_chat_sessions(twin_id: str) -> dict[str, Any]:
+    """Chat windows for this twin, newest first. All of them share one memory."""
+    _twin_or_404(twin_id)
+    groups: dict[str, dict[str, Any]] = {}
+    for ctx in _store.list_contexts(twin_id, trigger="told", limit=2000):
+        sid = _ctx_session(ctx)
+        feats = ctx.get("features") or {}
+        if feats.get("session_deleted"):
+            continue
+        at = str(ctx.get("observed_at") or "")
+        g = groups.get(sid)
+        if g is None:
+            title = re.sub(r"\s+", " ", str(ctx.get("state_text") or "")).strip()[:28]
+            groups[sid] = {"id": sid, "title": title, "created_at": at, "updated_at": at, "turns": 1}
+        else:
+            g["updated_at"] = at
+            g["turns"] += 1
+    main = groups.pop(MAIN_SESSION, None)
+    others = sorted(groups.values(), key=lambda g: g["updated_at"], reverse=True)
+    head = main or {"id": MAIN_SESSION, "title": "", "created_at": "", "updated_at": "", "turns": 0}
+    head["main"] = True
+    return {"sessions": [head, *others[:60]]}
+
+
 @app.get("/v1/twins/{twin_id}/messages")
-def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
+def messages(twin_id: str, limit: int = 50, session: str | None = None) -> dict[str, Any]:
     """The conversation, oldest first. This is what the main screen renders.
 
     A thread rather than a daily digest. The twin speaks first and often — most of what is
@@ -2428,7 +2475,16 @@ def messages(twin_id: str, limit: int = 50) -> dict[str, Any]:
     thing on screen has to be the thing on the record.
     """
     _twin_or_404(twin_id)
-    items = _thread_items(twin_id, limit)
+    items = _thread_items(twin_id, limit, session=session)
+    if session and session != MAIN_SESSION:
+        return {
+            "twin_id": twin_id,
+            "messages": items,
+            "while_you_were_away": None,
+            "held_today": 0,
+            "stage": _stage_for(twin_id).as_dict(),
+            "session": session,
+        }
     held = _held_only(_store.list_judgments(twin_id, since=_day_start(_now()), spoke=False))
 
     # What it swallowed because they had asked not to be disturbed. Shown at the top of the
@@ -3723,6 +3779,40 @@ async def _start_people_scheduler() -> None:
 
 class AgentRunBody(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)
+    session_id: str | None = Field(default=None, max_length=64)
+
+
+class PeopleSuggestBody(BaseModel):
+    session_id: str | None = Field(default=None, max_length=64)
+    refresh: bool = False
+
+
+def _clean_session_id(raw: str | None) -> str:
+    sid = re.sub(r"[^a-zA-Z0-9_-]", "", str(raw or ""))[:64]
+    return sid or MAIN_SESSION
+
+
+def _compact_people(search: dict[str, Any]) -> list[dict[str, Any]]:
+    """What the inline people card needs, small enough to keep on the turn's context."""
+    out: list[dict[str, Any]] = []
+    for m in (search.get("matches") or [])[:8]:
+        if not isinstance(m, dict):
+            continue
+        out.append({
+            "id": m.get("id"),
+            "name": m.get("name"),
+            "roleZh": m.get("roleZh") or m.get("roleEn") or "",
+            "roleEn": m.get("roleEn") or m.get("roleZh") or "",
+            "org": m.get("org") or "",
+            "platform": m.get("platform") or "",
+            "location": m.get("location") or "",
+            "email": m.get("email") or None,
+            "source_url": m.get("source_url") or None,
+            "evidenceZh": str(m.get("evidenceZh") or m.get("evidenceEn") or "")[:220],
+            "evidenceEn": str(m.get("evidenceEn") or m.get("evidenceZh") or "")[:220],
+            "warm": m.get("warm") or None,
+        })
+    return out
 
 
 class BrowserStartBody(BaseModel):
@@ -3744,6 +3834,7 @@ class OneClickOAuthBody(BaseModel):
 def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
     """Stream autonomous multi-step LLM Function-Calling execution (Memory -> People -> Cloud Browser -> Email)."""
     twin = _twin_or_404(twin_id)
+    session_id = _clean_session_id(body.session_id)
     _maybe_capture_followup(twin_id, body.prompt, twin.get("timezone"))
     if incoming.classify(body.prompt) not in ("path", "link"):
         threading.Thread(
@@ -3794,6 +3885,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
 
     def _persisting_stream():
         saved_answer = False
+        people_card: dict[str, Any] = {}
         for chunk in agent_runtime.stream_agent_run(
             twin_id,
             body.prompt,
@@ -3801,27 +3893,40 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
             memory_recall_fn=_recall,
             imap_config=_mail_config_for(twin_id),
             connectors_mod=connectors,
-            history=_history(twin_id)[-24:],
+            history=_history(twin_id, session_id)[-24:],
             twin_profile=twin,
             history_search_fn=_search_full_history,
         ):
+            if chunk.startswith("event: workspace\n"):
+                try:
+                    ws_payload = json.loads(chunk.split("data: ", 1)[1].split("\n", 1)[0])
+                    if ws_payload.get("mode") == "results" and isinstance(ws_payload.get("search"), dict):
+                        people_card["people"] = _compact_people(ws_payload["search"])
+                        people_card["query"] = str(ws_payload["search"].get("query") or "")[:160]
+                except Exception:
+                    pass
             if not saved_answer and chunk.startswith("event: answer\n"):
                 try:
                     data_line = chunk.split("data: ", 1)[1].split("\n", 1)[0]
                     payload = json.loads(data_line)
                     ans_text = str(payload.get("text") or "").strip()
                     if ans_text:
+                        feats: dict[str, Any] = {
+                            "reply": ans_text,
+                            "bubbles": voice.bubbles(ans_text),
+                            "agent": True,
+                            "session_id": session_id,
+                        }
+                        if people_card.get("people"):
+                            feats["people"] = people_card["people"]
+                            feats["people_query"] = people_card.get("query")
                         _store.add_context({
                             "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
                             "twin_id": twin_id,
                             "state_text": body.prompt,
                             "trigger": "told",
                             "observed_at": _now(),
-                            "features": {
-                                "reply": ans_text,
-                                "bubbles": voice.bubbles(ans_text),
-                                "agent": True,
-                            },
+                            "features": feats,
                         })
                         saved_answer = True
                 except Exception:
@@ -3832,6 +3937,29 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
         _persisting_stream(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/v1/twins/{twin_id}/people/suggestions")
+def people_suggestions(twin_id: str, body: PeopleSuggestBody | None = None) -> dict[str, Any]:
+    """Three people-search prompts written for this person: who they are, what the sea holds, what they just talked about."""
+    twin = _twin_or_404(twin_id)
+    b = body or PeopleSuggestBody()
+    memory_lines: list[str] = []
+    try:
+        scene = _memory.scene(twin_id, "我正在做的项目 赛道 阶段 需要找什么人")
+        for part in (scene.get("profile"), scene.get("recall")):
+            if part:
+                memory_lines.append(str(part)[:900])
+    except Exception:
+        pass
+    recent = [f"{role}: {text[:200]}" for role, text in _history(twin_id, _clean_session_id(b.session_id))[-10:]]
+    return agent_runtime.people_prompt_suggestions(
+        twin_id,
+        profile=twin,
+        memory="\n".join(memory_lines),
+        recent=recent,
+        refresh=b.refresh,
     )
 
 
