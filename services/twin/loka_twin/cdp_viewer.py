@@ -244,7 +244,7 @@ async def stream_cdp_to_websocket(
             "Page.startScreencast",
             {
                 "format": "jpeg",
-                "quality": 70,
+                "quality": 58,
                 "maxWidth": VIEWPORT_W,
                 "maxHeight": VIEWPORT_H,
                 "everyNthFrame": 1,
@@ -255,22 +255,29 @@ async def stream_cdp_to_websocket(
         if cur_url:
             await websocket.send_json({"type": "url", "url": cur_url})
 
+        snapshot_in_flight = [False]
+        last_frame_at = [asyncio.get_running_loop().time()]
+
         async def _push_snapshot() -> None:
+            if snapshot_in_flight[0]:
+                return
+            snapshot_in_flight[0] = True
             try:
                 shot = await cdp.call(
                     "Page.captureScreenshot",
-                    {"format": "jpeg", "quality": 70},
+                    {"format": "jpeg", "quality": 58},
                     session_id=sid,
-                    timeout=5.0,
+                    timeout=4.0,
                 )
                 if shot.get("data"):
+                    last_frame_at[0] = asyncio.get_running_loop().time()
                     await websocket.send_json({"type": "frame", "data": shot["data"]})
             except Exception:
                 pass
+            finally:
+                snapshot_in_flight[0] = False
 
         await _push_snapshot()
-
-        last_frame_at = [asyncio.get_running_loop().time()]
 
         async def _cdp_to_client() -> None:
             while True:
@@ -315,7 +322,7 @@ async def stream_cdp_to_websocket(
                     )
                     await cdp.call(
                         "Page.startScreencast",
-                        {"format": "jpeg", "quality": 75, "maxWidth": rw, "maxHeight": rh, "everyNthFrame": 1},
+                        {"format": "jpeg", "quality": 58, "maxWidth": rw, "maxHeight": rh, "everyNthFrame": 1},
                         session_id=sid,
                     )
                     asyncio.create_task(_push_snapshot())
@@ -366,8 +373,12 @@ async def stream_cdp_to_websocket(
                         await cdp.call("Page.navigate", {"url": u}, session_id=sid)
                 elif kind == "reload":
                     await cdp.call("Page.reload", {}, session_id=sid)
-                if kind in ("mouse", "wheel", "key", "text", "navigate", "reload"):
+                if kind in ("mouse", "key", "text", "navigate", "reload"):
                     if kind != "mouse" or msg.get("event") == "mouseReleased":
+                        if asyncio.get_running_loop().time() - last_frame_at[0] >= 0.25:
+                            asyncio.create_task(_push_snapshot())
+                elif kind == "wheel":
+                    if asyncio.get_running_loop().time() - last_frame_at[0] >= 0.18:
                         asyncio.create_task(_push_snapshot())
 
         t1 = asyncio.create_task(_cdp_to_client())
@@ -861,10 +872,18 @@ def render_viewer_html(session_id: str) -> str:
       send({{ type: 'mouse', event: 'mouseMoved', x: p.x, y: p.y, button: 'left', clickCount: 0 }});
     }}
   }});
+  let wheelAccX = 0, wheelAccY = 0, wheelLastPos = {{ x: 400, y: 400 }}, wheelTimer = null;
   cv.addEventListener('wheel', (e) => {{
     e.preventDefault();
-    const p = coords(e);
-    send({{ type: 'wheel', x: p.x, y: p.y, deltaX: e.deltaX, deltaY: e.deltaY }});
+    wheelLastPos = coords(e);
+    wheelAccX += e.deltaX;
+    wheelAccY += e.deltaY;
+    if (!wheelTimer) {{
+      wheelTimer = setTimeout(() => {{
+        send({{ type: 'wheel', x: wheelLastPos.x, y: wheelLastPos.y, deltaX: Math.round(wheelAccX), deltaY: Math.round(wheelAccY) }});
+        wheelAccX = 0; wheelAccY = 0; wheelTimer = null;
+      }}, 45);
+    }}
   }}, {{ passive: false }});
 
   const SPECIAL_KEYS = new Set(['Backspace','Enter','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Delete','Home','End']);

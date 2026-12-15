@@ -29,15 +29,17 @@ def oauth_providers_status() -> dict[str, Any]:
     composio = bool(_env("LOKA_COMPOSIO_API_KEY"))
     google = bool(_env("LOKA_GOOGLE_CLIENT_ID") and _env("LOKA_GOOGLE_CLIENT_SECRET"))
     github = bool(_env("LOKA_GITHUB_CLIENT_ID") and _env("LOKA_GITHUB_CLIENT_SECRET"))
+    slack = bool(_env("LOKA_SLACK_CLIENT_ID") and _env("LOKA_SLACK_CLIENT_SECRET"))
     return {
         "composio_configured": composio,
         "google_oauth_configured": google,
         "github_oauth_configured": github,
+        "slack_oauth_configured": slack,
         "one_click_apps": {
             "mail": composio or google,
             "git": composio or github,
             "calendar": composio or google,
-            "slack": composio,
+            "slack": composio or slack,
             "notion": composio,
         },
     }
@@ -139,6 +141,23 @@ def initiate_one_click_oauth(
             "error": None,
         }
 
+    # 4. Direct Slack OAuth 2.0 (User Token for channels, DMs, history)
+    if scope == "slack" and _env("LOKA_SLACK_CLIENT_ID") and _env("LOKA_SLACK_CLIENT_SECRET"):
+        redirect_uri = f"{origin}/api/twin/v1/oauth/slack/callback"
+        state = _save_state(twin_id, "slack", redirect_uri, return_to)
+        params = urllib.parse.urlencode({
+            "client_id": _env("LOKA_SLACK_CLIENT_ID"),
+            "redirect_uri": redirect_uri,
+            "user_scope": "channels:read,channels:history,groups:read,groups:history,im:read,im:history,users:read",
+            "state": state,
+        })
+        return {
+            "configured": True,
+            "provider": "slack_oauth",
+            "url": f"https://slack.com/oauth/v2/authorize?{params}",
+            "error": None,
+        }
+
     return {"configured": False, "provider": "none", "url": None, "error": "oauth_not_configured"}
 
 
@@ -202,4 +221,36 @@ def exchange_google_code(code: str, state: str) -> dict[str, Any]:
         "access_token": access_token,
         "refresh_token": tok.get("refresh_token"),
         "email": me.get("email") or "Gmail",
+    }
+
+
+def exchange_slack_code(code: str, state: str) -> dict[str, Any]:
+    with _LOCK:
+        st = _OAUTH_STATES.pop(state, None)
+    if st is None:
+        raise ValueError("invalid_oauth_state")
+    with httpx.Client(timeout=TIMEOUT) as client:
+        resp = client.post(
+            "https://slack.com/api/oauth.v2.access",
+            data={
+                "client_id": _env("LOKA_SLACK_CLIENT_ID"),
+                "client_secret": _env("LOKA_SLACK_CLIENT_SECRET"),
+                "code": code,
+                "redirect_uri": st["redirect_uri"],
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if not data.get("ok"):
+            raise ValueError(f"slack_oauth_error:{data.get('error', 'unknown')}")
+        authed = data.get("authed_user") or {}
+        access_token = str(authed.get("access_token") or data.get("access_token") or "")
+        if not access_token:
+            raise ValueError("slack_missing_access_token")
+        team_name = str((data.get("team") or {}).get("name") or "Slack")
+    return {
+        "twin_id": st["twin_id"],
+        "return_to": st["return_to"],
+        "access_token": access_token,
+        "team": team_name,
     }

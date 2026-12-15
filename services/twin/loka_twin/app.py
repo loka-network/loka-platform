@@ -141,6 +141,7 @@ async def require_token(request: Request, call_next: Any) -> Any:
         "/v1/push/vapid-public-key",
         "/v1/oauth/google/callback",
         "/v1/oauth/github/callback",
+        "/v1/oauth/slack/callback",
         "/v1/outreach/x/callback",
     ) or path.startswith("/v1/browser/viewer/") or path.startswith("/v1/browser/cdp-stream/"):
         return await call_next(request)
@@ -3942,6 +3943,28 @@ async def google_oauth_callback(code: str = "", state: str = "") -> RedirectResp
     _note(
         tok["twin_id"],
         f"✅ Gmail（{tok['email']}）已一键授权连接成功！现在直接对我说「帮我看最近 7 天的未读邮件」或让我帮你起草发信即可。",
+    )
+    return RedirectResponse(url=tok["return_to"], status_code=302)
+
+
+@app.get("/v1/oauth/slack/callback")
+async def slack_oauth_callback(code: str = "", state: str = "") -> RedirectResponse:
+    if not code or not state:
+        return RedirectResponse(url="/twin?connect_error=slack", status_code=302)
+    try:
+        tok = await run_in_threadpool(composio_oauth.exchange_slack_code, code, state)
+    except Exception:
+        return RedirectResponse(url="/twin?connect_error=slack", status_code=302)
+    connectors.hold(
+        tok["twin_id"],
+        "slack",
+        {"method": "token", "token": tok["access_token"]},
+        f"Slack · {tok['team']}",
+    )
+    _store.set_grant(tok["twin_id"], "slack", True)
+    _note(
+        tok["twin_id"],
+        f"✅ Slack（{tok['team']}）已一键授权连接成功！现在直接对我说「帮我看看最近 Slack 频道的讨论」即可。",
     )
     return RedirectResponse(url=tok["return_to"], status_code=302)
 

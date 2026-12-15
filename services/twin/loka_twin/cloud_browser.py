@@ -473,7 +473,7 @@ def inspect_and_act(
     return {
         "session": session,
         "title": title,
-        "snippet": snippet[:600],
+        "snippet": snippet[:12000],
         "needs_takeover": needs_login,
     }
 

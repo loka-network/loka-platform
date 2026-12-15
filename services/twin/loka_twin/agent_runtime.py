@@ -224,15 +224,28 @@ TWIN_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "read_slack",
+            "description": "Read recent messages from the user's connected Slack channels and DMs to answer questions or learn from their work discussions.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string", "description": "Optional topic or keyword to focus on."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "request_oauth_connection",
-            "description": "Display a 1-click official OAuth authorization button directly inside this chat reply so the user can connect Gmail or GitHub right now without leaving chat.",
+            "description": "Display a 1-click official OAuth authorization button directly inside this chat reply so the user can connect Gmail, GitHub, or Slack right now without leaving chat.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "provider": {
                         "type": "string",
-                        "enum": ["mail", "git"],
-                        "description": "'mail' for Gmail, 'git' for GitHub.",
+                        "enum": ["mail", "git", "slack"],
+                        "description": "'mail' for Gmail, 'git' for GitHub, 'slack' for Slack.",
                     },
                 },
                 "required": ["provider"],
@@ -336,8 +349,12 @@ def _tool_label(name: str, args: dict[str, Any], is_zh: bool) -> str:
         return "读取并分析最近邮箱邮件" if is_zh else "Reading & analyzing recent emails"
     if name == "read_github":
         return "读取 GitHub 仓库与最近提交" if is_zh else "Reading GitHub repos & recent commits"
+    if name == "read_slack":
+        return "读取 Slack 频道与聊天记录" if is_zh else "Reading Slack channels & messages"
     if name == "request_oauth_connection":
         p = str(args.get("provider") or "mail")
+        if p == "slack":
+            return "准备一键授权 Slack" if is_zh else "Preparing 1-click Slack OAuth"
         return ("准备一键授权 Gmail" if p == "mail" else "准备一键授权 GitHub") if is_zh else (
             "Preparing 1-click Gmail OAuth" if p == "mail" else "Preparing 1-click GitHub OAuth"
         )
@@ -620,6 +637,23 @@ def _execute_tool(
         except Exception as exc:
             return {"connected": True, "error": str(exc)[:220]}, None, "done"
 
+    if name == "read_slack":
+        if connectors_mod is None:
+            return {"connected": False}, None, "done"
+        sl = connectors_mod.held(twin_id, "slack")
+        tok = str(((sl or {}).get("config") or {}).get("token") or "")
+        if not tok:
+            return {
+                "connected": False,
+                "action": {"type": "oauth", "scope": "slack", "labelZh": "一键授权 Slack", "labelEn": "Connect Slack"},
+                "hint": "Slack not connected yet. Tell the user to click the inline 'Connect Slack' button right below this reply.",
+            }, None, "done"
+        try:
+            doc = connectors_mod.slack_fetch(tok)
+            return {"connected": True, "account": sl.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
+        except Exception as exc:
+            return {"connected": True, "error": str(exc)[:220]}, None, "done"
+
     if name == "request_oauth_connection":
         provider = str(args.get("provider") or "mail").strip().lower()
         if provider == "git":
@@ -628,6 +662,13 @@ def _execute_tool(
                 "provider": "git",
                 "action": {"type": "oauth", "scope": "git", "labelZh": "一键授权 GitHub", "labelEn": "Connect GitHub"},
                 "instruction": "The 'Connect GitHub' button is now attached directly below your reply. Tell the user concisely to click it.",
+            }, None, "done"
+        if provider == "slack":
+            return {
+                "ready": True,
+                "provider": "slack",
+                "action": {"type": "oauth", "scope": "slack", "labelZh": "一键授权 Slack", "labelEn": "Connect Slack"},
+                "instruction": "The 'Connect Slack' button is now attached directly below your reply. Tell the user concisely to click it.",
             }, None, "done"
         return {
             "ready": True,
@@ -756,6 +797,8 @@ def stream_agent_run(
     base, key, model = cfg
     gh_held = connectors_mod.held(twin_id, "git") if connectors_mod is not None else None
     gh_account = (gh_held or {}).get("account") if ((gh_held or {}).get("config") or {}).get("token") else None
+    sl_held = connectors_mod.held(twin_id, "slack") if connectors_mod is not None else None
+    sl_account = (sl_held or {}).get("account") if ((sl_held or {}).get("config") or {}).get("token") else None
     mail_account = (imap_config or {}).get("user") if imap_config else None
     profile_name = (twin_profile or {}).get("display_name") or ""
     profile_about = (twin_profile or {}).get("about") or ""
@@ -765,7 +808,8 @@ def stream_agent_run(
         f"- User: {profile_name or 'Owner'}" + (f" ({profile_about[:180]})" if profile_about else "") + "\n"
         f"- Gmail status: {'CONNECTED (' + str(mail_account) + ')' if mail_account else 'NOT CONNECTED (call request_oauth_connection with provider=mail when user wants to connect/read mail)'}\n"
         f"- GitHub status: {'CONNECTED (' + str(gh_account) + ')' if gh_account else 'NOT CONNECTED (call request_oauth_connection with provider=git when user wants to connect/read GitHub)'}\n"
-        f"- Cloud Browser: AVAILABLE (call browser_inspect_and_act for X/Twitter, LinkedIn, Slack, or any web page)\n"
+        f"- Slack status: {'CONNECTED (' + str(sl_account) + ')' if sl_account else 'NOT CONNECTED (call request_oauth_connection with provider=slack when user wants to connect/read Slack)'}\n"
+        f"- Cloud Browser: AVAILABLE (call browser_inspect_and_act for X/Twitter, LinkedIn, Feishu, Notion, or any web page)\n"
     )
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT + live_context}]
