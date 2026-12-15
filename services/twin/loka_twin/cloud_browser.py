@@ -438,8 +438,13 @@ def inspect_and_act(
             except Exception:
                 pass
 
-    low_hay = f"{url} {title} {snippet}".lower()
-    if any(k in low_hay for k in ("authwall", "sign in", "log in", "login", "join linkedin", "checkpoint", "captcha")):
+    low_url = url.lower()
+    low_hay = f"{url} {title} {snippet[:600]}".lower()
+    if any(k in low_url for k in ("/login", "/signin", "/authwall", "/checkpoint", "/i/flow/login")):
+        needs_login = True
+    elif len(snippet.strip()) < 450 and any(
+        k in low_hay for k in ("authwall", "sign in", "log in", "login", "join linkedin", "checkpoint", "captcha")
+    ):
         needs_login = True
     if any(dom in url.lower() for dom in ("linkedin.com", "x.com", "twitter.com")) and (
         "dm" in goal.lower() or "私信" in goal or "发消息" in goal or text
