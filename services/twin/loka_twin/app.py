@@ -241,7 +241,12 @@ def _is_material(context: dict[str, Any]) -> bool:
             and not (context.get("features") or {}).get("self_written"))
 
 
-def _note(twin_id: str, text: str, job: dict[str, Any] | None = None) -> None:
+def _note(
+    twin_id: str,
+    text: str,
+    job: dict[str, Any] | None = None,
+    cards: list[dict[str, Any]] | None = None,
+) -> None:
     """Something it says on its own, unprompted and with no claim in it: coming back to say a
     reading is done, or that it looked and found nothing.
 
@@ -249,11 +254,17 @@ def _note(twin_id: str, text: str, job: dict[str, Any] | None = None) -> None:
     stage sat on that promise forever and the failure was a grey line in a corner of the desk.
     A person who goes off to look something up comes back either way.
     """
+    feats: dict[str, Any] = {
+        "reply": text,
+        "bubbles": voice.bubbles(text),
+        "job_id": (job or {}).get("job_id"),
+    }
+    if cards:
+        feats["proactive_cards"] = cards
     _store.add_context({
         "context_id": f"ctx_{uuid.uuid4().hex[:8]}", "twin_id": twin_id, "state_text": "",
         "trigger": "note", "observed_at": _now(),
-        "features": {"reply": text, "bubbles": voice.bubbles(text),
-                     "job_id": (job or {}).get("job_id")},
+        "features": feats,
     })
 
 
@@ -2391,6 +2402,7 @@ def _thread_items(twin_id: str, limit: int = 50, session: str | None = None) -> 
                 "text": features["reply"],
                 "bubbles": features.get("bubbles") or voice.bubbles(features["reply"]),
                 "why_not": "note",
+                "proactive_cards": features.get("proactive_cards") or None,
             })
 
     for judgment in judgments:
@@ -3695,8 +3707,11 @@ async def _start_people_scheduler() -> None:
                             people_store=_people_store,
                             connectors_mod=connectors,
                             llm_backend=_backend,
+                            twin_profile=twin_rec,
+                            memory_text=_memory_brief_text(tid),
+                            recent_history=_history(tid)[-12:],
                         )
-                        await run_in_threadpool(_note, tid, brief["body"])
+                        await run_in_threadpool(_note, tid, brief["body"], None, brief.get("cards"))
                         await run_in_threadpool(_proactive_store.mark_brief_sent, tid, kind_to_send, today_str)
                         await push_hub.deliver(
                             tid,
@@ -4303,6 +4318,22 @@ def update_proactive_settings(twin_id: str, body: ProactiveSettingsBody) -> dict
     return {"twin_id": twin_id, "settings": updated}
 
 
+class ProactiveFeedbackBody(BaseModel):
+    card_id: str = Field(min_length=1, max_length=64)
+    verdict: Literal["up", "down", "correct"]
+    correction: str = Field(default="", max_length=300)
+    card_title: str = Field(default="", max_length=160)
+    card_kind: str = Field(default="", max_length=32)
+
+
+def _memory_brief_text(twin_id: str) -> str:
+    try:
+        scene = _memory.scene(twin_id, "当前项目 关注方向 投资人 合作目标")
+        return "\n".join(str(p)[:600] for p in (scene.get("profile"), scene.get("recall")) if p)
+    except Exception:
+        return ""
+
+
 @app.post("/v1/twins/{twin_id}/proactive/brief")
 async def trigger_proactive_brief(
     twin_id: str, body: ProactiveBriefTriggerBody | None = None
@@ -4319,8 +4350,11 @@ async def trigger_proactive_brief(
         people_store=_people_store,
         connectors_mod=connectors,
         llm_backend=_backend,
+        twin_profile=twin,
+        memory_text=_memory_brief_text(twin_id),
+        recent_history=_history(twin_id)[-12:],
     )
-    await run_in_threadpool(_note, twin_id, brief["body"])
+    await run_in_threadpool(_note, twin_id, brief["body"], None, brief.get("cards"))
     await push_hub.deliver(
         twin_id,
         source="proactive-brief",
@@ -4331,6 +4365,29 @@ async def trigger_proactive_brief(
         payload={"kind": kind, "counts": brief["counts"]},
     )
     return {"ok": True, "brief": brief}
+
+
+@app.post("/v1/twins/{twin_id}/proactive/feedback")
+async def submit_proactive_feedback(twin_id: str, body: ProactiveFeedbackBody) -> dict[str, Any]:
+    """Record like / dislike / correction on a proactive card and learn it into 15D Memory Sea."""
+    twin = _twin_or_404(twin_id)
+    res = proactive_engine.record_card_feedback(
+        twin_id,
+        card_id=body.card_id,
+        verdict=body.verdict,
+        correction=body.correction,
+        card_title=body.card_title,
+        card_kind=body.card_kind,
+    )
+    mem_txt = res.get("memory_text")
+    if mem_txt:
+        threading.Thread(
+            target=_remember_safely,
+            args=(_memory.ingest, twin_id, mem_txt),
+            kwargs={"owner_name": twin.get("display_name"), "zone": twin.get("timezone")},
+            daemon=True,
+        ).start()
+    return res
 
 
 @app.get("/v1/twins/{twin_id}/proactive/followups")

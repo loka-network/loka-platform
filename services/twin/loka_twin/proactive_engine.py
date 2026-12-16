@@ -517,6 +517,9 @@ def compose_daily_brief(
     people_store: Any = None,
     connectors_mod: Any = None,
     llm_backend: Any = None,
+    twin_profile: dict[str, Any] | None = None,
+    memory_text: str = "",
+    recent_history: list[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Build a Today AI-style Morning Brief or Evening Wrap-up from real live signals."""
     kind = "evening" if kind == "evening" else "morning"
@@ -603,13 +606,24 @@ def compose_daily_brief(
         for c in contacts_pending[:4]:
             lines.append(f"• {c.get('name', '')}（{c.get('status', '')}）— {c.get('role', '')}")
 
-    if not followups and not emails and not contacts_pending:
+    cards = build_proactive_cards(
+        twin_id,
+        twin_profile=twin_profile or {"display_name": twin_name},
+        memory_text=memory_text,
+        recent_history=recent_history or [],
+        people_store=people_store,
+        max_radar=2,
+    )
+
+    if not followups and not emails and not contacts_pending and not cards:
         if kind == "morning":
             lines.append("\n• 暂时没有积压的紧急邮件或待跟进事项，今天可以专注推进主线工作。")
             lines.append("• 聊天里随口告诉我「明天提醒我… / 2 小时后跟进…」，我会自动帮你盯着进度。")
         else:
             lines.append("\n• 今天所有已知跟进项都已清空，好好休息。")
             lines.append("• 如果明天有要紧的邮件、找人或日程，现在说一句我记进明早晨报里。")
+    elif not followups and not emails and not contacts_pending and cards:
+        lines.append("\n结合你的身份目标与近期动态，我替你挑出下面几件值得现在关注的行业雷达与下一步动作（可直接点赞、纠正偏好或一键执行）：")
 
     fallback_body = "\n".join(lines)
 
@@ -638,12 +652,14 @@ def compose_daily_brief(
         "kind": kind,
         "title": title,
         "body": body,
+        "cards": cards,
         "date": local_now.strftime("%Y-%m-%d"),
         "counts": {
             "followups": len(followups),
             "emails": len(emails),
             "contacts": len(contacts_pending),
             "schedules": len(schedules),
+            "cards": len(cards),
         },
         "generated_at": _utc_now().isoformat(),
     }
@@ -927,3 +943,221 @@ def patrol_github(
         "body": f"🐙 刚监测到你关注的仓库有新进展：\n{summary}\n\n需要我帮你看具体改动或总结影响吗？",
         "memory_text": f"GitHub 动态：{summary[:180]}",
     }]
+
+
+# ═══════════ Personalized Project/News Radar + Next-Step Cards + Feedback ═══════════
+
+_SEEN_RADAR_URLS: dict[str, set[str]] = {}
+_FEEDBACK_PREFS: dict[str, list[dict[str, str]]] = {}
+
+
+def record_card_feedback(
+    twin_id: str,
+    *,
+    card_id: str,
+    verdict: str,
+    correction: str = "",
+    card_title: str = "",
+    card_kind: str = "",
+) -> dict[str, Any]:
+    """Store user like/dislike/correction for a proactive card and return a memory line."""
+    v = verdict if verdict in ("up", "down", "correct") else "up"
+    corr = (correction or "").strip()[:300]
+    with _PATROL_LOCK:
+        prefs = _FEEDBACK_PREFS.setdefault(twin_id, [])
+        prefs.append({
+            "card_id": card_id,
+            "verdict": v,
+            "correction": corr,
+            "title": card_title[:120],
+            "kind": card_kind[:32],
+            "at": _utc_now().isoformat(),
+        })
+        if len(prefs) > 50:
+            del prefs[:-50]
+
+    if v == "up":
+        mem = f"用户赞同了主动推荐「{card_title}」（类别：{card_kind or 'radar'}），以后可多关注类似方向。"
+    elif v == "down":
+        mem = f"用户否定了主动推荐「{card_title}」（类别：{card_kind or 'radar'}），以后减少推送这类泛泛或不相关的内容。"
+    else:
+        mem = f"用户纠正了分身的主动关注偏好（针对「{card_title}」）：{corr}"
+    return {"ok": True, "card_id": card_id, "verdict": v, "correction": corr, "memory_text": mem}
+
+
+def _extract_radar_topics(
+    twin_id: str,
+    twin_profile: dict[str, Any],
+    memory_text: str,
+    recent_history: list[tuple[str, str]],
+) -> list[str]:
+    """Derive 1-2 concrete search queries tailored to this user's identity, memory, and recent chat."""
+    about = str(twin_profile.get("about") or twin_profile.get("resident_context") or "").strip()
+    current = str(twin_profile.get("current_thing") or "").strip()
+    recent_user = " ".join(txt for role, txt in recent_history[-8:] if role == "user")[:400]
+    with _PATROL_LOCK:
+        prefs = list(_FEEDBACK_PREFS.get(twin_id, []))[-5:]
+    corrections = " ".join(p["correction"] for p in prefs if p.get("correction"))
+
+    combined = " | ".join(x for x in (corrections, current, about, recent_user, memory_text[:300]) if x).strip()
+    if not combined:
+        return []
+
+    topics: list[str] = []
+    if corrections:
+        topics.append(corrections[:80])
+    if current:
+        topics.append(current[:80])
+    elif about:
+        first_clause = re.split(r"[，,。.;；\n]", about)[0].strip()
+        if first_clause:
+            topics.append(first_clause[:64])
+
+    if recent_user and len(topics) < 2:
+        m = re.search(r"((?:AI|Web3|DePIN|Agent|FP8|PoUW|LLM|SaaS|Crypto|算力|融资|投资|模型)[^\n，。！？,!?]{2,28})", recent_user, re.I)
+        if m:
+            cand = m.group(1).strip()
+            if all(cand.lower() not in t.lower() for t in topics):
+                topics.append(cand)
+
+    return [t for t in topics if len(t) >= 2][:2]
+
+
+def _search_radar_items(query: str, *, limit: int = 4) -> list[dict[str, str]]:
+    """Query Exa (recent 7 days) or self-hosted SearXNG for fresh projects/news."""
+    import os
+    import httpx
+
+    exa_key = os.getenv("LOKA_EXA_API_KEY", "").strip()
+    if exa_key:
+        try:
+            since = (_utc_now() - timedelta(days=7)).strftime("%Y-%m-%dT00:00:00.000Z")
+            resp = httpx.post(
+                "https://api.exa.ai/search",
+                headers={"x-api-key": exa_key, "Content-Type": "application/json"},
+                json={
+                    "query": f"{query} latest project launch funding news",
+                    "numResults": limit,
+                    "startPublishedDate": since,
+                    "contents": {"text": {"maxCharacters": 360}},
+                },
+                timeout=12.0,
+            )
+            if resp.status_code == 200:
+                rows = (resp.json() or {}).get("results") or []
+                out: list[dict[str, str]] = []
+                for r in rows:
+                    url = str(r.get("url") or "").strip()
+                    title = str(r.get("title") or "").strip()
+                    text = str(r.get("text") or "").strip().replace("\n", " ")[:220]
+                    if url and title:
+                        out.append({"title": title[:110], "url": url, "snippet": text})
+                if out:
+                    return out
+        except Exception as exc:
+            log.debug("Exa radar query failed: %s", exc)
+
+    searx = os.getenv("LOKA_SEARXNG_URL", "").strip().rstrip("/")
+    if searx:
+        try:
+            resp = httpx.get(
+                f"{searx}/search",
+                params={"q": f"{query} news launch", "format": "json", "time_range": "week"},
+                timeout=10.0,
+            )
+            if resp.status_code == 200:
+                rows = (resp.json() or {}).get("results") or []
+                out = []
+                for r in rows[:limit]:
+                    url = str(r.get("url") or "").strip()
+                    title = str(r.get("title") or "").strip()
+                    text = str(r.get("content") or "").strip().replace("\n", " ")[:220]
+                    if url and title:
+                        out.append({"title": title[:110], "url": url, "snippet": text})
+                return out
+        except Exception as exc:
+            log.debug("SearXNG radar query failed: %s", exc)
+    return []
+
+
+def build_proactive_cards(
+    twin_id: str,
+    *,
+    twin_profile: dict[str, Any],
+    memory_text: str = "",
+    recent_history: list[tuple[str, str]] | None = None,
+    people_store: Any = None,
+    max_radar: int = 2,
+) -> list[dict[str, Any]]:
+    """Generate personalized proactive cards: Next-Step actions + Live Project/News Radar."""
+    cards: list[dict[str, Any]] = []
+    history = recent_history or []
+
+    # 1. Next-step card from contacts / recent searches
+    if people_store is not None:
+        try:
+            contacts = people_store.list_contacts(twin_id)
+            drafts = [c for c in contacts if c.get("status") in ("draft_ready", "drafting")]
+            if drafts:
+                names = "、".join(str(c.get("person", {}).get("name") or c.get("name") or "") for c in drafts[:3] if (c.get("person", {}).get("name") or c.get("name")))
+                cards.append({
+                    "id": f"pc_{uuid.uuid4().hex[:8]}",
+                    "kind": "next_step",
+                    "badge": "下一步建议",
+                    "title": f"有 {len(drafts)} 份外联草稿待你确认发送",
+                    "why": f"已为 {names or '候选人'} 准备好定制开场白，趁热度发出去更容易拿到回复。",
+                    "summary": f"涉及联系人：{names}" if names else "可直接批量确认发送，或先让我微调措辞。",
+                    "action_label": "一键发送草稿",
+                    "action_prompt": "帮我把待确认的外联草稿展示出来，确认没问题就直接发出去。",
+                })
+            else:
+                searches = people_store.list_searches(twin_id)
+                if searches:
+                    latest = searches[0]
+                    matches = latest.get("matches") or []
+                    if matches:
+                        top_names = "、".join(str(m.get("name") or "") for m in matches[:3] if m.get("name"))
+                        cards.append({
+                            "id": f"pc_{uuid.uuid4().hex[:8]}",
+                            "kind": "opportunity",
+                            "badge": "人脉机会",
+                            "title": f"上次找到的 {len(matches)} 位匹配人选还未联系",
+                            "why": f"检索「{str(latest.get('query') or '')[:32]}」找到了 {top_names}，建议先给前 2 位写一版定制开场白。",
+                            "summary": f"优先推荐：{top_names}",
+                            "action_label": "一键起草开场白",
+                            "action_prompt": f"帮我给上次找到的 {top_names} 起草定制外联开场白，先给我看内容。",
+                        })
+        except Exception:
+            pass
+
+    # 2. Personalized Project / News Radar cards
+    topics = _extract_radar_topics(twin_id, twin_profile, memory_text, history)
+    with _PATROL_LOCK:
+        seen_urls = _SEEN_RADAR_URLS.setdefault(twin_id, set())
+
+    radar_added = 0
+    for topic in topics:
+        if radar_added >= max_radar:
+            break
+        hits = _search_radar_items(topic, limit=4)
+        for h in hits:
+            if radar_added >= max_radar:
+                break
+            url = h["url"]
+            if url in seen_urls:
+                continue
+            seen_urls.add(url)
+            cards.append({
+                "id": f"pc_{uuid.uuid4().hex[:8]}",
+                "kind": "radar",
+                "badge": "行业雷达",
+                "title": h["title"],
+                "why": f"与你正在关注的「{topic}」高度相关，来自近期全网公开动态。",
+                "summary": h["snippet"] or "点击一键深挖，我用内置浏览器读完原文并提炼对你有用的结论。",
+                "source_url": url,
+                "action_label": "一键深挖解读",
+                "action_prompt": f"帮我打开并深入解读这篇最新动态：{url}（标题：{h['title']}），结合我当前做的项目说说有什么机会或启发。",
+            })
+            radar_added += 1
+
+    return cards
