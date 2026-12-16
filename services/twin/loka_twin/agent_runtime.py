@@ -837,7 +837,17 @@ def _execute_tool(
                 "hint": "GitHub not connected yet. Tell the user to click the inline 'Connect GitHub' button right below this reply. NEVER tell the user to open Settings.",
             }, None, "done"
         try:
-            doc = connectors_mod.github_fetch(tok)
+            def _save_gh(new_tok: str, new_ref: str | None) -> None:
+                updated = {**((gh or {}).get("config") or {}), "token": new_tok}
+                if new_ref:
+                    updated["refresh_token"] = new_ref
+                connectors_mod.hold(twin_id, "git", updated, str((gh or {}).get("account") or "GitHub"))
+
+            doc = connectors_mod.github_fetch(
+                tok,
+                ((gh or {}).get("config") or {}).get("refresh_token"),
+                on_refresh=_save_gh,
+            )
             return {"connected": True, "account": gh.get("account"), "excerpt": str(doc.get("excerpt") or "")[:2000]}, None, "done"
         except Exception as exc:
             return {
@@ -881,7 +891,20 @@ def _execute_tool(
             }, None, "done"
         try:
             if cfg.get("method") == "google_oauth" and cfg.get("access_token"):
-                doc = connectors_mod.gcal_fetch(cfg["access_token"], cfg.get("refresh_token"), account=str(cal.get("account") or "Google Calendar"))
+                def _save_cal(new_tok: str) -> None:
+                    connectors_mod.hold(
+                        twin_id,
+                        "calendar",
+                        {**cfg, "access_token": new_tok},
+                        str(cal.get("account") or "Google Calendar"),
+                    )
+
+                doc = connectors_mod.gcal_fetch(
+                    cfg["access_token"],
+                    cfg.get("refresh_token"),
+                    account=str(cal.get("account") or "Google Calendar"),
+                    on_refresh=_save_cal,
+                )
             else:
                 doc = connectors_mod.calendar_fetch(cfg["url"])
             return {"connected": True, "account": cal.get("account"), "excerpt": str(doc.get("excerpt") or "")[:6000]}, None, "done"
@@ -906,7 +929,22 @@ def _execute_tool(
             }, None, "done"
         try:
             q = str(args.get("query") or "").strip()
-            doc = connectors_mod.gdrive_fetch(tok, query=q, max_chars=10000)
+
+            def _save_gd(new_tok: str) -> None:
+                connectors_mod.hold(
+                    twin_id,
+                    "gdrive",
+                    {**cfg, "access_token": new_tok},
+                    str(gd.get("account") or "Google Drive"),
+                )
+
+            doc = connectors_mod.gdrive_fetch(
+                tok,
+                cfg.get("refresh_token"),
+                query=q,
+                max_chars=10000,
+                on_refresh=_save_gd,
+            )
             return {"connected": True, "account": gd.get("account"), "excerpt": str(doc.get("excerpt") or "")[:10000]}, None, "done"
         except Exception as exc:
             return {

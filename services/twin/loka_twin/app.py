@@ -865,7 +865,7 @@ class Connect(BaseModel):
 
 def _fetcher(scope: str, config: dict[str, Any]) -> Callable[[], dict[str, Any]]:
     if scope == "git":
-        return lambda: connectors.github_fetch(config["token"])
+        return lambda: connectors.github_fetch(config["token"], config.get("refresh_token"))
     if scope == "mail":
         return lambda: connectors.mail_fetch(config["provider"], config.get("host"),
                                              config["user"], config["password"])
@@ -878,7 +878,10 @@ def _fetcher(scope: str, config: dict[str, Any]) -> Callable[[], dict[str, Any]]
     if scope == "slack":
         return lambda: connectors.slack_fetch(config["token"])
     if scope == "gdrive":
-        return lambda: connectors.gdrive_fetch(config.get("access_token") or config["token"])
+        return lambda: connectors.gdrive_fetch(
+            config.get("access_token") or config["token"],
+            config.get("refresh_token"),
+        )
     raise HTTPException(400, t("connectors.cannot_connect", scope=scope))
 
 
@@ -4083,17 +4086,42 @@ def _patrol_and_learn_source(twin_id: str, scope: str, twin_rec: dict[str, Any],
             ingest_text = f"Recent Gmail emails ({label}):\n" + "\n".join(lines)
             summary = f"已自动读取并学习了你的 **Gmail（{label}）**（最近 14 天共 {len(msgs)} 封邮件），后续会自动跟进新邮件动态。"
         elif scope == "calendar" and cfg.get("method") == "google_oauth":
-            doc = connectors.gcal_fetch(cfg["access_token"], cfg.get("refresh_token"), account=label)
+            def _save_cal(new_tok: str) -> None:
+                connectors.hold(twin_id, "calendar", {**cfg, "access_token": new_tok}, label)
+
+            doc = connectors.gcal_fetch(
+                cfg["access_token"],
+                cfg.get("refresh_token"),
+                account=label,
+                on_refresh=_save_cal,
+            )
             connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("events") or 0))
             ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
             summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '近期日程')}），每日简报将自动包含你的日程。"
         elif scope == "gdrive":
-            doc = connectors.gdrive_fetch(cfg.get("access_token") or cfg.get("token") or "")
+            def _save_gd(new_tok: str) -> None:
+                connectors.hold(twin_id, "gdrive", {**cfg, "access_token": new_tok}, label)
+
+            doc = connectors.gdrive_fetch(
+                cfg.get("access_token") or cfg.get("token") or "",
+                cfg.get("refresh_token"),
+                on_refresh=_save_gd,
+            )
             connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("files") or 0))
             ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
             summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '云端文档')}）。"
         elif scope == "git":
-            doc = connectors.github_fetch(cfg["token"])
+            def _save_gh(new_tok: str, new_ref: str | None) -> None:
+                updated = {**cfg, "token": new_tok}
+                if new_ref:
+                    updated["refresh_token"] = new_ref
+                connectors.hold(twin_id, "git", updated, label)
+
+            doc = connectors.github_fetch(
+                cfg["token"],
+                cfg.get("refresh_token"),
+                on_refresh=_save_gh,
+            )
             connectors.mark_synced(twin_id, scope, int((doc.get("features") or {}).get("repos") or 0))
             ingest_text = str(doc.get("state_text") or doc.get("excerpt") or "")
             summary = f"已自动读取并学习了你的 **{label}**（{doc.get('meta', '最近仓库与提交')}），后续会自动追踪代码进展。"
@@ -4129,12 +4157,20 @@ def _patrol_and_learn_source(twin_id: str, scope: str, twin_rec: dict[str, Any],
         if not announce_success and _SOURCE_ERR_ALERTED.get((twin_id, scope)) == err:
             return
         _SOURCE_ERR_ALERTED[(twin_id, scope)] = err
+        alert_marker = f"⚠️ **{label}** 自动读取失败"
+        if not announce_success:
+            try:
+                recent_msgs = _store.messages(twin_id, limit=30)
+                if any(alert_marker in str(m.get("body") or "") for m in recent_msgs):
+                    return
+            except Exception:
+                pass
         hint = ""
         if scope == "mail" and "403" in err:
             hint = "\n\n常见原因：① Google Cloud Console 的「API 和服务 → 库」里还没点启用 **Gmail API**；② 授权弹窗里漏勾选了 Gmail 读取权限。"
         _note(
             twin_id,
-            f"⚠️ **{label}** 自动读取失败：`{err}`{hint}\n处理完后在「设置」里点一下重新授权，我会立刻自动重读并持续学习。",
+            f"{alert_marker}：`{err}`{hint}\n处理完后在「设置」里点一下重新授权，我会立刻自动重读并持续学习。",
         )
 
 
@@ -4155,10 +4191,13 @@ async def github_oauth_callback(code: str = "", state: str = "") -> RedirectResp
         tok = await run_in_threadpool(composio_oauth.exchange_github_code, code, state)
     except Exception:
         return RedirectResponse(url="/twin?connect_error=git", status_code=302)
+    gh_cfg: dict[str, Any] = {"method": "token", "token": tok["access_token"]}
+    if tok.get("refresh_token"):
+        gh_cfg["refresh_token"] = tok["refresh_token"]
     connectors.hold(
         tok["twin_id"],
         "git",
-        {"method": "token", "token": tok["access_token"]},
+        gh_cfg,
         f"GitHub · {tok['login']}",
     )
     _store.set_grant(tok["twin_id"], "git", True)

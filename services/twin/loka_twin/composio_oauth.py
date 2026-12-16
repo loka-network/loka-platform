@@ -215,6 +215,7 @@ def exchange_github_code(code: str, state: str) -> dict[str, Any]:
         "twin_id": st["twin_id"],
         "return_to": st["return_to"],
         "access_token": access_token,
+        "refresh_token": tok.get("refresh_token"),
         "login": me.get("login") or "GitHub",
     }
 

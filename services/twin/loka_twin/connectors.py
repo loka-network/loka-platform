@@ -281,56 +281,103 @@ def _gh_client(token: str) -> httpx.Client:
     })
 
 
-def github_fetch(token: str) -> dict[str, Any]:
+def _refresh_github_access_token(refresh_token: str) -> tuple[str, str | None] | None:
+    client_id = os.environ.get("LOKA_GITHUB_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("LOKA_GITHUB_CLIENT_SECRET", "").strip()
+    if not (client_id and client_secret and refresh_token):
+        return None
+    try:
+        with httpx.Client(timeout=TIMEOUT) as client:
+            r = client.post(
+                "https://github.com/login/oauth/access_token",
+                headers={"Accept": "application/json"},
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                },
+            )
+            if r.status_code == 200:
+                data = r.json() or {}
+                new_tok = str(data.get("access_token") or "").strip()
+                new_ref = str(data.get("refresh_token") or "").strip() or refresh_token
+                if new_tok:
+                    return new_tok, new_ref
+    except Exception:
+        return None
+    return None
+
+
+def github_fetch(
+    token: str,
+    refresh_token: str | None = None,
+    *,
+    on_refresh: Any = None,
+) -> dict[str, Any]:
     """Their most recently pushed repositories: what each is, and what they did in it lately."""
-    with _gh_client(token) as client:
-        login = str(_gh(client, "/user").get("login") or "")
-        repos = _gh(client, "/user/repos", sort="pushed", per_page=REPOS,
-                    affiliation="owner,collaborator,organization_member")
-        blocks, langs, commits_seen = [], set(), 0
-        for repo in repos[:REPOS]:
-            full = repo["full_name"]
-            lang = repo.get("language")
-            if lang:
-                langs.add(lang)
-            head = f"## {full}" + (f"（{lang}）" if lang else "")
-            lines = [head]
-            if repo.get("description"):
-                lines.append(repo["description"])
-            pushed = (repo.get("pushed_at") or "")[:10]
-            if pushed:
-                lines.append(t("connectors.gh_pushed", day=pushed))
-            try:
-                mine = _gh(client, f"/repos/{full}/commits", author=login, per_page=COMMITS)
-            except (ConnectError, httpx.HTTPError):
-                mine = []
-            for c in mine[:COMMITS]:
-                msg = (c.get("commit", {}).get("message") or "").splitlines()[0][:120]
-                day = (c.get("commit", {}).get("author", {}).get("date") or "")[:10]
-                if msg:
-                    lines.append(f"- {day} {msg}")
-                    commits_seen += 1
-            try:
-                r = client.get(f"{GITHUB}/repos/{full}/readme",
-                               headers={"Accept": "application/vnd.github.raw"})
-                if r.status_code == 200:
-                    lines.append("README：" + re.sub(r"\s+", " ", r.text)[:400])
-            except httpx.HTTPError:
-                pass
-            blocks.append("\n".join(lines))
-    excerpt = "\n\n".join(blocks)[:EXCERPT_CHARS]
-    if not excerpt:
-        raise ConnectError(t("connectors.gh_no_repos"))
-    return {
-        "scope": "git", "kind": "git",
-        "title": f"GitHub · {login}",
-        "meta": t("connectors.gh_meta", repos=len(repos), commits=commits_seen),
-        "excerpt": excerpt,
-        "state_text": t("connectors.gh_state", login=login, excerpt=excerpt[:2000]),
-        "features": {"repos": len(repos), "commits": commits_seen,
-                     "languages": sorted(langs)},
-        "account": login,
-    }
+    def _run(tok: str) -> dict[str, Any]:
+        with _gh_client(tok) as client:
+            login = str(_gh(client, "/user").get("login") or "")
+            repos = _gh(client, "/user/repos", sort="pushed", per_page=REPOS,
+                        affiliation="owner,collaborator,organization_member")
+            blocks, langs, commits_seen = [], set(), 0
+            for repo in repos[:REPOS]:
+                full = repo["full_name"]
+                lang = repo.get("language")
+                if lang:
+                    langs.add(lang)
+                head = f"## {full}" + (f"（{lang}）" if lang else "")
+                lines = [head]
+                if repo.get("description"):
+                    lines.append(repo["description"])
+                pushed = (repo.get("pushed_at") or "")[:10]
+                if pushed:
+                    lines.append(t("connectors.gh_pushed", day=pushed))
+                try:
+                    mine = _gh(client, f"/repos/{full}/commits", author=login, per_page=COMMITS)
+                except (ConnectError, httpx.HTTPError):
+                    mine = []
+                for c in mine[:COMMITS]:
+                    msg = (c.get("commit", {}).get("message") or "").splitlines()[0][:120]
+                    day = (c.get("commit", {}).get("author", {}).get("date") or "")[:10]
+                    if msg:
+                        lines.append(f"- {day} {msg}")
+                        commits_seen += 1
+                try:
+                    r = client.get(f"{GITHUB}/repos/{full}/readme",
+                                   headers={"Accept": "application/vnd.github.raw"})
+                    if r.status_code == 200:
+                        lines.append("README：" + re.sub(r"\s+", " ", r.text)[:400])
+                except httpx.HTTPError:
+                    pass
+                blocks.append("\n".join(lines))
+        excerpt = "\n\n".join(blocks)[:EXCERPT_CHARS]
+        return {
+            "scope": "git", "kind": "git",
+            "title": f"GitHub · {login}",
+            "meta": t("connectors.gh_meta", repos=len(repos), commits=commits_seen),
+            "excerpt": excerpt,
+            "state_text": t("connectors.gh_state", login=login, excerpt=excerpt[:2000]) if excerpt else "",
+            "features": {"repos": len(repos), "commits": commits_seen,
+                         "languages": sorted(langs)},
+            "account": login,
+        }
+
+    try:
+        return _run(token)
+    except ConnectError:
+        if refresh_token:
+            refreshed = _refresh_github_access_token(refresh_token)
+            if refreshed:
+                new_tok, new_ref = refreshed
+                if callable(on_refresh):
+                    try:
+                        on_refresh(new_tok, new_ref)
+                    except Exception:
+                        pass
+                return _run(new_tok)
+        raise
 
 
 # ════════════════════════════════════════════ mail ═══════════════════════════════════════
@@ -741,8 +788,6 @@ def slack_fetch(token: str) -> dict[str, Any]:
     except httpx.HTTPError as exc:
         raise ConnectError("Cannot fetch channel history from Slack API.") from exc
 
-    if not msg_count:
-        raise ConnectError("No readable Slack messages found in your joined channels or DMs.")
     excerpt = "\n".join(lines)[:EXCERPT_CHARS]
     return {
         "scope": "slack",
@@ -750,7 +795,7 @@ def slack_fetch(token: str) -> dict[str, Any]:
         "title": f"Slack · {account}",
         "meta": f"{chan_count} channels · {msg_count} messages",
         "excerpt": excerpt,
-        "state_text": f"Recent Slack workspace discussions:\n{excerpt[:2000]}",
+        "state_text": f"Recent Slack workspace discussions:\n{excerpt[:2000]}" if excerpt else "",
         "features": {"channels": chan_count, "messages": msg_count},
         "account": f"Slack · {account}",
     }
@@ -776,10 +821,34 @@ def gdrive_check(token: str) -> str:
     return str(user.get("emailAddress") or user.get("displayName") or "Drive")
 
 
-def gdrive_fetch(token: str, *, query: str = "", max_chars: int = 10000) -> dict[str, Any]:
-    """Read recently modified documents from Google Drive, or export full text of matching docs when `query` is given."""
-    account = gdrive_check(token)
-    headers = {"Authorization": f"Bearer {token}"}
+def gdrive_fetch(
+    token: str,
+    refresh_token: str | None = None,
+    *,
+    query: str = "",
+    max_chars: int = 10000,
+    on_refresh: Any = None,
+) -> dict[str, Any]:
+    """Read recently modified documents from Google Drive, with automatic Google OAuth token refresh on 401."""
+    tok = token
+    try:
+        account = gdrive_check(tok)
+    except ConnectError as exc:
+        if "expired" in str(exc).lower() and refresh_token:
+            new_tok = _refresh_google_access_token(refresh_token)
+            if new_tok:
+                tok = new_tok
+                if callable(on_refresh):
+                    try:
+                        on_refresh(new_tok)
+                    except Exception:
+                        pass
+                account = gdrive_check(tok)
+            else:
+                raise
+        else:
+            raise
+    headers = {"Authorization": f"Bearer {tok}"}
     lines: list[str] = []
     clean_q = (query or "").strip()
     drive_q = "trashed = false and mimeType != 'application/vnd.google-apps.folder'"
@@ -850,8 +919,6 @@ def gdrive_fetch(token: str, *, query: str = "", max_chars: int = 10000) -> dict
     except httpx.HTTPError as exc:
         raise ConnectError("Cannot fetch files from Google Drive API.") from exc
 
-    if not lines:
-        raise ConnectError("No readable files found in Google Drive.")
     excerpt = "\n\n".join(lines)[:max(EXCERPT_CHARS, max_chars)]
     return {
         "scope": "gdrive",
@@ -859,7 +926,7 @@ def gdrive_fetch(token: str, *, query: str = "", max_chars: int = 10000) -> dict
         "title": f"Google Drive · {account}",
         "meta": f"{len(lines)} files",
         "excerpt": excerpt,
-        "state_text": f"Recent Google Drive documents:\n{excerpt[:2500]}",
+        "state_text": f"Recent Google Drive documents:\n{excerpt[:2500]}" if excerpt else "",
         "features": {"files": len(lines)},
         "account": f"Google Drive · {account}",
     }
@@ -893,7 +960,13 @@ def _refresh_google_access_token(refresh_token: str) -> str | None:
     return None
 
 
-def gcal_fetch(access_token: str, refresh_token: str | None = None, *, account: str = "Google Calendar") -> dict[str, Any]:
+def gcal_fetch(
+    access_token: str,
+    refresh_token: str | None = None,
+    *,
+    account: str = "Google Calendar",
+    on_refresh: Any = None,
+) -> dict[str, Any]:
     """Read upcoming and recent events from Google Calendar API v3 (OAuth read-only)."""
     now = datetime.now(timezone.utc)
     time_min = (now - timedelta(days=3)).isoformat()
@@ -917,6 +990,11 @@ def gcal_fetch(access_token: str, refresh_token: str | None = None, *, account: 
                 new_tok = _refresh_google_access_token(refresh_token)
                 if new_tok:
                     tok = new_tok
+                    if callable(on_refresh):
+                        try:
+                            on_refresh(new_tok)
+                        except Exception:
+                            pass
                     r = client.get(
                         f"{GCAL_API}/calendars/primary/events",
                         headers={"Authorization": f"Bearer {tok}"},
