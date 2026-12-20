@@ -93,27 +93,39 @@ def _contact_route(p: dict[str, Any]) -> str:
     return "none"
 
 
-def _default_opener(p: dict[str, Any], query: str = "") -> str:
+def _extract_project_hint(memory_text: str) -> str:
+    """Pull a concise one-line project/role phrase from the Twin's 15D memory for opener personalization."""
+    if not memory_text:
+        return ""
+    for raw in memory_text.splitlines():
+        line = re.sub(r"^[\-\*•#\d\.\s]+", "", raw).strip()
+        if len(line) >= 12 and not line.lower().startswith(("recent ", "gmail", "github")):
+            return line[:90]
+    return ""
+
+
+def _default_opener(p: dict[str, Any], query: str = "", memory_hint: str = "") -> str:
     first = (p.get("name") or "there").split()[0]
     company = p.get("company") or p.get("prior") or ""
+    ctx = f" (Context from my work: {memory_hint})" if memory_hint else ""
     if query:
         short_q = query.strip().rstrip("?？.。")[:110]
         if company:
             return (
                 f"Hi {first} — saw your work at {company}. "
-                f"We're working through: \"{short_q}\". "
+                f"We're working through: \"{short_q}\".{ctx} "
                 f"Would love to ask one quick question about how you approached this early on."
             )
         return (
-            f"Hi {first} — came across your background while researching \"{short_q}\". "
+            f"Hi {first} — came across your background while researching \"{short_q}\".{ctx} "
             f"Would love to ask one quick question about what actually worked for you."
         )
     if company:
         return (
-            f"Hi {first} — came across your work building {company}. "
+            f"Hi {first} — came across your work building {company}.{ctx} "
             f"Would love to ask a quick question about the earliest turning point you hit."
         )
-    return f"Hi {first} — came across your public work and would love to ask one quick question."
+    return f"Hi {first} — came across your public work{ctx} and would love to ask one quick question."
 
 
 def _tokenize(text: str) -> set[str]:
@@ -609,10 +621,17 @@ class ScoutStore:
 
 # ═══════════════════════════ Directory & Search Logic ═══════════════════════════
 
-def get_directory(store: ScoutStore, owner_id: str) -> dict[str, Any]:
+def get_directory(
+    store: ScoutStore,
+    owner_id: str,
+    *,
+    memory_text: str = "",
+    memory_count: int = 0,
+) -> dict[str, Any]:
     lists = _load_roster()
     profile = store.get_profile(owner_id)
-    tokens = _tokenize(f"{profile.get('goal', '')} {profile.get('recent_query', '')}")
+    mem_hint = _extract_project_hint(memory_text)
+    tokens = _tokenize(f"{profile.get('goal', '')} {profile.get('recent_query', '')} {memory_text[:800]}")
     role_pref = profile.get("role") or ""
     domains = profile.get("connection_domains") or []
 
@@ -625,7 +644,7 @@ def get_directory(store: ScoutStore, owner_id: str) -> dict[str, Any]:
             seen_ids.add(p["id"])
             item = dict(p)
             item["contact_route"] = _contact_route(p)
-            item["opener"] = _default_opener(p)
+            item["opener"] = _default_opener(p, memory_hint=mem_hint)
             item["_score"] = _score_person(p, tokens, role_pref, domains)
             all_people.append(item)
 
@@ -645,6 +664,8 @@ def get_directory(store: ScoutStore, owner_id: str) -> dict[str, Any]:
     ]
     return {
         "profile": profile,
+        "memory_count": memory_count,
+        "memory_hint": mem_hint,
         "total": len(all_people),
         "lists": curated_lists,
         "people": all_people,
@@ -675,7 +696,15 @@ def _infer_focus(query: str) -> tuple[str, list[str]]:
     return title, chips[:4]
 
 
-def run_scout_search(store: ScoutStore, owner_id: str, query: str) -> dict[str, Any]:
+def run_scout_search(
+    store: ScoutStore,
+    owner_id: str,
+    query: str,
+    *,
+    memory_text: str = "",
+    twin_id: str | None = None,
+    connectors_mod: Any = None,
+) -> dict[str, Any]:
     t0 = time.monotonic()
     clean_q = query.strip()
     if not clean_q:
@@ -683,6 +712,7 @@ def run_scout_search(store: ScoutStore, owner_id: str, query: str) -> dict[str, 
 
     store.save_profile(owner_id, recent_query=clean_q)
     profile = store.get_profile(owner_id)
+    mem_hint = _extract_project_hint(memory_text)
     summary_title, focus_chips = _infer_focus(clean_q)
 
     # 1. Live search via people_engine (Exa + SearXNG + Firecrawl + Hunter)
@@ -713,7 +743,7 @@ def run_scout_search(store: ScoutStore, owner_id: str, query: str) -> dict[str, 
                 "source_label": f"{platform} public record",
                 "source_url": url,
                 "source_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-                "ask_first": _default_opener({"name": name, "company": org}, clean_q),
+                "ask_first": _default_opener({"name": name, "company": org}, clean_q, mem_hint),
                 "why_match": [
                     {"source": platform, "url": url, "snippet": evidence[:220] or f"Matched public profile for {name}."},
                 ],
@@ -737,9 +767,9 @@ def run_scout_search(store: ScoutStore, owner_id: str, query: str) -> dict[str, 
             "status": f"fallback ({str(exc)[:60]})",
         })
 
-    # 2. Evidence-ranked curated roster matches
+    # 2. Evidence-ranked curated roster matches (boosted by Twin 15D memory tokens)
     lists = _load_roster()
-    tokens = _tokenize(clean_q)
+    tokens = _tokenize(f"{clean_q} {memory_text[:500]}")
     roster_scored: list[tuple[float, dict[str, Any]]] = []
     seen_names = {c["name"].lower() for c in live_candidates}
     for lst in lists:
@@ -778,7 +808,7 @@ def run_scout_search(store: ScoutStore, owner_id: str, query: str) -> dict[str, 
             "source_label": f"{src_domain} · Public record",
             "source_url": src_url,
             "source_date": "2025",
-            "ask_first": _default_opener(p, clean_q),
+            "ask_first": _default_opener(p, clean_q, mem_hint),
             "why_match": why,
             "caveat": "Derived from public directory & founder records; verify current role before outreach.",
             "email": p.get("email") or "",
@@ -791,6 +821,18 @@ def run_scout_search(store: ScoutStore, owner_id: str, query: str) -> dict[str, 
 
     for i, item in enumerate(combined_best, start=1):
         item["rank"] = f"{i:02d}"
+        item["warm_path"] = ""
+
+    # Optional Happenstance-style Gmail warm-path annotation when Gmail is connected
+    if twin_id and connectors_mod is not None and combined_best:
+        try:
+            from . import agent_runtime
+            agent_runtime._annotate_warm_paths(twin_id, combined_best, connectors_mod)
+            for item in combined_best:
+                if item.get("warm"):
+                    item["warm_path"] = str(item["warm"])
+        except Exception:
+            pass
 
     # Pick 2 related people (adjacent domain experience)
     related: list[dict[str, Any]] = []

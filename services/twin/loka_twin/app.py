@@ -4510,6 +4510,42 @@ def _scout_owner(request: Request) -> str:
     return str(getattr(request.state, "twin_subject", None) or "demo")
 
 
+def _ensure_scout_twin(owner_id: str) -> str:
+    """Return this user's existing Twin ID, or auto-provision a lightweight Twin so OAuth + 15D Memory work immediately."""
+    twins = _store.list_twins(owner=None if owner_id == "demo" else owner_id)
+    if twins:
+        return str(twins[0]["twin_id"])
+    tid = f"twin_{uuid.uuid4().hex[:12]}"
+    now = _now()
+    _store.create_twin({
+        "twin_id": tid,
+        "owner_id": None if owner_id == "demo" else owner_id,
+        "display_name": "My Twin",
+        "handle": f"scout_{tid[-6:]}",
+        "timezone": "Asia/Shanghai",
+        "about": "",
+        "created_at": now,
+        "updated_at": now,
+    })
+    return tid
+
+
+def _scout_memory_snapshot(owner_id: str) -> tuple[str, str, int]:
+    tid = _ensure_scout_twin(owner_id)
+    mem_text = ""
+    mem_count = 0
+    try:
+        mem_text = _memory_brief_text(tid) or ""
+        if _memory is not None and hasattr(_memory, "stats"):
+            st = _memory.stats(tid) or {}
+            mem_count = int(st.get("nodes") or st.get("memories") or st.get("count") or 0)
+    except Exception:
+        pass
+    if mem_count == 0 and mem_text:
+        mem_count = max(1, len([ln for ln in mem_text.splitlines() if ln.strip()]))
+    return tid, mem_text, mem_count
+
+
 class ScoutProfileBody(BaseModel):
     role: str | None = Field(default=None, max_length=80)
     goal: str | None = Field(default=None, max_length=400)
@@ -4535,7 +4571,50 @@ class ScoutMessageBody(BaseModel):
 
 @app.get("/v1/scout/directory")
 async def scout_directory(request: Request) -> dict[str, Any]:
-    return await run_in_threadpool(scout_api.get_directory, _scout_store, _scout_owner(request))
+    owner = _scout_owner(request)
+    _, mem_text, mem_count = await run_in_threadpool(_scout_memory_snapshot, owner)
+    return await run_in_threadpool(
+        scout_api.get_directory,
+        _scout_store,
+        owner,
+        memory_text=mem_text,
+        memory_count=mem_count,
+    )
+
+
+@app.get("/v1/scout/sources")
+async def scout_sources(request: Request) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    tid, _, mem_count = await run_in_threadpool(_scout_memory_snapshot, owner)
+    status = composio_oauth.oauth_providers_status()
+    connected: list[dict[str, Any]] = []
+    for sc in ("mail", "git", "notion", "calendar", "gdrive", "slack"):
+        h = connectors.held(tid, sc)
+        if h:
+            connected.append({
+                "scope": sc,
+                "account": h.get("account") or sc,
+                "synced_at": h.get("synced_at"),
+                "item_count": int(h.get("item_count") or 0),
+            })
+    return {
+        "twin_id": tid,
+        "memory_count": mem_count,
+        "providers": status.get("one_click_apps") or {},
+        "connected": connected,
+    }
+
+
+@app.post("/v1/scout/sources/{scope}/connect")
+async def scout_connect_source(
+    request: Request,
+    scope: str,
+    body: OneClickOAuthBody | None = None,
+) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    tid = await run_in_threadpool(_ensure_scout_twin, owner)
+    origin = _public_origin((body or OneClickOAuthBody()).return_origin)
+    return await run_in_threadpool(composio_oauth.initiate_one_click_oauth, tid, scope, public_origin=origin)
 
 
 @app.get("/v1/scout/profile")
@@ -4545,21 +4624,37 @@ async def scout_get_profile(request: Request) -> dict[str, Any]:
 
 @app.put("/v1/scout/profile")
 async def scout_put_profile(request: Request, body: ScoutProfileBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
     prof = await run_in_threadpool(
         _scout_store.save_profile,
-        _scout_owner(request),
+        owner,
         role=body.role,
         goal=body.goal,
         recent_query=body.recent_query,
         connection_domains=body.connection_domains,
     )
+    # Also persist goal/role into the Twin's 15D Memory Sea so background learning stays aligned
+    if (body.role or body.goal) and _memory is not None:
+        tid = await run_in_threadpool(_ensure_scout_twin, owner)
+        note = f"User Scout profile — Role: {prof.get('role') or 'unspecified'}. Current goal: {prof.get('goal') or 'unspecified'}."
+        _remember_safely(_memory.ingest, tid, note)
     return {"profile": prof}
 
 
 @app.post("/v1/scout/search")
 async def scout_search(request: Request, body: ScoutSearchBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    tid, mem_text, _ = await run_in_threadpool(_scout_memory_snapshot, owner)
     try:
-        return await run_in_threadpool(scout_api.run_scout_search, _scout_store, _scout_owner(request), body.query)
+        return await run_in_threadpool(
+            scout_api.run_scout_search,
+            _scout_store,
+            owner,
+            body.query,
+            memory_text=mem_text,
+            twin_id=tid,
+            connectors_mod=connectors,
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
