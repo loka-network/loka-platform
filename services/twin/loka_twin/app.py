@@ -53,7 +53,7 @@ from . import connectors
 from . import agent_runtime
 from . import cdp_viewer
 from . import cloud_browser
-from . import composio_oauth
+from . import composio_oauth, scout_api
 from . import outreach_mail
 from . import outreach_social
 from . import people_engine
@@ -144,7 +144,7 @@ async def require_token(request: Request, call_next: Any) -> Any:
         "/v1/oauth/slack/callback",
         "/v1/oauth/notion/callback",
         "/v1/outreach/x/callback",
-    ) or path.startswith("/v1/browser/viewer/") or path.startswith("/v1/browser/cdp-stream/"):
+    ) or path.startswith("/v1/browser/viewer/") or path.startswith("/v1/browser/cdp-stream/") or path.startswith("/v1/scout/public/"):
         return await call_next(request)
     # External platforms (e.g. Loka Round Exchange) may push webhook events with a shared secret.
     webhook_secret = os.getenv("LOKA_WEBHOOK_SECRET")
@@ -165,7 +165,7 @@ async def require_token(request: Request, call_next: Any) -> Any:
     twin_id = await run_in_threadpool(_request_twin_id, path)
     if twin_id is not None and not await run_in_threadpool(_owns_twin, subject, twin_id):
         return JSONResponse({"detail": "not found"}, status_code=404)
-    if twin_id is None and path not in ("/v1/twins", "/v1/registration/form", "/v1/contexts"):
+    if twin_id is None and path not in ("/v1/twins", "/v1/registration/form", "/v1/contexts") and not path.startswith("/v1/scout/"):
         return JSONResponse({"detail": "not found"}, status_code=404)
     return await call_next(request)
 
@@ -4499,3 +4499,142 @@ def patch_proactive_followup(
     if updated is None:
         raise HTTPException(404, "followup not found")
     return {"ok": True, "followup": updated}
+
+
+# ═══════════ LokaChat Scout (Evidence-Ranked People Search & Invitation 2-Way Chat) ═══════════
+
+_scout_store = scout_api.ScoutStore()
+
+
+def _scout_owner(request: Request) -> str:
+    return str(getattr(request.state, "twin_subject", None) or "demo")
+
+
+class ScoutProfileBody(BaseModel):
+    role: str | None = Field(default=None, max_length=80)
+    goal: str | None = Field(default=None, max_length=400)
+    recent_query: str | None = Field(default=None, max_length=300)
+    connection_domains: list[str] | None = None
+
+
+class ScoutSearchBody(BaseModel):
+    query: str = Field(..., min_length=1, max_length=600)
+
+
+class ScoutCreateRoomBody(BaseModel):
+    contact: dict[str, Any]
+    message: str = Field(..., min_length=1, max_length=4000)
+    owner_name: str = Field(default="You", max_length=80)
+
+
+class ScoutMessageBody(BaseModel):
+    body: str = Field(..., min_length=1, max_length=4000)
+    sender_name: str = Field(default="", max_length=80)
+    token: str = Field(default="", max_length=200)
+
+
+@app.get("/v1/scout/directory")
+async def scout_directory(request: Request) -> dict[str, Any]:
+    return await run_in_threadpool(scout_api.get_directory, _scout_store, _scout_owner(request))
+
+
+@app.get("/v1/scout/profile")
+async def scout_get_profile(request: Request) -> dict[str, Any]:
+    return {"profile": await run_in_threadpool(_scout_store.get_profile, _scout_owner(request))}
+
+
+@app.put("/v1/scout/profile")
+async def scout_put_profile(request: Request, body: ScoutProfileBody) -> dict[str, Any]:
+    prof = await run_in_threadpool(
+        _scout_store.save_profile,
+        _scout_owner(request),
+        role=body.role,
+        goal=body.goal,
+        recent_query=body.recent_query,
+        connection_domains=body.connection_domains,
+    )
+    return {"profile": prof}
+
+
+@app.post("/v1/scout/search")
+async def scout_search(request: Request, body: ScoutSearchBody) -> dict[str, Any]:
+    try:
+        return await run_in_threadpool(scout_api.run_scout_search, _scout_store, _scout_owner(request), body.query)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/v1/scout/rooms")
+async def scout_list_rooms(request: Request) -> dict[str, Any]:
+    rooms = await run_in_threadpool(_scout_store.list_rooms, _scout_owner(request))
+    unread = sum(int(r.get("owner_unread") or 0) for r in rooms)
+    return {"rooms": rooms, "unread": unread}
+
+
+@app.post("/v1/scout/rooms", status_code=201)
+async def scout_create_room(request: Request, body: ScoutCreateRoomBody) -> dict[str, Any]:
+    try:
+        room = await run_in_threadpool(
+            _scout_store.create_or_send_room,
+            _scout_owner(request),
+            body.contact,
+            body.message,
+            owner_name=body.owner_name,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"room": room}
+
+
+@app.get("/v1/scout/rooms/{room_id}")
+async def scout_get_room(request: Request, room_id: str) -> dict[str, Any]:
+    room = await run_in_threadpool(_scout_store.get_room_owner, _scout_owner(request), room_id)
+    if room is None:
+        raise HTTPException(404, "room not found")
+    return {"room": room}
+
+
+@app.post("/v1/scout/rooms/{room_id}/messages", status_code=201)
+async def scout_post_owner_msg(request: Request, room_id: str, body: ScoutMessageBody) -> dict[str, Any]:
+    room = await run_in_threadpool(
+        _scout_store.post_owner_message,
+        _scout_owner(request),
+        room_id,
+        body.body,
+        body.sender_name or "You",
+    )
+    if room is None:
+        raise HTTPException(404, "room not found")
+    return {"room": room}
+
+
+@app.delete("/v1/scout/rooms/{room_id}")
+async def scout_delete_room(request: Request, room_id: str) -> dict[str, Any]:
+    ok = await run_in_threadpool(_scout_store.delete_room, _scout_owner(request), room_id)
+    if not ok:
+        raise HTTPException(404, "room not found")
+    return {"ok": True}
+
+
+@app.get("/v1/scout/public/rooms/{room_id}")
+async def scout_public_get_room(request: Request, room_id: str, token: str = "") -> dict[str, Any]:
+    tok = (token or request.headers.get("x-scout-guest-token") or "").strip()
+    room = await run_in_threadpool(_scout_store.get_room_guest, room_id, tok)
+    if room is None:
+        raise HTTPException(404, "invitation invalid or expired")
+    return {"room": room}
+
+
+@app.post("/v1/scout/public/rooms/{room_id}/messages", status_code=201)
+async def scout_public_post_msg(request: Request, room_id: str, body: ScoutMessageBody, token: str = "") -> dict[str, Any]:
+    tok = (body.token or token or request.headers.get("x-scout-guest-token") or "").strip()
+    room = await run_in_threadpool(
+        _scout_store.post_guest_message,
+        room_id,
+        tok,
+        body.body,
+        body.sender_name,
+    )
+    if room is None:
+        raise HTTPException(404, "invitation invalid or expired")
+    return {"room": room}
