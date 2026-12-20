@@ -239,3 +239,20 @@ def test_identity_columns_are_unique(store: PostgresStore, twin_id: str) -> None
                 "cold_start_until": datetime.now(timezone.utc),
             }
         )
+
+
+def test_concurrent_brief_writes_share_one_context(store: PostgresStore, twin_id: str) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    row = {
+        "context_id": f"ctx_{uuid.uuid4().hex}", "twin_id": twin_id,
+        "features": {"reply": "morning"}, "observed_at": datetime.now(timezone.utc),
+    }
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        inserted = list(pool.map(lambda _: store.save_brief(row, refresh=False), range(8)))
+    assert sum(inserted) == 1
+    assert not store.save_brief(row, refresh=True)
+    assert store.save_brief(dict(row, features={"reply": "updated"}), refresh=True)
+    assert not store.save_brief(row, refresh=False)
+    notes = store.list_contexts(twin_id, trigger="note")
+    assert [note["features"]["reply"] for note in notes] == ["updated"]

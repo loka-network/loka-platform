@@ -16,6 +16,7 @@ import json
 import os
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
+from threading import Lock
 from typing import Any
 
 Row = dict[str, Any]
@@ -57,6 +58,9 @@ class Store(ABC):
     # contexts ────────────────────────────────────────────────────────────────────────────
     @abstractmethod
     def add_context(self, row: Row) -> None: ...
+    @abstractmethod
+    def save_brief(self, row: Row, *, refresh: bool) -> bool:
+        """Atomically publish once, or refresh changed content on explicit request."""
     @abstractmethod
     def get_context(self, context_id: str) -> Row | None: ...
     @abstractmethod
@@ -145,6 +149,7 @@ class MemoryStore(Store):
         self._grants: dict[tuple[str, str], Row] = {}
         self._ontologies: dict[tuple[str, int], Row] = {}
         self._contexts: dict[str, Row] = {}
+        self._brief_lock = Lock()
         self._judgments: dict[str, Row] = {}
         self._settlements: dict[str, Row] = {}
         self._calibration: dict[tuple[str, str], Row] = {}
@@ -209,6 +214,14 @@ class MemoryStore(Store):
     # contexts
     def add_context(self, row: Row) -> None:
         self._contexts[row["context_id"]] = dict(row)
+
+    def save_brief(self, row: Row, *, refresh: bool) -> bool:
+        with self._brief_lock:
+            old = self._contexts.get(row["context_id"])
+            if old and (not refresh or old["features"] == row["features"]):
+                return False
+            self.add_context(row)
+            return True
 
     def get_context(self, context_id: str) -> Row | None:
         row = self._contexts.get(context_id)
@@ -569,6 +582,19 @@ class PostgresStore(Store):
                 self._j(row.get("features", {})), row.get("trigger"), row["observed_at"],
             ),
         )
+
+    def save_brief(self, row: Row, *, refresh: bool) -> bool:
+        changed = self._q(
+            """INSERT INTO contexts (context_id, twin_id, state_text, features, trigger, observed_at)
+               VALUES (%s, %s, '', %s::jsonb, 'note', %s)
+               ON CONFLICT (context_id) DO UPDATE
+               SET features = EXCLUDED.features, observed_at = EXCLUDED.observed_at
+               WHERE %s AND contexts.twin_id = EXCLUDED.twin_id
+                 AND contexts.features IS DISTINCT FROM EXCLUDED.features
+               RETURNING context_id""",
+            (row["context_id"], row["twin_id"], self._j(row["features"]), row["observed_at"], refresh),
+        )
+        return bool(changed)
 
     def get_context(self, context_id: str) -> Row | None:
         rows = self._q("SELECT * FROM contexts WHERE context_id = %s", (context_id,))

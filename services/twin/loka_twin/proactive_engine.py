@@ -508,6 +508,9 @@ class ProactiveStore:
 
 # ── Morning / Evening Brief Composer ──
 
+BRIEF_PREFIXES = {"morning": "☀️ 晨间简报 · ", "evening": "🌙 晚间收束 · "}
+
+
 def compose_daily_brief(
     twin_id: str,
     kind: str,
@@ -571,11 +574,7 @@ def compose_daily_brief(
         except Exception:
             pass
 
-    title = (
-        f"☀️ 晨间简报 · {date_label}"
-        if kind == "morning"
-        else f"🌙 晚间收束 · {date_label}"
-    )
+    title = BRIEF_PREFIXES[kind] + date_label
 
     lines: list[str] = [title]
     if kind == "morning":

@@ -1263,3 +1263,62 @@ def test_a_reply_with_nothing_sealed_still_stays_in_the_thread() -> None:
     # And it reads after the thing it answers.
     kinds = [m["kind"] for m in thread]
     assert kinds.index("said_by_user") < kinds.index("replied_by_twin")
+
+
+def test_agent_turns_keep_arrival_order_when_second_answer_finishes_first(monkeypatch):
+    import asyncio
+    import importlib
+
+    api = importlib.import_module("loka_twin.app")
+    twin_id = client.post("/v1/twins", json=REGISTRATION).json()["twin_id"]
+
+    def reply(tid, prompt, **kwargs):
+        yield api.agent_runtime._sse("answer", {"text": "reply " + prompt})
+
+    monkeypatch.setattr(api.agent_runtime, "stream_agent_run", reply)
+    monkeypatch.setattr(api, "_remember_safely", lambda *args, **kwargs: None)
+    first, second = [
+        api.run_twin_agent_sse(twin_id, api.AgentRunBody(prompt=prompt, session_id="side"))
+        for prompt in ("A", "B")
+    ]
+
+    async def drain(response):
+        async for _ in response.body_iterator:
+            pass
+
+    asyncio.run(drain(second))
+    asyncio.run(drain(first))
+    thread = client.get(f"/v1/twins/{twin_id}/messages?session=side").json()["messages"]
+    assert [row["text"] for row in thread] == ["A", "reply A", "B", "reply B"]
+
+
+def test_brief_publication_is_atomic_and_refresh_replaces_the_same_day(monkeypatch):
+    import importlib
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = importlib.import_module("loka_twin.app")
+    monkeypatch.setattr(api, "_store", MemoryStore())
+    brief = {"date": "2026-12-17", "kind": "morning", "body": "first"}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: api._save_brief("t", brief, refresh=False), range(8)))
+    assert sum(results) == 1
+    assert not api._save_brief("t", brief, refresh=True)
+    changed = dict(brief, body="updated")
+    assert api._save_brief("t", changed, refresh=True)
+    assert not api._save_brief("t", brief, refresh=False)
+    assert api._save_brief("t", dict(brief, kind="evening"), refresh=False)
+    assert api._save_brief("t", dict(brief, date="2026-12-18"), refresh=False)
+    assert api._save_brief("other", brief, refresh=False)
+    assert [item["text"] for item in api._thread_items("t")] == ["updated", "first", "first"]
+
+
+def test_old_duplicate_briefs_are_collapsed_without_hiding_other_notes(monkeypatch):
+    import importlib
+
+    api = importlib.import_module("loka_twin.app")
+    monkeypatch.setattr(api, "_store", MemoryStore())
+    brief = api.proactive_engine.BRIEF_PREFIXES["morning"] + "12/15"
+    for text in [brief, brief, "reminder", "reminder"]:
+        api._note("t", text)
+    assert [row["text"] for row in api._thread_items("t")] == [brief, "reminder", "reminder"]
+    assert len(api._store.list_contexts("t")) == 4

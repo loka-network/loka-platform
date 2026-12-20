@@ -268,6 +268,25 @@ def _note(
     })
 
 
+def _save_brief(twin_id: str, brief: dict[str, Any], *, refresh: bool) -> bool:
+    # The context primary key also arbitrates concurrent schedulers and manual refreshes.
+    key = f"loka:brief:{twin_id}:{brief['date']}:{brief['kind']}"
+    return _store.save_brief({
+        "context_id": f"ctx_{uuid.uuid5(uuid.NAMESPACE_URL, key).hex}",
+        "twin_id": twin_id,
+        "trigger": "note",
+        "state_text": "",
+        "observed_at": _now(),
+        "features": {
+            "reply": brief["body"],
+            "bubbles": voice.bubbles(brief["body"]),
+            "proactive_cards": brief.get("cards") or [],
+            "brief_date": brief["date"],
+            "brief_kind": brief["kind"],
+        },
+    }, refresh=refresh)
+
+
 def _voice_system(twin_id: str, twin: dict[str, Any], now: datetime,
                   said: str | None = None) -> str:
     system = _voice_system_base(twin_id, twin, now)
@@ -2396,9 +2415,21 @@ def _thread_items(twin_id: str, limit: int = 50, session: str | None = None) -> 
         items.sort(key=lambda row: (str(row["at"]), 0 if row["kind"] == "said_by_user" else 1))
         return items[-limit:]
 
-    for note in _store.list_contexts(twin_id, trigger="note", limit=limit):
+    # Collapse identical legacy briefs without changing the stored conversation.
+    seen_briefs: set[tuple[str, str, str]] = set()
+    brief_prefixes = tuple(proactive_engine.BRIEF_PREFIXES.values())
+    notes = _store.list_contexts(twin_id, trigger="note", limit=limit)
+    for note in reversed(notes):
         features = note.get("features") or {}
-        if features.get("reply"):
+        reply = features.get("reply")
+        if isinstance(reply, str) and reply.startswith(brief_prefixes):
+            key = (str(note["observed_at"])[:4], reply, json.dumps(
+                features.get("proactive_cards") or [], sort_keys=True, default=str,
+            ))
+            if key in seen_briefs:
+                continue
+            seen_briefs.add(key)
+        if reply:
             items.append({
                 "kind": "replied_by_twin",
                 "at": note["observed_at"],
@@ -3714,8 +3745,10 @@ async def _start_people_scheduler() -> None:
                             memory_text=_memory_brief_text(tid),
                             recent_history=_history(tid)[-12:],
                         )
-                        await run_in_threadpool(_note, tid, brief["body"], None, brief.get("cards"))
+                        created = await run_in_threadpool(_save_brief, tid, brief, refresh=False)
                         await run_in_threadpool(_proactive_store.mark_brief_sent, tid, kind_to_send, today_str)
+                        if not created:
+                            continue
                         await push_hub.deliver(
                             tid,
                             source="proactive-brief",
@@ -3852,6 +3885,7 @@ class OneClickOAuthBody(BaseModel):
 def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
     """Stream autonomous multi-step LLM Function-Calling execution (Memory -> People -> Cloud Browser -> Email)."""
     twin = _twin_or_404(twin_id)
+    received_at = _now()
     session_id = _clean_session_id(body.session_id)
     _maybe_capture_followup(twin_id, body.prompt, twin.get("timezone"))
     if incoming.classify(body.prompt) not in ("path", "link"):
@@ -3943,7 +3977,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
                             "twin_id": twin_id,
                             "state_text": body.prompt,
                             "trigger": "told",
-                            "observed_at": _now(),
+                            "observed_at": received_at,
                             "features": feats,
                         })
                         saved_answer = True
@@ -4393,7 +4427,9 @@ async def trigger_proactive_brief(
         memory_text=_memory_brief_text(twin_id),
         recent_history=_history(twin_id)[-12:],
     )
-    await run_in_threadpool(_note, twin_id, brief["body"], None, brief.get("cards"))
+    changed = await run_in_threadpool(_save_brief, twin_id, brief, refresh=True)
+    if not changed:
+        return {"ok": True, "brief": brief}
     await push_hub.deliver(
         twin_id,
         source="proactive-brief",
