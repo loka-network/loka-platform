@@ -729,7 +729,8 @@ def run_scout_search(
     try:
         live = people_engine.execute_people_search(clean_q)
         providers_used = [str(p) for p in (live.get("providers_used") or []) if p]
-        for m in live.get("matches") or []:
+        is_real_live = any(p != "curated_catalog" for p in providers_used)
+        for m in (live.get("matches") or []) if is_real_live else []:
             name = str(m.get("name") or "").strip()
             if not name:
                 continue
