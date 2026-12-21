@@ -186,11 +186,17 @@ class ScoutStore:
         self._mem_messages: dict[str, list[dict[str, Any]]] = {}
         self._pg_ready = False
         if self._dsn:
-            try:
-                self._ensure_schema()
-                self._pg_ready = True
-            except Exception:
-                self._pg_ready = False
+            self._try_init_pg()
+
+    def _try_init_pg(self) -> bool:
+        if self._pg_ready or not self._dsn:
+            return self._pg_ready
+        try:
+            self._ensure_schema()
+            self._pg_ready = True
+        except Exception:
+            self._pg_ready = False
+        return self._pg_ready
 
     def _conn(self):
         import psycopg
@@ -244,7 +250,7 @@ class ScoutStore:
 
     def get_profile(self, owner_id: str) -> dict[str, Any]:
         default = {"role": "", "goal": "", "recent_query": "", "connection_domains": []}
-        if self._pg_ready:
+        if self._try_init_pg():
             try:
                 with self._conn() as conn:
                     row = conn.execute(
@@ -284,7 +290,7 @@ class ScoutStore:
                 else [str(d).strip().lower()[:120] for d in connection_domains if str(d).strip()][:100]
             ),
         }
-        if self._pg_ready:
+        if self._try_init_pg():
             try:
                 with self._conn() as conn:
                     conn.execute(
@@ -380,7 +386,7 @@ class ScoutStore:
         if not body:
             raise ValueError("empty_message")
 
-        if self._pg_ready:
+        if self._try_init_pg():
             with self._conn() as conn:
                 existing = conn.execute(
                     "SELECT * FROM scout_rooms WHERE owner_id = %s AND contact_id = %s ORDER BY updated_at DESC LIMIT 1",
@@ -455,7 +461,7 @@ class ScoutStore:
             return self._serialize_room(existing, list(self._mem_messages[room_id]), include_token=True)
 
     def list_rooms(self, owner_id: str) -> list[dict[str, Any]]:
-        if self._pg_ready:
+        if self._try_init_pg():
             with self._conn() as conn:
                 rooms = conn.execute(
                     "SELECT * FROM scout_rooms WHERE owner_id = %s ORDER BY updated_at DESC LIMIT 50",
@@ -478,7 +484,7 @@ class ScoutStore:
             ]
 
     def get_room_owner(self, owner_id: str, room_id: str) -> dict[str, Any] | None:
-        if self._pg_ready:
+        if self._try_init_pg():
             with self._conn() as conn:
                 r = conn.execute(
                     "SELECT * FROM scout_rooms WHERE room_id = %s AND owner_id = %s",
@@ -506,7 +512,7 @@ class ScoutStore:
         clean = body.strip()[:4000]
         if not clean:
             raise ValueError("empty_message")
-        if self._pg_ready:
+        if self._try_init_pg():
             with self._conn() as conn:
                 r = conn.execute(
                     "SELECT * FROM scout_rooms WHERE room_id = %s AND owner_id = %s",
@@ -538,7 +544,7 @@ class ScoutStore:
             return self._serialize_room(r, list(self._mem_messages[room_id]), include_token=True)
 
     def delete_room(self, owner_id: str, room_id: str) -> bool:
-        if self._pg_ready:
+        if self._try_init_pg():
             with self._conn() as conn:
                 res = conn.execute(
                     "DELETE FROM scout_rooms WHERE room_id = %s AND owner_id = %s",
@@ -559,7 +565,7 @@ class ScoutStore:
     def get_room_guest(self, room_id: str, guest_token: str) -> dict[str, Any] | None:
         if not guest_token:
             return None
-        if self._pg_ready:
+        if self._try_init_pg():
             with self._conn() as conn:
                 r = conn.execute("SELECT * FROM scout_rooms WHERE room_id = %s", (room_id,)).fetchone()
                 if not r or not compare_digest(str(r["guest_token"]), guest_token):
@@ -585,7 +591,7 @@ class ScoutStore:
         clean = body.strip()[:4000]
         if not clean or not guest_token:
             return None
-        if self._pg_ready:
+        if self._try_init_pg():
             with self._conn() as conn:
                 r = conn.execute("SELECT * FROM scout_rooms WHERE room_id = %s", (room_id,)).fetchone()
                 if not r or not compare_digest(str(r["guest_token"]), guest_token):
@@ -721,7 +727,8 @@ def run_scout_search(
     live_candidates: list[dict[str, Any]] = []
     trace_sources: list[dict[str, Any]] = []
     try:
-        live = people_engine.execute_live_search(clean_q, kind="all", limit=9)
+        live = people_engine.execute_people_search(clean_q)
+        providers_used = [str(p) for p in (live.get("providers_used") or []) if p]
         for m in live.get("matches") or []:
             name = str(m.get("name") or "").strip()
             if not name:
@@ -757,8 +764,9 @@ def run_scout_search(
                 "contact_route": "email" if email else ("linkedin" if linkedin else ("x" if x_url else "none")),
                 "origin": "live",
             })
+        prov_label = ", ".join(providers_used) if providers_used else "Exa / SearXNG / Hunter"
         trace_sources.append({
-            "source": "Live web & people waterfall (Exa / SearXNG / Hunter)",
+            "source": f"Live web & people waterfall ({prov_label})",
             "found": len(live_candidates),
             "status": "ok" if live_candidates else "limited",
         })
@@ -828,11 +836,19 @@ def run_scout_search(
     # Optional Happenstance-style Gmail warm-path annotation when Gmail is connected
     if twin_id and connectors_mod is not None and combined_best:
         try:
-            from . import agent_runtime
-            agent_runtime._annotate_warm_paths(twin_id, combined_best, connectors_mod)
-            for item in combined_best:
-                if item.get("warm"):
-                    item["warm_path"] = str(item["warm"])
+            mail_held = connectors_mod.held(twin_id, "mail")
+            mail_cfg = (mail_held or {}).get("config")
+            if mail_cfg:
+                from . import agent_runtime
+                agent_runtime._annotate_warm_paths(
+                    twin_id,
+                    combined_best,
+                    imap_config=mail_cfg,
+                    connectors_mod=connectors_mod,
+                )
+                for item in combined_best:
+                    if item.get("warm"):
+                        item["warm_path"] = str(item["warm"])
         except Exception:
             pass
 
