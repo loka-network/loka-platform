@@ -198,44 +198,46 @@ class ScoutStore:
         return psycopg.connect(self._dsn, row_factory=dict_row)
 
     def _ensure_schema(self) -> None:
+        stmts = [
+            """CREATE TABLE IF NOT EXISTS scout_profiles (
+                owner_id TEXT PRIMARY KEY,
+                role TEXT NOT NULL DEFAULT '',
+                goal TEXT NOT NULL DEFAULT '',
+                recent_query TEXT NOT NULL DEFAULT '',
+                connection_domains JSONB NOT NULL DEFAULT '[]'::jsonb,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""",
+            """CREATE TABLE IF NOT EXISTS scout_rooms (
+                room_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                contact_id TEXT NOT NULL,
+                contact_name TEXT NOT NULL,
+                contact_role TEXT NOT NULL DEFAULT '',
+                contact_company TEXT NOT NULL DEFAULT '',
+                contact_email TEXT NOT NULL DEFAULT '',
+                contact_linkedin TEXT NOT NULL DEFAULT '',
+                contact_source TEXT NOT NULL DEFAULT '',
+                guest_token TEXT NOT NULL,
+                guest_name TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'waiting',
+                owner_unread INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""",
+            "CREATE INDEX IF NOT EXISTS ix_scout_rooms_owner ON scout_rooms (owner_id, updated_at DESC)",
+            """CREATE TABLE IF NOT EXISTS scout_messages (
+                msg_id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL REFERENCES scout_rooms(room_id) ON DELETE CASCADE,
+                sender TEXT NOT NULL,
+                sender_name TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""",
+            "CREATE INDEX IF NOT EXISTS ix_scout_messages_room ON scout_messages (room_id, created_at ASC)",
+        ]
         with self._conn() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS scout_profiles (
-                    owner_id TEXT PRIMARY KEY,
-                    role TEXT NOT NULL DEFAULT '',
-                    goal TEXT NOT NULL DEFAULT '',
-                    recent_query TEXT NOT NULL DEFAULT '',
-                    connection_domains JSONB NOT NULL DEFAULT '[]'::jsonb,
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-                CREATE TABLE IF NOT EXISTS scout_rooms (
-                    room_id TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    contact_id TEXT NOT NULL,
-                    contact_name TEXT NOT NULL,
-                    contact_role TEXT NOT NULL DEFAULT '',
-                    contact_company TEXT NOT NULL DEFAULT '',
-                    contact_email TEXT NOT NULL DEFAULT '',
-                    contact_linkedin TEXT NOT NULL DEFAULT '',
-                    contact_source TEXT NOT NULL DEFAULT '',
-                    guest_token TEXT NOT NULL,
-                    guest_name TEXT NOT NULL DEFAULT '',
-                    status TEXT NOT NULL DEFAULT 'waiting',
-                    owner_unread INTEGER NOT NULL DEFAULT 0,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-                CREATE INDEX IF NOT EXISTS ix_scout_rooms_owner ON scout_rooms (owner_id, updated_at DESC);
-                CREATE TABLE IF NOT EXISTS scout_messages (
-                    msg_id TEXT PRIMARY KEY,
-                    room_id TEXT NOT NULL REFERENCES scout_rooms(room_id) ON DELETE CASCADE,
-                    sender TEXT NOT NULL,
-                    sender_name TEXT NOT NULL DEFAULT '',
-                    body TEXT NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-                );
-                CREATE INDEX IF NOT EXISTS ix_scout_messages_room ON scout_messages (room_id, created_at ASC);
-            """)
+            for sql in stmts:
+                conn.execute(sql)
             conn.commit()
 
     # ── Profile ──

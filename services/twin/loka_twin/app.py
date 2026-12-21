@@ -4512,26 +4512,37 @@ def _scout_owner(request: Request) -> str:
 
 def _ensure_scout_twin(owner_id: str) -> str:
     """Return this user's existing Twin ID, or auto-provision a lightweight Twin so OAuth + 15D Memory work immediately."""
-    twins = _store.list_twins(owner=None if owner_id == "demo" else owner_id)
+    owner_sub = None if owner_id == "demo" else owner_id
+    twins = _store.list_twins(owner_subject=owner_sub)
     if twins:
         return str(twins[0]["twin_id"])
     tid = f"twin_{uuid.uuid4().hex[:12]}"
     now = _now()
+    ident = identity.generate()
     _store.create_twin({
         "twin_id": tid,
-        "owner_id": None if owner_id == "demo" else owner_id,
         "display_name": "My Twin",
-        "handle": f"scout_{tid[-6:]}",
+        "owner_subject": owner_sub,
+        **ident.as_dict(),
+        "chain_id": None,
+        "key_custody": "managed",
+        "wallet_state": "created",
+        "profile": {},
+        "resident_context": "",
+        "quiet_hours": [],
         "timezone": "Asia/Shanghai",
-        "about": "",
+        "cold_start_until": now + timedelta(days=7),
+        "daily_speak_cap": 3,
         "created_at": now,
-        "updated_at": now,
     })
     return tid
 
 
-def _scout_memory_snapshot(owner_id: str) -> tuple[str, str, int]:
-    tid = _ensure_scout_twin(owner_id)
+def _scout_memory_snapshot(owner_id: str) -> tuple[str | None, str, int]:
+    try:
+        tid = _ensure_scout_twin(owner_id)
+    except Exception:
+        return None, "", 0
     mem_text = ""
     mem_count = 0
     try:
@@ -4588,17 +4599,18 @@ async def scout_sources(request: Request) -> dict[str, Any]:
     tid, _, mem_count = await run_in_threadpool(_scout_memory_snapshot, owner)
     status = composio_oauth.oauth_providers_status()
     connected: list[dict[str, Any]] = []
-    for sc in ("mail", "git", "notion", "calendar", "gdrive", "slack"):
-        h = connectors.held(tid, sc)
-        if h:
-            connected.append({
-                "scope": sc,
-                "account": h.get("account") or sc,
-                "synced_at": h.get("synced_at"),
-                "item_count": int(h.get("item_count") or 0),
-            })
+    if tid:
+        for sc in ("mail", "git", "notion", "calendar", "gdrive", "slack"):
+            h = connectors.held(tid, sc)
+            if h:
+                connected.append({
+                    "scope": sc,
+                    "account": h.get("account") or sc,
+                    "synced_at": h.get("synced_at"),
+                    "item_count": int(h.get("item_count") or 0),
+                })
     return {
-        "twin_id": tid,
+        "twin_id": tid or "",
         "memory_count": mem_count,
         "providers": status.get("one_click_apps") or {},
         "connected": connected,
