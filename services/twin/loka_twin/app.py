@@ -53,7 +53,7 @@ from . import connectors
 from . import agent_runtime
 from . import cdp_viewer
 from . import cloud_browser
-from . import composio_oauth, scout_api
+from . import composio_oauth, open_oauth, scout_api
 from . import outreach_mail
 from . import outreach_social
 from . import people_engine
@@ -144,7 +144,7 @@ async def require_token(request: Request, call_next: Any) -> Any:
         "/v1/oauth/slack/callback",
         "/v1/oauth/notion/callback",
         "/v1/outreach/x/callback",
-    ) or path.startswith("/v1/browser/viewer/") or path.startswith("/v1/browser/cdp-stream/") or path.startswith("/v1/scout/public/"):
+    ) or path.startswith("/v1/browser/viewer/") or path.startswith("/v1/browser/cdp-stream/") or path.startswith("/v1/scout/public/") or path.startswith("/v1/open/"):
         return await call_next(request)
     # External platforms (e.g. Loka Round Exchange) may push webhook events with a shared secret.
     webhook_secret = os.getenv("LOKA_WEBHOOK_SECRET")
@@ -4732,6 +4732,303 @@ async def scout_public_get_room(request: Request, room_id: str, token: str = "")
     return {"room": room}
 
 
+# ═══════════ Loka Twin Open Platform (OAuth 2.0 + Scoped External API) ═══════════
+
+_open_oauth = open_oauth.OpenOAuthStore()
+
+
+class OpenAuthorizeBody(BaseModel):
+    client_id: str = Field(..., min_length=1, max_length=100)
+    redirect_uri: str = Field(..., min_length=1, max_length=500)
+    scope: str = Field(default="", max_length=300)
+    state: str = Field(default="", max_length=256)
+    code_challenge: str = Field(default="", max_length=128)
+    quick_name: str = Field(default="", max_length=80)
+    quick_about: str = Field(default="", max_length=400)
+
+
+class OpenTokenBody(BaseModel):
+    grant_type: str = Field(..., pattern="^(authorization_code|refresh_token)$")
+    client_id: str = Field(..., min_length=1, max_length=100)
+    client_secret: str = Field(..., min_length=1, max_length=200)
+    code: str = Field(default="", max_length=200)
+    redirect_uri: str = Field(default="", max_length=500)
+    code_verifier: str = Field(default="", max_length=128)
+    refresh_token: str = Field(default="", max_length=200)
+
+
+class OpenRevokeBody(BaseModel):
+    client_id: str = Field(..., min_length=1, max_length=100)
+    client_secret: str = Field(..., min_length=1, max_length=200)
+    token: str = Field(..., min_length=1, max_length=200)
+
+
+class OpenContextBody(BaseModel):
+    topic: str = Field(default="", max_length=600)
+    max_memories: int = Field(default=8, ge=1, le=20)
+
+
+class OpenEventBody(BaseModel):
+    event_type: str = Field(default="simulation_report", max_length=64)
+    title: str = Field(..., min_length=1, max_length=240)
+    summary: str = Field(..., min_length=1, max_length=4000)
+    takeaways: list[str] = Field(default_factory=list)
+    source_url: str = Field(default="", max_length=500)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+def _open_grant_or_401(request: Request, required_scope: str) -> dict[str, Any]:
+    raw = auth.bearer(request.headers.get("authorization"))
+    try:
+        return _open_oauth.verify_access_token(raw, required_scope=required_scope)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(401, str(exc)) from exc
+
+
+@app.get("/v1/scout/oauth-apps/client-info")
+async def open_oauth_client_info(
+    request: Request,
+    client_id: str = "",
+    redirect_uri: str = "",
+    scope: str = "",
+) -> dict[str, Any]:
+    try:
+        client = open_oauth.validate_client_redirect(client_id, redirect_uri)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    scopes = open_oauth.parse_scopes(scope, client["allowed_scopes"])
+    owner = _scout_owner(request)
+    tid, mem_text, mem_count = await run_in_threadpool(_scout_memory_snapshot, owner)
+    twin_rec = (await run_in_threadpool(_store.get_twin, tid)) if tid else None
+    prof = await run_in_threadpool(_scout_store.get_profile, owner)
+    display_name = str((twin_rec or {}).get("display_name") or "").strip()
+    about = str((twin_rec or {}).get("resident_context") or prof.get("goal") or "").strip()
+    is_blank = (not about) and (mem_count == 0)
+    return {
+        "client": {
+            "client_id": client["client_id"],
+            "name": client["name"],
+            "description_en": client.get("description_en", ""),
+            "description_zh": client.get("description_zh", ""),
+        },
+        "scopes": [
+            {"id": s, **open_oauth.SCOPE_CATALOG[s]}
+            for s in scopes
+        ],
+        "twin": {
+            "twin_id": tid or "",
+            "display_name": "" if display_name == "My Twin" else display_name,
+            "about": about,
+            "role": prof.get("role") or "",
+            "memory_count": mem_count,
+            "is_blank": is_blank,
+        },
+    }
+
+
+@app.post("/v1/scout/oauth-apps/authorize")
+async def open_oauth_authorize(request: Request, body: OpenAuthorizeBody) -> dict[str, Any]:
+    try:
+        client = open_oauth.validate_client_redirect(body.client_id, body.redirect_uri)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    scopes = open_oauth.parse_scopes(body.scope, client["allowed_scopes"])
+    owner = _scout_owner(request)
+    tid = await run_in_threadpool(_ensure_scout_twin, owner)
+
+    # Save optional 10-second quick intro for newly created blank Twins
+    if body.quick_name.strip() or body.quick_about.strip():
+        cur_twin = await run_in_threadpool(_store.get_twin, tid)
+        profile_obj = dict((cur_twin or {}).get("profile") or {})
+        if body.quick_name.strip():
+            profile_obj["display_name"] = body.quick_name.strip()
+        if body.quick_about.strip():
+            profile_obj["about"] = body.quick_about.strip()
+            await run_in_threadpool(_store.update_profile, tid, profile_obj, body.quick_about.strip())
+            await run_in_threadpool(_scout_store.save_profile, owner, goal=body.quick_about.strip())
+            if _memory is not None:
+                _remember_safely(
+                    _memory.ingest,
+                    tid,
+                    f"User self-introduction ({body.quick_name.strip() or 'Twin owner'}): {body.quick_about.strip()}",
+                )
+
+    code = await run_in_threadpool(
+        _open_oauth.issue_code,
+        client_id=client["client_id"],
+        owner_id=owner,
+        twin_id=tid,
+        scopes=scopes,
+        redirect_uri=body.redirect_uri,
+        code_challenge=body.code_challenge,
+    )
+    redirect_url = open_oauth.build_redirect_url(
+        body.redirect_uri,
+        {"code": code, "state": body.state},
+    )
+    return {"code": code, "redirect_url": redirect_url}
+
+
+@app.get("/v1/scout/oauth-apps/grants")
+async def open_oauth_list_grants(request: Request) -> dict[str, Any]:
+    grants = await run_in_threadpool(_open_oauth.list_owner_grants, _scout_owner(request))
+    return {"grants": grants}
+
+
+@app.delete("/v1/scout/oauth-apps/grants/{grant_id}")
+async def open_oauth_revoke_owner_grant(request: Request, grant_id: str) -> dict[str, Any]:
+    ok = await run_in_threadpool(_open_oauth.revoke_owner_grant, _scout_owner(request), grant_id)
+    if not ok:
+        raise HTTPException(404, "grant not found")
+    return {"ok": True}
+
+
+# ── Partner-Facing Standard OAuth 2.0 & Scoped Twin API (/v1/open/*) ──
+
+@app.post("/v1/open/oauth/token")
+async def open_oauth_token(body: OpenTokenBody) -> dict[str, Any]:
+    try:
+        if body.grant_type == "authorization_code":
+            return await run_in_threadpool(
+                _open_oauth.exchange_code,
+                client_id=body.client_id,
+                client_secret=body.client_secret,
+                code=body.code,
+                redirect_uri=body.redirect_uri,
+                code_verifier=body.code_verifier,
+            )
+        return await run_in_threadpool(
+            _open_oauth.refresh,
+            client_id=body.client_id,
+            client_secret=body.client_secret,
+            refresh_token=body.refresh_token,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, {"error": str(exc)}) from exc
+
+
+@app.post("/v1/open/oauth/revoke")
+async def open_oauth_revoke(body: OpenRevokeBody) -> dict[str, Any]:
+    try:
+        revoked = await run_in_threadpool(
+            _open_oauth.revoke_by_token,
+            client_id=body.client_id,
+            client_secret=body.client_secret,
+            token=body.token,
+        )
+        return {"ok": True, "revoked": revoked}
+    except ValueError as exc:
+        raise HTTPException(401, {"error": str(exc)}) from exc
+
+
+@app.get("/v1/open/twin/profile")
+async def open_twin_profile(request: Request) -> dict[str, Any]:
+    grant = await run_in_threadpool(_open_grant_or_401, request, "twin:profile")
+    tid = str(grant["twin_id"])
+    twin_rec = await run_in_threadpool(_store.get_twin, tid)
+    prof = await run_in_threadpool(_scout_store.get_profile, str(grant["owner_id"]))
+    p_dict = (twin_rec or {}).get("profile") or {}
+    name = str(p_dict.get("display_name") or (twin_rec or {}).get("display_name") or "Loka Twin")
+    about = str((twin_rec or {}).get("resident_context") or p_dict.get("about") or prof.get("goal") or "")
+    return {
+        "twin_id": tid,
+        "display_name": name,
+        "role": prof.get("role") or str(p_dict.get("role") or ""),
+        "about": about[:500],
+        "timezone": str((twin_rec or {}).get("timezone") or "UTC"),
+        "scopes": list(grant.get("scopes") or []),
+    }
+
+
+@app.post("/v1/open/twin/context")
+async def open_twin_context(request: Request, body: OpenContextBody) -> dict[str, Any]:
+    """Return a privacy-safe Twin Persona Bundle + topic-relevant 15D memory summary (never raw private emails)."""
+    grant = await run_in_threadpool(_open_grant_or_401, request, "twin:context:read")
+    tid = str(grant["twin_id"])
+    owner_id = str(grant["owner_id"])
+    twin_rec = await run_in_threadpool(_store.get_twin, tid)
+    prof = await run_in_threadpool(_scout_store.get_profile, owner_id)
+    p_dict = (twin_rec or {}).get("profile") or {}
+    name = str(p_dict.get("display_name") or (twin_rec or {}).get("display_name") or "Loka Twin")
+    role = prof.get("role") or str(p_dict.get("role") or "")
+    about = str((twin_rec or {}).get("resident_context") or p_dict.get("about") or prof.get("goal") or "")
+
+    # Retrieve topic-relevant 15D memory snippets (summary-level only)
+    snippets: list[str] = []
+    topic = body.topic.strip()
+    try:
+        if _memory is not None and topic and hasattr(_memory, "recall"):
+            recalled = await run_in_threadpool(_memory.recall, tid, topic, limit=body.max_memories)
+            for item in (recalled or [])[:body.max_memories]:
+                txt = str(item.get("summary") or item.get("text") or item.get("content") or "").strip() if isinstance(item, dict) else str(item).strip()
+                if txt:
+                    snippets.append(txt[:280])
+    except Exception:
+        pass
+    if not snippets:
+        brief_text = await run_in_threadpool(_memory_brief_text, tid)
+        for ln in (brief_text or "").splitlines():
+            clean_ln = ln.strip().lstrip("-•* ")
+            if len(clean_ln) >= 8:
+                snippets.append(clean_ln[:280])
+            if len(snippets) >= body.max_memories:
+                break
+
+    # Ontology roles/boundaries if published
+    boundaries: list[str] = []
+    try:
+        onto = await run_in_threadpool(_store.latest_ontology, tid)
+        if onto and isinstance(onto.get("rules"), list):
+            for r in onto["rules"][:5]:
+                if isinstance(r, dict) and r.get("text"):
+                    boundaries.append(str(r["text"])[:160])
+                elif isinstance(r, str):
+                    boundaries.append(r[:160])
+    except Exception:
+        pass
+
+    persona_lines = [f"Name: {name}"]
+    if role:
+        persona_lines.append(f"Role: {role}")
+    if about:
+        persona_lines.append(f"Background & current focus: {about[:500]}")
+    if snippets:
+        persona_lines.append("Relevant verified memory summaries:\n" + "\n".join(f"- {s}" for s in snippets))
+    if boundaries:
+        persona_lines.append("Decision boundaries:\n" + "\n".join(f"- {b}" for b in boundaries))
+
+    return {
+        "twin_id": tid,
+        "display_name": name,
+        "role": role,
+        "about": about[:500],
+        "topic": topic,
+        "memory_snippets": snippets,
+        "boundaries": boundaries,
+        "persona_prompt": "\n\n".join(persona_lines),
+        "privacy_mode": "summary_only_no_raw_email",
+    }
+
+
+@app.post("/v1/open/twin/events", status_code=201)
+async def open_twin_events(request: Request, body: OpenEventBody) -> dict[str, Any]:
+    """Ingest external app results (e.g. LokaWorld simulation report) back into the user's 15D Memory Sea."""
+    grant = await run_in_threadpool(_open_grant_or_401, request, "twin:events:write")
+    tid = str(grant["twin_id"])
+    client_name = str(grant.get("client_name") or grant.get("client_id") or "External App")
+    lines = [f"[{client_name} · {body.event_type}] {body.title}", body.summary[:2000]]
+    if body.takeaways:
+        lines.append("Key takeaways:\n" + "\n".join(f"- {t[:240]}" for t in body.takeaways[:8]))
+    if body.source_url:
+        lines.append(f"Reference: {body.source_url}")
+    ingest_payload = "\n".join(lines)
+    if _memory is not None:
+        _remember_safely(_memory.ingest, tid, ingest_payload[:3500])
+    return {"ok": True, "twin_id": tid, "ingested": True}
+
+
 @app.post("/v1/scout/public/rooms/{room_id}/messages", status_code=201)
 async def scout_public_post_msg(request: Request, room_id: str, body: ScoutMessageBody, token: str = "") -> dict[str, Any]:
     tok = (body.token or token or request.headers.get("x-scout-guest-token") or "").strip()
@@ -4745,3 +5042,300 @@ async def scout_public_post_msg(request: Request, room_id: str, body: ScoutMessa
     if room is None:
         raise HTTPException(404, "invitation invalid or expired")
     return {"room": room}
+
+
+# ═══════════ Loka Twin Open Platform (OAuth 2.0 + Scoped External API) ═══════════
+
+_open_oauth = open_oauth.OpenOAuthStore()
+
+
+class OpenAuthorizeBody(BaseModel):
+    client_id: str = Field(..., min_length=1, max_length=100)
+    redirect_uri: str = Field(..., min_length=1, max_length=500)
+    scope: str = Field(default="", max_length=300)
+    state: str = Field(default="", max_length=256)
+    code_challenge: str = Field(default="", max_length=128)
+    quick_name: str = Field(default="", max_length=80)
+    quick_about: str = Field(default="", max_length=400)
+
+
+class OpenTokenBody(BaseModel):
+    grant_type: str = Field(..., pattern="^(authorization_code|refresh_token)$")
+    client_id: str = Field(..., min_length=1, max_length=100)
+    client_secret: str = Field(..., min_length=1, max_length=200)
+    code: str = Field(default="", max_length=200)
+    redirect_uri: str = Field(default="", max_length=500)
+    code_verifier: str = Field(default="", max_length=128)
+    refresh_token: str = Field(default="", max_length=200)
+
+
+class OpenRevokeBody(BaseModel):
+    client_id: str = Field(..., min_length=1, max_length=100)
+    client_secret: str = Field(..., min_length=1, max_length=200)
+    token: str = Field(..., min_length=1, max_length=200)
+
+
+class OpenContextBody(BaseModel):
+    topic: str = Field(default="", max_length=600)
+    max_memories: int = Field(default=8, ge=1, le=20)
+
+
+class OpenEventBody(BaseModel):
+    event_type: str = Field(default="simulation_report", max_length=64)
+    title: str = Field(..., min_length=1, max_length=240)
+    summary: str = Field(..., min_length=1, max_length=4000)
+    takeaways: list[str] = Field(default_factory=list)
+    source_url: str = Field(default="", max_length=500)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+def _open_grant_or_401(request: Request, required_scope: str) -> dict[str, Any]:
+    raw = auth.bearer(request.headers.get("authorization"))
+    try:
+        return _open_oauth.verify_access_token(raw, required_scope=required_scope)
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(401, str(exc)) from exc
+
+
+@app.get("/v1/scout/oauth-apps/client-info")
+async def open_oauth_client_info(
+    request: Request,
+    client_id: str = "",
+    redirect_uri: str = "",
+    scope: str = "",
+) -> dict[str, Any]:
+    try:
+        client = open_oauth.validate_client_redirect(client_id, redirect_uri)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    scopes = open_oauth.parse_scopes(scope, client["allowed_scopes"])
+    owner = _scout_owner(request)
+    tid, mem_text, mem_count = await run_in_threadpool(_scout_memory_snapshot, owner)
+    twin_rec = (await run_in_threadpool(_store.get_twin, tid)) if tid else None
+    prof = await run_in_threadpool(_scout_store.get_profile, owner)
+    display_name = str((twin_rec or {}).get("display_name") or "").strip()
+    about = str((twin_rec or {}).get("resident_context") or prof.get("goal") or "").strip()
+    is_blank = (not about) and (mem_count == 0)
+    return {
+        "client": {
+            "client_id": client["client_id"],
+            "name": client["name"],
+            "description_en": client.get("description_en", ""),
+            "description_zh": client.get("description_zh", ""),
+        },
+        "scopes": [
+            {"id": s, **open_oauth.SCOPE_CATALOG[s]}
+            for s in scopes
+        ],
+        "twin": {
+            "twin_id": tid or "",
+            "display_name": "" if display_name == "My Twin" else display_name,
+            "about": about,
+            "role": prof.get("role") or "",
+            "memory_count": mem_count,
+            "is_blank": is_blank,
+        },
+    }
+
+
+@app.post("/v1/scout/oauth-apps/authorize")
+async def open_oauth_authorize(request: Request, body: OpenAuthorizeBody) -> dict[str, Any]:
+    try:
+        client = open_oauth.validate_client_redirect(body.client_id, body.redirect_uri)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    scopes = open_oauth.parse_scopes(body.scope, client["allowed_scopes"])
+    owner = _scout_owner(request)
+    tid = await run_in_threadpool(_ensure_scout_twin, owner)
+
+    # Save optional 10-second quick intro for newly created blank Twins
+    if body.quick_name.strip() or body.quick_about.strip():
+        cur_twin = await run_in_threadpool(_store.get_twin, tid)
+        profile_obj = dict((cur_twin or {}).get("profile") or {})
+        if body.quick_name.strip():
+            profile_obj["display_name"] = body.quick_name.strip()
+        if body.quick_about.strip():
+            profile_obj["about"] = body.quick_about.strip()
+            await run_in_threadpool(_store.update_profile, tid, profile_obj, body.quick_about.strip())
+            await run_in_threadpool(_scout_store.save_profile, owner, goal=body.quick_about.strip())
+            if _memory is not None:
+                _remember_safely(
+                    _memory.ingest,
+                    tid,
+                    f"User self-introduction ({body.quick_name.strip() or 'Twin owner'}): {body.quick_about.strip()}",
+                )
+
+    code = await run_in_threadpool(
+        _open_oauth.issue_code,
+        client_id=client["client_id"],
+        owner_id=owner,
+        twin_id=tid,
+        scopes=scopes,
+        redirect_uri=body.redirect_uri,
+        code_challenge=body.code_challenge,
+    )
+    redirect_url = open_oauth.build_redirect_url(
+        body.redirect_uri,
+        {"code": code, "state": body.state},
+    )
+    return {"code": code, "redirect_url": redirect_url}
+
+
+@app.get("/v1/scout/oauth-apps/grants")
+async def open_oauth_list_grants(request: Request) -> dict[str, Any]:
+    grants = await run_in_threadpool(_open_oauth.list_owner_grants, _scout_owner(request))
+    return {"grants": grants}
+
+
+@app.delete("/v1/scout/oauth-apps/grants/{grant_id}")
+async def open_oauth_revoke_owner_grant(request: Request, grant_id: str) -> dict[str, Any]:
+    ok = await run_in_threadpool(_open_oauth.revoke_owner_grant, _scout_owner(request), grant_id)
+    if not ok:
+        raise HTTPException(404, "grant not found")
+    return {"ok": True}
+
+
+# ── Partner-Facing Standard OAuth 2.0 & Scoped Twin API (/v1/open/*) ──
+
+@app.post("/v1/open/oauth/token")
+async def open_oauth_token(body: OpenTokenBody) -> dict[str, Any]:
+    try:
+        if body.grant_type == "authorization_code":
+            return await run_in_threadpool(
+                _open_oauth.exchange_code,
+                client_id=body.client_id,
+                client_secret=body.client_secret,
+                code=body.code,
+                redirect_uri=body.redirect_uri,
+                code_verifier=body.code_verifier,
+            )
+        return await run_in_threadpool(
+            _open_oauth.refresh,
+            client_id=body.client_id,
+            client_secret=body.client_secret,
+            refresh_token=body.refresh_token,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, {"error": str(exc)}) from exc
+
+
+@app.post("/v1/open/oauth/revoke")
+async def open_oauth_revoke(body: OpenRevokeBody) -> dict[str, Any]:
+    try:
+        revoked = await run_in_threadpool(
+            _open_oauth.revoke_by_token,
+            client_id=body.client_id,
+            client_secret=body.client_secret,
+            token=body.token,
+        )
+        return {"ok": True, "revoked": revoked}
+    except ValueError as exc:
+        raise HTTPException(401, {"error": str(exc)}) from exc
+
+
+@app.get("/v1/open/twin/profile")
+async def open_twin_profile(request: Request) -> dict[str, Any]:
+    grant = await run_in_threadpool(_open_grant_or_401, request, "twin:profile")
+    tid = str(grant["twin_id"])
+    twin_rec = await run_in_threadpool(_store.get_twin, tid)
+    prof = await run_in_threadpool(_scout_store.get_profile, str(grant["owner_id"]))
+    p_dict = (twin_rec or {}).get("profile") or {}
+    name = str(p_dict.get("display_name") or (twin_rec or {}).get("display_name") or "Loka Twin")
+    about = str((twin_rec or {}).get("resident_context") or p_dict.get("about") or prof.get("goal") or "")
+    return {
+        "twin_id": tid,
+        "display_name": name,
+        "role": prof.get("role") or str(p_dict.get("role") or ""),
+        "about": about[:500],
+        "timezone": str((twin_rec or {}).get("timezone") or "UTC"),
+        "scopes": list(grant.get("scopes") or []),
+    }
+
+
+@app.post("/v1/open/twin/context")
+async def open_twin_context(request: Request, body: OpenContextBody) -> dict[str, Any]:
+    """Return a privacy-safe Twin Persona Bundle + topic-relevant 15D memory summary (never raw private emails)."""
+    grant = await run_in_threadpool(_open_grant_or_401, request, "twin:context:read")
+    tid = str(grant["twin_id"])
+    owner_id = str(grant["owner_id"])
+    twin_rec = await run_in_threadpool(_store.get_twin, tid)
+    prof = await run_in_threadpool(_scout_store.get_profile, owner_id)
+    p_dict = (twin_rec or {}).get("profile") or {}
+    name = str(p_dict.get("display_name") or (twin_rec or {}).get("display_name") or "Loka Twin")
+    role = prof.get("role") or str(p_dict.get("role") or "")
+    about = str((twin_rec or {}).get("resident_context") or p_dict.get("about") or prof.get("goal") or "")
+
+    # Retrieve topic-relevant 15D memory snippets (summary-level only)
+    snippets: list[str] = []
+    topic = body.topic.strip()
+    try:
+        if _memory is not None and topic and hasattr(_memory, "recall"):
+            recalled = await run_in_threadpool(_memory.recall, tid, topic, limit=body.max_memories)
+            for item in (recalled or [])[:body.max_memories]:
+                txt = str(item.get("summary") or item.get("text") or item.get("content") or "").strip() if isinstance(item, dict) else str(item).strip()
+                if txt:
+                    snippets.append(txt[:280])
+    except Exception:
+        pass
+    if not snippets:
+        brief_text = await run_in_threadpool(_memory_brief_text, tid)
+        for ln in (brief_text or "").splitlines():
+            clean_ln = ln.strip().lstrip("-•* ")
+            if len(clean_ln) >= 8:
+                snippets.append(clean_ln[:280])
+            if len(snippets) >= body.max_memories:
+                break
+
+    # Ontology roles/boundaries if published
+    boundaries: list[str] = []
+    try:
+        onto = await run_in_threadpool(_store.latest_ontology, tid)
+        if onto and isinstance(onto.get("rules"), list):
+            for r in onto["rules"][:5]:
+                if isinstance(r, dict) and r.get("text"):
+                    boundaries.append(str(r["text"])[:160])
+                elif isinstance(r, str):
+                    boundaries.append(r[:160])
+    except Exception:
+        pass
+
+    persona_lines = [f"Name: {name}"]
+    if role:
+        persona_lines.append(f"Role: {role}")
+    if about:
+        persona_lines.append(f"Background & current focus: {about[:500]}")
+    if snippets:
+        persona_lines.append("Relevant verified memory summaries:\n" + "\n".join(f"- {s}" for s in snippets))
+    if boundaries:
+        persona_lines.append("Decision boundaries:\n" + "\n".join(f"- {b}" for b in boundaries))
+
+    return {
+        "twin_id": tid,
+        "display_name": name,
+        "role": role,
+        "about": about[:500],
+        "topic": topic,
+        "memory_snippets": snippets,
+        "boundaries": boundaries,
+        "persona_prompt": "\n\n".join(persona_lines),
+        "privacy_mode": "summary_only_no_raw_email",
+    }
+
+
+@app.post("/v1/open/twin/events", status_code=201)
+async def open_twin_events(request: Request, body: OpenEventBody) -> dict[str, Any]:
+    """Ingest external app results (e.g. LokaWorld simulation report) back into the user's 15D Memory Sea."""
+    grant = await run_in_threadpool(_open_grant_or_401, request, "twin:events:write")
+    tid = str(grant["twin_id"])
+    client_name = str(grant.get("client_name") or grant.get("client_id") or "External App")
+    lines = [f"[{client_name} · {body.event_type}] {body.title}", body.summary[:2000]]
+    if body.takeaways:
+        lines.append("Key takeaways:\n" + "\n".join(f"- {t[:240]}" for t in body.takeaways[:8]))
+    if body.source_url:
+        lines.append(f"Reference: {body.source_url}")
+    ingest_payload = "\n".join(lines)
+    if _memory is not None:
+        _remember_safely(_memory.ingest, tid, ingest_payload[:3500])
+    return {"ok": True, "twin_id": tid, "ingested": True}
