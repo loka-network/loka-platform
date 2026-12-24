@@ -574,27 +574,75 @@ def compose_daily_brief(
         except Exception:
             pass
 
+    # Filter out obvious QA/test noise from followups
+    _test_noise_re = re.compile(r"(?:测试\s*[A-Za-z0-9]|17\s*加\s*25|只回复[「\"“]?[A-Z]\s*完成)", re.I)
+    followups = [f for f in followups if not _test_noise_re.search(str(f.get("title") or ""))]
+
+    # Filter out system bounces, automated newsletters & deduplicate emails by subject
+    _spam_sender_re = re.compile(
+        r"(?:mailer-daemon|mail delivery subsystem|postmaster|noreply|no-reply|glassdoor|tl;dv|newsletter|notifications?@|邮件投递子系统)",
+        re.I,
+    )
+    _spam_subj_re = re.compile(r"(?:delivery status notification|投递状态通知|undeliverable|auto-reply)", re.I)
+    clean_emails: list[dict[str, Any]] = []
+    seen_subjects: set[str] = set()
+    for m in emails:
+        sender_raw = str(m.get("from") or "")
+        subj_raw = str(m.get("subject") or "")
+        if _spam_sender_re.search(sender_raw) or _spam_subj_re.search(subj_raw):
+            continue
+        subj_key = subj_raw.strip().lower()
+        if subj_key and subj_key in seen_subjects:
+            continue
+        if subj_key:
+            seen_subjects.add(subj_key)
+        clean_emails.append(m)
+    emails = clean_emails
+
+    # Filter out past calendar dates (earlier than today)
+    today_iso = local_now.strftime("%Y-%m-%d")
+    filtered_cal_lines: list[str] = []
+    if calendar_excerpt and "No upcoming events" not in calendar_excerpt:
+        for raw_ln in calendar_excerpt.splitlines():
+            s = raw_ln.strip()
+            if not s:
+                continue
+            dm = re.search(r"(\d{4}-\d{2}-\d{2})", s)
+            if dm and dm.group(1) < today_iso:
+                continue
+            filtered_cal_lines.append(s)
+
     title = BRIEF_PREFIXES[kind] + date_label
 
     lines: list[str] = [title]
     if kind == "morning":
-        lines.append(f"早安，{twin_name}。我帮你把今天最值得优先处理的几件事理了一遍：")
+        lines.append(f"早安，{twin_name}。今天的核心推进重点：")
     else:
-        lines.append(f"辛苦了，{twin_name}。帮你收束一下今天的未完事项，明天直接接着推进：")
+        lines.append(f"辛苦了，{twin_name}。今日收束与明日待续：")
 
-    if calendar_excerpt and "No upcoming events" not in calendar_excerpt:
-        lines.append("\n📅 近期日程安排：")
-        for line in calendar_excerpt.splitlines()[:5]:
-            if line.strip():
-                lines.append(line.strip())
+    # Surface the user's current main goal/project from 15D memory first
+    goal_hint = ""
+    if memory_text:
+        for ml in memory_text.splitlines():
+            clean_ml = ml.strip().lstrip("-•*# ")
+            if len(clean_ml) >= 10 and not _test_noise_re.search(clean_ml) and "手头悬着的事" not in clean_ml:
+                goal_hint = clean_ml[:120]
+                break
+    if goal_hint:
+        lines.append(f"\n🎯 当前主线：{goal_hint}")
+
+    if filtered_cal_lines:
+        lines.append("\n📅 即将到来的日程：")
+        for line in filtered_cal_lines[:4]:
+            lines.append(line)
 
     if followups:
         lines.append("\n📌 待跟进事项：")
-        for f in followups[:5]:
+        for f in followups[:4]:
             lines.append(f"• {f['title']}")
 
     if emails:
-        lines.append(f"\n📧 最近 3 天未读邮件（{len(emails)} 封重点）：")
+        lines.append(f"\n📧 需要关注的新邮件（{len(emails)} 封）：")
         for m in emails[:4]:
             subj = m.get("subject") or "(无主题)"
             sender = (m.get("from") or "").split("<")[0].strip() or m.get("from") or ""
