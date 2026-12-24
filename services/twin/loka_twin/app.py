@@ -5111,8 +5111,11 @@ async def twin_v2_state(request: Request) -> dict[str, Any]:
     existing_role = str(scout_prof.get("role") or "").strip()
 
     hydrated_patch: dict[str, Any] = {}
-    if prof.get("twin_name") == "Nora" and existing_name and existing_name not in ("My Twin", "Loka Twin"):
+    cur_v2_name = (prof.get("twin_name") or "").strip()
+    if (not cur_v2_name or cur_v2_name == "Nora") and existing_name:
         hydrated_patch["twin_name"] = existing_name
+    elif not cur_v2_name and (mem_count > 0 or bool(connected_scopes)):
+        hydrated_patch["twin_name"] = "My Twin"
     if not (prof.get("goal") or "").strip() and existing_goal:
         hydrated_patch["goal"] = existing_goal
     if existing_role and prof.get("role") == "Founder":
@@ -5623,8 +5626,11 @@ async def twin_v2_state(request: Request) -> dict[str, Any]:
     existing_role = str(scout_prof.get("role") or "").strip()
 
     hydrated_patch: dict[str, Any] = {}
-    if prof.get("twin_name") == "Nora" and existing_name and existing_name not in ("My Twin", "Loka Twin"):
+    cur_v2_name = (prof.get("twin_name") or "").strip()
+    if (not cur_v2_name or cur_v2_name == "Nora") and existing_name:
         hydrated_patch["twin_name"] = existing_name
+    elif not cur_v2_name and (mem_count > 0 or bool(connected_scopes)):
+        hydrated_patch["twin_name"] = "My Twin"
     if not (prof.get("goal") or "").strip() and existing_goal:
         hydrated_patch["goal"] = existing_goal
     if existing_role and prof.get("role") == "Founder":

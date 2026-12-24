@@ -58,7 +58,7 @@ def _domain_of(url: str) -> str:
 def _default_profile(owner_id: str) -> dict[str, Any]:
     return {
         "owner_id": owner_id,
-        "twin_name": "Nora",
+        "twin_name": "",
         "role": "Founder",
         "bias": "evidence",
         "tone": "Brief",
@@ -416,7 +416,7 @@ def _score_candidate(
             "p_meet": p_meet,
             "p_second": p_second,
             "p_deal": p_deal,
-            "uncertain_label": "" if confident else "Evidence too thin — unwilling to guess (不敢猜)",
+            "uncertain_label": "" if confident else "Limited public records — confirm details in your first message",
             "bottleneck": "Introducer bandwidth & clear 1-sentence reason to forward" if warm_path else "Finding a mutual 1-hop bridge or strong proof hook",
             "opener_skeleton": opener,
         },
@@ -429,7 +429,7 @@ def _score_candidate(
             "p_meet": max(12, (p_meet or 24) - 10) if confident else None,
             "p_second": p_second,
             "p_deal": p_deal,
-            "uncertain_label": "" if confident else "Single-source record — unwilling to guess (不敢猜)",
+            "uncertain_label": "" if confident else "Single public record — confirm details in your first message",
             "bottleneck": "Cold inbox noise; keep opener under 3 lines with zero pitch deck attachment",
             "opener_skeleton": f"Hi {first_name} — saw your work at {company or 'your last project'}. Quick tactical question on how you handled the earliest stage — open to a 2-min exchange via LokaChat?",
         },
