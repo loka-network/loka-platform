@@ -5109,6 +5109,10 @@ async def twin_v2_state(request: Request) -> dict[str, Any]:
         or ""
     ).strip()
     existing_role = str(scout_prof.get("role") or "").strip()
+    if "手头悬着的事" in existing_goal or "干这行" in existing_goal:
+        existing_goal = ""
+    if "手头悬着的事" in (prof.get("goal") or "") or "干这行" in (prof.get("goal") or ""):
+        prof = await run_in_threadpool(_twin_v2_store.save_profile, owner, {"goal": ""})
 
     hydrated_patch: dict[str, Any] = {}
     cur_v2_name = (prof.get("twin_name") or "").strip()
@@ -5172,6 +5176,31 @@ async def twin_v2_update_profile(request: Request, body: TwinV2ProfileBody) -> d
                 tid,
                 f"Twin owner ({prof.get('twin_name')}, {prof.get('role')}) goal: {body.goal.strip()}",
             )
+    # Actually fetch and ingest saved public links into 15D Memory Sea (not a fake UI field!)
+    if body.manual_links and tid and _memory is not None:
+        def _ingest_public_links(twin_id_inner: str, links_map: dict[str, str]) -> None:
+            import httpx
+            for label, raw_url in links_map.items():
+                url = (raw_url or "").strip()
+                if not url or not url.startswith(("http://", "https://")):
+                    continue
+                try:
+                    with httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": "LokaTwinBot/1.0"}) as cli:
+                        resp = cli.get(url)
+                        if resp.status_code < 400 and resp.text:
+                            title_m = re.search(r"<title[^>]*>(.*?)</title>", resp.text, re.I | re.S)
+                            title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:140] if title_m else label
+                            body_txt = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>|<[^>]+>", " ", resp.text)
+                            body_txt = re.sub(r"\s+", " ", body_txt).strip()[:1200]
+                            snippet = f"[Public Link · {label}] {title} ({url})\n{body_txt}"
+                            _remember_safely(_memory.ingest, twin_id_inner, snippet)
+                            continue
+                except Exception:
+                    pass
+                # Even if site blocks bots (e.g. LinkedIn), still record the verified URL in 15D memory
+                _remember_safely(_memory.ingest, twin_id_inner, f"[Public Profile · {label}] Owner verified public link: {url}")
+
+        threading.Thread(target=_ingest_public_links, args=(tid, dict(body.manual_links)), daemon=True).start()
     return await twin_v2_state(request)
 
 
@@ -5624,6 +5653,10 @@ async def twin_v2_state(request: Request) -> dict[str, Any]:
         or ""
     ).strip()
     existing_role = str(scout_prof.get("role") or "").strip()
+    if "手头悬着的事" in existing_goal or "干这行" in existing_goal:
+        existing_goal = ""
+    if "手头悬着的事" in (prof.get("goal") or "") or "干这行" in (prof.get("goal") or ""):
+        prof = await run_in_threadpool(_twin_v2_store.save_profile, owner, {"goal": ""})
 
     hydrated_patch: dict[str, Any] = {}
     cur_v2_name = (prof.get("twin_name") or "").strip()
@@ -5687,6 +5720,31 @@ async def twin_v2_update_profile(request: Request, body: TwinV2ProfileBody) -> d
                 tid,
                 f"Twin owner ({prof.get('twin_name')}, {prof.get('role')}) goal: {body.goal.strip()}",
             )
+    # Actually fetch and ingest saved public links into 15D Memory Sea (not a fake UI field!)
+    if body.manual_links and tid and _memory is not None:
+        def _ingest_public_links(twin_id_inner: str, links_map: dict[str, str]) -> None:
+            import httpx
+            for label, raw_url in links_map.items():
+                url = (raw_url or "").strip()
+                if not url or not url.startswith(("http://", "https://")):
+                    continue
+                try:
+                    with httpx.Client(timeout=8.0, follow_redirects=True, headers={"User-Agent": "LokaTwinBot/1.0"}) as cli:
+                        resp = cli.get(url)
+                        if resp.status_code < 400 and resp.text:
+                            title_m = re.search(r"<title[^>]*>(.*?)</title>", resp.text, re.I | re.S)
+                            title = re.sub(r"\s+", " ", title_m.group(1)).strip()[:140] if title_m else label
+                            body_txt = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>|<[^>]+>", " ", resp.text)
+                            body_txt = re.sub(r"\s+", " ", body_txt).strip()[:1200]
+                            snippet = f"[Public Link · {label}] {title} ({url})\n{body_txt}"
+                            _remember_safely(_memory.ingest, twin_id_inner, snippet)
+                            continue
+                except Exception:
+                    pass
+                # Even if site blocks bots (e.g. LinkedIn), still record the verified URL in 15D memory
+                _remember_safely(_memory.ingest, twin_id_inner, f"[Public Profile · {label}] Owner verified public link: {url}")
+
+        threading.Thread(target=_ingest_public_links, args=(tid, dict(body.manual_links)), daemon=True).start()
     return await twin_v2_state(request)
 
 
