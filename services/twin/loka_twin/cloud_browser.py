@@ -7,7 +7,9 @@ and interactive Human-in-the-Loop Live View takeover:
    - Residential proxies enabled by default
    - Real interactive `debuggerFullscreenUrl` embedded in frontend Live Workspace
 2. Self-hosted Steel.dev (`LOKA_STEEL_URL`, optional `LOKA_STEEL_API_KEY`)
-   - Persistent session context + `sessionViewerUrl` for live takeover
+   - One Chromium shared by every Twin, so each Twin gets its own browser context: separate
+     tabs, cookies and storage. Contexts live as long as that Chromium does.
+   - Live takeover through our own viewer, reached by an unguessable per-session token
 
 When neither key is configured yet, runs a clean preview session state so the
 Live Workspace & Human-in-the-Loop takeover UX can be tested and demonstrated
@@ -15,10 +17,13 @@ immediately, then seamlessly upgrades to live remote Chromium once keys are set.
 """
 from __future__ import annotations
 
+import asyncio
 import os
+import secrets
 import threading
 import uuid
 from datetime import datetime, timezone
+from hmac import compare_digest
 from typing import Any
 
 import httpx
@@ -30,6 +35,88 @@ _LOCK = threading.Lock()
 _SESSIONS: dict[str, dict[str, Any]] = {}
 # twin_id -> persistent Browserbase context_id (kept across sessions)
 _CONTEXTS: dict[str, str] = {}
+# Steel runs one session at a time and starting another replaces it, so all Twins share one.
+_STEEL_LOCK = threading.Lock()
+_steel_session_id = ""
+# twin_id -> browser context inside the shared Steel session
+_STEEL_CONTEXTS: dict[str, str] = {}
+
+#: Never leaves the server: ``cdp_url`` is full control of the browser. The view token goes out
+#: only inside ``live_view_url``.
+_PRIVATE = ("cdp_url", "view_token")
+
+
+def _public(session: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in session.items() if key not in _PRIVATE}
+
+
+def _steel_ws() -> str:
+    base = _env("LOKA_STEEL_URL").rstrip("/")
+    return base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/"
+
+
+def _steel_headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if _env("LOKA_STEEL_API_KEY"):
+        headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
+    return headers
+
+
+def _steel_context(twin_id: str) -> str:
+    """This Twin's own context in the shared Chromium, starting either when it is missing."""
+    global _steel_session_id
+    from . import cdp_viewer
+
+    with _STEEL_LOCK:
+        if not _is_steel_session_live(_steel_session_id):
+            with httpx.Client(timeout=TIMEOUT) as client:
+                resp = client.post(
+                    f"{_env('LOKA_STEEL_URL').rstrip('/')}/v1/sessions",
+                    headers=_steel_headers(),
+                    json={"useProxy": False, "solveCaptcha": False, "timeout": 1800000},
+                )
+                resp.raise_for_status()
+                _steel_session_id = str(resp.json().get("id") or "")
+            _STEEL_CONTEXTS.clear()
+        context_id = _STEEL_CONTEXTS.get(twin_id, "")
+        if not context_id or not asyncio.run(cdp_viewer.context_alive(_steel_ws(), context_id)):
+            context_id = asyncio.run(cdp_viewer.create_context(_steel_ws()))
+            _STEEL_CONTEXTS[twin_id] = context_id
+        return context_id
+
+
+def _steel_still_live(twin_id: str) -> bool:
+    from . import cdp_viewer
+
+    context_id = _STEEL_CONTEXTS.get(twin_id, "")
+    if not context_id or not _is_steel_session_live(_steel_session_id):
+        return False
+    try:
+        return asyncio.run(cdp_viewer.context_alive(_steel_ws(), context_id))
+    except Exception:
+        return False
+
+
+def steel_target(twin_id: str) -> tuple[str, str] | None:
+    """``(cdp websocket, context id)`` for this Twin's live Steel session, or None."""
+    with _LOCK:
+        session = _SESSIONS.get(twin_id)
+        if not session or session.get("provider") != "steel" or session.get("status") == "closed":
+            return None
+    context_id = _STEEL_CONTEXTS.get(twin_id, "")
+    return (_steel_ws(), context_id) if context_id else None
+
+
+def session_for_viewer(view_token: str) -> dict[str, Any] | None:
+    """The open Steel session a viewer link belongs to. Only its owner was ever given the link."""
+    if not view_token:
+        return None
+    with _LOCK:
+        for session in _SESSIONS.values():
+            if session.get("provider") == "steel" and session.get("status") != "closed" and \
+                    compare_digest(str(session.get("view_token") or "").encode(), view_token.encode()):
+                return dict(session)
+    return None
 
 
 def _utc_iso() -> str:
@@ -111,11 +198,8 @@ def _is_steel_session_live(session_id: str) -> bool:
     if not steel_base or not session_id:
         return False
     try:
-        headers = {"Content-Type": "application/json"}
-        if _env("LOKA_STEEL_API_KEY"):
-            headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
         with httpx.Client(timeout=5.0) as client:
-            r = client.get(f"{steel_base}/v1/sessions/{session_id}", headers=headers)
+            r = client.get(f"{steel_base}/v1/sessions/{session_id}", headers=_steel_headers())
             if r.status_code >= 400:
                 return False
             return str(r.json().get("status") or "").lower() == "live"
@@ -132,7 +216,7 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
     if existing_copy is not None:
         still_live = True
         if existing_copy.get("provider") == "steel":
-            still_live = _is_steel_session_live(str(existing_copy.get("session_id") or ""))
+            still_live = _steel_still_live(twin_id)
         elif existing_copy.get("provider") == "browserbase":
             still_live = _is_bb_session_live(str(existing_copy.get("session_id") or ""))
         if still_live:
@@ -147,20 +231,17 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
                             "detail": f"Navigated to {target_url}",
                         })
                         if cur.get("provider") == "steel":
-                            steel_base = _env("LOKA_STEEL_URL").rstrip("/")
-                            hdrs = {"Content-Type": "application/json"}
-                            if _env("LOKA_STEEL_API_KEY"):
-                                hdrs["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
-                            _steel_navigate(steel_base, hdrs, str(cur.get("session_id") or ""), target_url)
+                            _steel_navigate(twin_id, target_url)
                         elif cur.get("provider") == "browserbase" and cur.get("cdp_url"):
                             _cdp_open_url(str(cur["cdp_url"]), target_url)
-                    return dict(cur)
+                    return _public(cur)
 
     status = browser_provider_status()
     provider = status["active_provider"]
     session_id = f"cb_{uuid.uuid4().hex[:10]}"
     live_view_url: str | None = None
     cdp_url: str | None = None
+    view_token = ""
     error: str | None = None
 
     if provider == "browserbase":
@@ -201,28 +282,16 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
             provider = "preview"
 
     elif provider == "steel":
-        steel_base = _env("LOKA_STEEL_URL").rstrip("/")
-        public_prefix = _env("LOKA_STEEL_PUBLIC_PREFIX").rstrip("/")
-        headers = {"Content-Type": "application/json"}
-        if _env("LOKA_STEEL_API_KEY"):
-            headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
         try:
-            with httpx.Client(timeout=TIMEOUT) as client:
-                s_resp = client.post(
-                    f"{steel_base}/v1/sessions",
-                    headers=headers,
-                    json={"useProxy": False, "solveCaptcha": False, "timeout": 1800000},
-                )
-                s_resp.raise_for_status()
-                s_data = s_resp.json()
-                session_id = str(s_data.get("id") or session_id)
-                live_view_url = f"/api/twin/v1/browser/viewer/{session_id}"
-                cdp_url = s_data.get("cdpUrl") or s_data.get("websocketUrl")
-                if target_url:
-                    _steel_navigate(steel_base, headers, session_id, target_url)
+            _steel_context(twin_id)
+            view_token = secrets.token_urlsafe(32)
+            live_view_url = f"/api/twin/v1/browser/viewer/{view_token}"
+            if target_url:
+                _steel_navigate(twin_id, target_url)
         except Exception as exc:
             error = str(exc)[:240]
             provider = "preview"
+            live_view_url, view_token = None, ""
 
     session = {
         "session_id": session_id,
@@ -232,6 +301,7 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
         "current_url": target_url,
         "live_view_url": live_view_url,
         "cdp_url": cdp_url,
+        "view_token": view_token,
         "needs_takeover_reason": None,
         "error": error,
         "started_at": _utc_iso(),
@@ -245,11 +315,11 @@ def start_session(twin_id: str, *, target_url: str = "https://www.linkedin.com/f
     }
     with _LOCK:
         _SESSIONS[twin_id] = session
-    return dict(session)
+    return _public(session)
 
 
 def _cdp_open_url(ws_url: str, url: str) -> None:
-    """Open a real Chromium tab via raw CDP WebSocket (`Target.createTarget`) — works for both Browserbase and Steel."""
+    """Open a real Chromium tab via raw CDP WebSocket (`Target.createTarget`), in a browser that is one Twin's alone."""
     if not ws_url or not url:
         return
     try:
@@ -312,17 +382,23 @@ def _cdp_open_url(ws_url: str, url: str) -> None:
         pass
 
 
-def _steel_navigate(steel_base: str, headers: dict[str, str], session_id: str, url: str) -> None:
-    """Open/navigate a real Chromium tab in Steel over its native CDP WebSocket."""
-    if not steel_base or not url:
+def _steel_navigate(twin_id: str, url: str) -> None:
+    """Open a tab in this Twin's own context of the shared Chromium."""
+    from . import cdp_viewer
+
+    context_id = _STEEL_CONTEXTS.get(twin_id, "")
+    if not context_id or not url:
         return
-    _cdp_open_url(steel_base.rstrip("/") + "/", url)
+    try:
+        asyncio.run(cdp_viewer.open_in_context(_steel_ws(), context_id, url))
+    except Exception:
+        pass
 
 
 def get_session(twin_id: str) -> dict[str, Any] | None:
     with _LOCK:
         s = _SESSIONS.get(twin_id)
-        return dict(s) if s else None
+        return _public(s) if s else None
 
 
 def perform_action(
@@ -345,11 +421,7 @@ def perform_action(
             s["status"] = "running"
             s["action_log"].append({"at": _utc_iso(), "action": "navigate", "detail": f"Opened {url}"})
             if s.get("provider") == "steel":
-                steel_base = _env("LOKA_STEEL_URL").rstrip("/")
-                hdrs = {"Content-Type": "application/json"}
-                if _env("LOKA_STEEL_API_KEY"):
-                    hdrs["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
-                _steel_navigate(steel_base, hdrs, str(s.get("session_id") or ""), url)
+                _steel_navigate(twin_id, url)
             elif s.get("provider") == "browserbase" and s.get("cdp_url"):
                 _cdp_open_url(str(s["cdp_url"]), url)
         elif action == "takeover_start":
@@ -385,7 +457,7 @@ def perform_action(
                 "action": "closed",
                 "detail": "Session closed (persistent cookies retained).",
             })
-        return dict(s)
+        return _public(s)
 
 
 def inspect_and_act(
@@ -403,14 +475,15 @@ def inspect_and_act(
     needs_login = False
 
     steel_base = _env("LOKA_STEEL_URL").rstrip("/")
-    if session.get("provider") == "steel" and steel_base:
+    target = steel_target(twin_id)
+    if target:
         # 1. Primary: real CDP auto-scroll full-page reader (handles Feishu/Notion virtual scroll & keeps login cookies)
         try:
-            import asyncio
             from . import cdp_viewer
 
-            cdp_ws = steel_base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/"
-            res_cdp = asyncio.run(cdp_viewer.cdp_read_full_page(cdp_ws, url, max_scrolls=12, max_chars=12000))
+            cdp_ws, context_id = target
+            res_cdp = asyncio.run(cdp_viewer.cdp_read_full_page(
+                cdp_ws, url, context_id=context_id, max_scrolls=12, max_chars=12000))
             if res_cdp.get("ok") and res_cdp.get("text"):
                 title = str(res_cdp.get("title") or "")
                 snippet = str(res_cdp.get("text") or "")
@@ -419,9 +492,7 @@ def inspect_and_act(
 
         # 2. Fallback: Steel /v1/scrape if CDP reader returned empty
         if not snippet:
-            headers = {"Content-Type": "application/json"}
-            if _env("LOKA_STEEL_API_KEY"):
-                headers["Steel-Api-Key"] = _env("LOKA_STEEL_API_KEY")
+            headers = _steel_headers()
             try:
                 with httpx.Client(timeout=20.0) as client:
                     r = client.post(
@@ -468,7 +539,7 @@ def inspect_and_act(
                 "action": "inspect_page",
                 "detail": f"Read page {title or url} ({len(snippet)} chars)",
             })
-            session = dict(s)
+            session = _public(s)
 
     return {
         "session": session,

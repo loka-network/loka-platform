@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import threading
@@ -24,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 from typing import Any
 
+log = logging.getLogger("loka_twin.open_oauth")
 _LOCK = threading.Lock()
 
 ACCESS_TOKEN_TTL_SEC = 3600  # 1 hour
@@ -172,7 +174,10 @@ class OpenOAuthStore:
     """Stores single-use authorization codes and hashed access/refresh grants in Postgres (with memory fallback)."""
 
     def __init__(self, database_url: str | None = None) -> None:
-        self._dsn = (database_url if database_url is not None else (os.getenv("DATABASE_URL") or "")).strip()
+        self._dsn = (
+            database_url if database_url is not None
+            else os.getenv("DATABASE_URL") or os.getenv("LOKA_TWIN_DSN") or ""
+        ).strip()
         self._pg_ready = False
         self._mem_codes: dict[str, dict[str, Any]] = {}
         self._mem_grants: dict[str, dict[str, Any]] = {}
@@ -225,6 +230,7 @@ class OpenOAuthStore:
                 conn.commit()
             self._pg_ready = True
         except Exception:
+            log.exception("oauth store cannot reach Postgres; keeping grants in memory until it can")
             self._pg_ready = False
         return self._pg_ready
 

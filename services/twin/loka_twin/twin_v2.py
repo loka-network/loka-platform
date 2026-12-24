@@ -7,6 +7,7 @@ the existing Scout search, 15D Memory Sea, OAuth connectors, and Open Platform A
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -14,6 +15,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Any
 
+log = logging.getLogger("loka_twin.twin_v2")
 _LOCK = threading.Lock()
 
 LENS_WEIGHTS: dict[str, dict[str, float]] = {
@@ -515,10 +517,15 @@ def evaluate_search_result(
 
 
 class TwinV2Store:
-    """Postgres-backed store (with in-memory fallback) for Twin v2 growth profiles & immutable bet ledger."""
+    """Postgres-backed store (with in-memory fallback) for Twin v2 growth profiles & immutable bet ledger.
+
+    The fallback is for running without a database. Once Postgres is in use its errors surface:
+    a failed read passed off as an empty profile would be saved back over the real one.
+    """
 
     def __init__(self, dsn: str | None = None) -> None:
-        self._dsn = dsn or os.getenv("TWIN_DATABASE_URL") or os.getenv("DATABASE_URL") or ""
+        self._dsn = (dsn or os.getenv("TWIN_DATABASE_URL") or os.getenv("DATABASE_URL")
+                     or os.getenv("LOKA_TWIN_DSN") or "").strip()
         self._pool: Any = None
         self._pg_ready = False
         self._profiles: dict[str, dict[str, Any]] = {}
@@ -535,7 +542,8 @@ class TwinV2Store:
             try:
                 from psycopg_pool import ConnectionPool  # type: ignore
 
-                self._pool = ConnectionPool(conninfo=self._dsn, min_size=1, max_size=4, open=True)
+                self._pool = ConnectionPool(
+                    conninfo=self._dsn, min_size=1, max_size=4, open=True, timeout=5.0)
                 with self._pool.connection() as conn:
                     conn.execute(
                         """
@@ -573,22 +581,22 @@ class TwinV2Store:
                 self._pg_ready = True
                 return True
             except Exception:
+                log.exception("twin v2 store cannot reach Postgres; keeping data in memory until it can")
+                if self._pool is not None:
+                    self._pool.close()
                 self._pool = None
                 return False
 
     def get_profile(self, owner_id: str) -> dict[str, Any]:
         if self._try_init_pg() and self._pool is not None:
-            try:
-                with self._pool.connection() as conn:
-                    row = conn.execute(
-                        "SELECT data_json FROM twin_v2_profiles WHERE owner_id = %s",
-                        (owner_id,),
-                    ).fetchone()
-                    if row:
-                        data = json.loads(row[0])
-                        return {**_default_profile(owner_id), **data, "owner_id": owner_id}
-            except Exception:
-                pass
+            with self._pool.connection() as conn:
+                row = conn.execute(
+                    "SELECT data_json FROM twin_v2_profiles WHERE owner_id = %s",
+                    (owner_id,),
+                ).fetchone()
+                if row:
+                    data = json.loads(row[0])
+                    return {**_default_profile(owner_id), **data, "owner_id": owner_id}
         with _LOCK:
             existing = self._profiles.get(owner_id)
             if existing:
@@ -602,19 +610,16 @@ class TwinV2Store:
                 cur[key] = patch[key]
         cur["updated_at"] = _now_iso()
         if self._try_init_pg() and self._pool is not None:
-            try:
-                with self._pool.connection() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO twin_v2_profiles (owner_id, data_json, updated_at)
-                        VALUES (%s, %s, NOW())
-                        ON CONFLICT (owner_id) DO UPDATE SET data_json = EXCLUDED.data_json, updated_at = NOW()
-                        """,
-                        (owner_id, json.dumps(cur, ensure_ascii=False)),
-                    )
-                    conn.commit()
-            except Exception:
-                pass
+            with self._pool.connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO twin_v2_profiles (owner_id, data_json, updated_at)
+                    VALUES (%s, %s, NOW())
+                    ON CONFLICT (owner_id) DO UPDATE SET data_json = EXCLUDED.data_json, updated_at = NOW()
+                    """,
+                    (owner_id, json.dumps(cur, ensure_ascii=False)),
+                )
+                conn.commit()
         with _LOCK:
             self._profiles[owner_id] = cur
         return cur
@@ -679,68 +684,62 @@ class TwinV2Store:
             "settled_at": None,
         }
         if self._try_init_pg() and self._pool is not None:
-            try:
-                with self._pool.connection() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO twin_v2_bets (
-                            bet_id, owner_id, candidate_id, candidate_name, candidate_company,
-                            playbook_id, playbook_title, query, fpt_json, predictions_json, status
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'locked')
-                        """,
-                        (
-                            bet_id, owner_id, candidate_id, candidate_name, candidate_company,
-                            playbook_id, playbook_title, query,
-                            json.dumps(fpt, ensure_ascii=False),
-                            json.dumps(predictions, ensure_ascii=False),
-                        ),
-                    )
-                    conn.commit()
-            except Exception:
-                pass
+            with self._pool.connection() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO twin_v2_bets (
+                        bet_id, owner_id, candidate_id, candidate_name, candidate_company,
+                        playbook_id, playbook_title, query, fpt_json, predictions_json, status
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'locked')
+                    """,
+                    (
+                        bet_id, owner_id, candidate_id, candidate_name, candidate_company,
+                        playbook_id, playbook_title, query,
+                        json.dumps(fpt, ensure_ascii=False),
+                        json.dumps(predictions, ensure_ascii=False),
+                    ),
+                )
+                conn.commit()
         with _LOCK:
             self._bets.setdefault(owner_id, []).insert(0, bet)
         return bet
 
     def list_bets(self, owner_id: str, limit: int = 40) -> list[dict[str, Any]]:
         if self._try_init_pg() and self._pool is not None:
-            try:
-                with self._pool.connection() as conn:
-                    rows = conn.execute(
-                        """
-                        SELECT bet_id, owner_id, candidate_id, candidate_name, candidate_company,
-                               playbook_id, playbook_title, query, fpt_json, predictions_json,
-                               status, outcome, outcome_reason, outcome_note, created_at, settled_at
-                        FROM twin_v2_bets
-                        WHERE owner_id = %s
-                        ORDER BY created_at DESC
-                        LIMIT %s
-                        """,
-                        (owner_id, limit),
-                    ).fetchall()
-                    out: list[dict[str, Any]] = []
-                    for r in rows:
-                        out.append({
-                            "bet_id": r[0],
-                            "owner_id": r[1],
-                            "candidate_id": r[2],
-                            "candidate_name": r[3],
-                            "candidate_company": r[4],
-                            "playbook_id": r[5],
-                            "playbook_title": r[6],
-                            "query": r[7],
-                            "fpt": json.loads(r[8] or "{}"),
-                            "predictions": json.loads(r[9] or "{}"),
-                            "status": r[10],
-                            "outcome": r[11],
-                            "outcome_reason": r[12],
-                            "outcome_note": r[13],
-                            "created_at": r[14].isoformat() if hasattr(r[14], "isoformat") else str(r[14]),
-                            "settled_at": r[15].isoformat() if r[15] and hasattr(r[15], "isoformat") else None,
-                        })
-                    return out
-            except Exception:
-                pass
+            with self._pool.connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT bet_id, owner_id, candidate_id, candidate_name, candidate_company,
+                           playbook_id, playbook_title, query, fpt_json, predictions_json,
+                           status, outcome, outcome_reason, outcome_note, created_at, settled_at
+                    FROM twin_v2_bets
+                    WHERE owner_id = %s
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (owner_id, limit),
+                ).fetchall()
+                out: list[dict[str, Any]] = []
+                for r in rows:
+                    out.append({
+                        "bet_id": r[0],
+                        "owner_id": r[1],
+                        "candidate_id": r[2],
+                        "candidate_name": r[3],
+                        "candidate_company": r[4],
+                        "playbook_id": r[5],
+                        "playbook_title": r[6],
+                        "query": r[7],
+                        "fpt": json.loads(r[8] or "{}"),
+                        "predictions": json.loads(r[9] or "{}"),
+                        "status": r[10],
+                        "outcome": r[11],
+                        "outcome_reason": r[12],
+                        "outcome_note": r[13],
+                        "created_at": r[14].isoformat() if hasattr(r[14], "isoformat") else str(r[14]),
+                        "settled_at": r[15].isoformat() if r[15] and hasattr(r[15], "isoformat") else None,
+                    })
+                return out
         with _LOCK:
             return list(self._bets.get(owner_id, [])[:limit])
 
@@ -755,19 +754,16 @@ class TwinV2Store:
     ) -> dict[str, Any] | None:
         now = _now_iso()
         if self._try_init_pg() and self._pool is not None:
-            try:
-                with self._pool.connection() as conn:
-                    conn.execute(
-                        """
-                        UPDATE twin_v2_bets
-                        SET status = 'settled', outcome = %s, outcome_reason = %s, outcome_note = %s, settled_at = NOW()
-                        WHERE bet_id = %s AND owner_id = %s
-                        """,
-                        (outcome, reason, note, bet_id, owner_id),
-                    )
-                    conn.commit()
-            except Exception:
-                pass
+            with self._pool.connection() as conn:
+                conn.execute(
+                    """
+                    UPDATE twin_v2_bets
+                    SET status = 'settled', outcome = %s, outcome_reason = %s, outcome_note = %s, settled_at = NOW()
+                    WHERE bet_id = %s AND owner_id = %s
+                    """,
+                    (outcome, reason, note, bet_id, owner_id),
+                )
+                conn.commit()
         with _LOCK:
             for b in self._bets.get(owner_id, []):
                 if b["bet_id"] == bet_id:

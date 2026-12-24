@@ -209,10 +209,67 @@ class AsyncCDPClient:
                 pass
 
 
+async def _own_pages(cdp: AsyncCDPClient, context_id: str) -> list[dict[str, Any]]:
+    """The tabs in one browser context.
+
+    One Chromium serves every twin, and a context is what keeps their cookies and tabs apart, so
+    nothing here may pick a tab without naming whose. An empty id would match every twin's tabs.
+    """
+    if not context_id:
+        raise RuntimeError("no browser context")
+    found = await cdp.call("Target.getTargets")
+    return [
+        t for t in (found.get("targetInfos") or [])
+        if t.get("type") == "page" and t.get("browserContextId") == context_id
+        and not str(t.get("url") or "").startswith("devtools://")
+    ]
+
+
+def _session_or_raise(attached: dict[str, Any]) -> str:
+    """``call`` drops CDP errors; without a session id later commands would go to the browser."""
+    sid = str(attached.get("sessionId") or "")
+    if not sid:
+        raise RuntimeError("browser tab unavailable")
+    return sid
+
+
+async def context_alive(cdp_ws_url: str, context_id: str) -> bool:
+    cdp = AsyncCDPClient(cdp_ws_url)
+    try:
+        await cdp.connect(timeout=5.0)
+        found = await cdp.call("Target.getBrowserContexts", timeout=5.0)
+        return context_id in (found.get("browserContextIds") or [])
+    finally:
+        await cdp.close()
+
+
+async def create_context(cdp_ws_url: str) -> str:
+    cdp = AsyncCDPClient(cdp_ws_url)
+    try:
+        await cdp.connect(timeout=10.0)
+        made = await cdp.call("Target.createBrowserContext", {"disposeOnDetach": False})
+        context_id = str(made.get("browserContextId") or "")
+        if not context_id:
+            raise RuntimeError("cloud browser refused an isolated context")
+        return context_id
+    finally:
+        await cdp.close()
+
+
+async def open_in_context(cdp_ws_url: str, context_id: str, url: str) -> None:
+    cdp = AsyncCDPClient(cdp_ws_url)
+    try:
+        await cdp.connect(timeout=10.0)
+        await cdp.call("Target.createTarget", {"url": url, "browserContextId": context_id})
+    finally:
+        await cdp.close()
+
+
 async def stream_cdp_to_websocket(
     websocket: Any,
     *,
     cdp_ws_url: str,
+    context_id: str,
     initial_url: str = "",
 ) -> None:
     """Bridge a FastAPI WebSocket to Chrome CDP screencast + interactive mouse/keyboard input."""
@@ -220,11 +277,7 @@ async def stream_cdp_to_websocket(
     cdp = AsyncCDPClient(cdp_ws_url)
     try:
         await cdp.connect(timeout=10.0)
-        targets_res = await cdp.call("Target.getTargets")
-        page_targets = [
-            t for t in (targets_res.get("targetInfos") or [])
-            if t.get("type") == "page" and not str(t.get("url") or "").startswith("devtools://")
-        ]
+        page_targets = await _own_pages(cdp, context_id)
         target_id = ""
         for t in reversed(page_targets):
             if str(t.get("url") or "") not in ("", "about:blank"):
@@ -233,12 +286,17 @@ async def stream_cdp_to_websocket(
         if not target_id and page_targets:
             target_id = str(page_targets[0]["targetId"])
         if not target_id:
-            created = await cdp.call("Target.createTarget", {"url": initial_url or "https://www.google.com"})
+            created = await cdp.call(
+                "Target.createTarget",
+                {"url": initial_url or "https://www.google.com", "browserContextId": context_id},
+            )
             target_id = str(created.get("targetId") or "")
 
         await cdp.call("Target.activateTarget", {"targetId": target_id})
         attached = await cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
-        sid = str(attached.get("sessionId") or "")
+        sid = _session_or_raise(attached)
+        # Several twins have tabs open at once; each must behave as if it were in front.
+        await cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=sid)
 
         await cdp.call("Page.enable", session_id=sid)
         await cdp.call(
@@ -411,6 +469,7 @@ async def cdp_read_full_page(
     cdp_ws_url: str,
     url: str,
     *,
+    context_id: str,
     max_scrolls: int = 12,
     max_chars: int = 12000,
 ) -> dict[str, Any]:
@@ -419,11 +478,7 @@ async def cdp_read_full_page(
     cdp = AsyncCDPClient(cdp_ws_url)
     try:
         await cdp.connect(timeout=10.0)
-        targets_res = await cdp.call("Target.getTargets")
-        page_targets = [
-            t for t in (targets_res.get("targetInfos") or [])
-            if t.get("type") == "page" and not str(t.get("url") or "").startswith("devtools://")
-        ]
+        page_targets = await _own_pages(cdp, context_id)
         target_id = ""
         for t in reversed(page_targets):
             if url and str(t.get("url") or "").startswith(url.split("?")[0]):
@@ -432,12 +487,14 @@ async def cdp_read_full_page(
         if not target_id and page_targets:
             target_id = str(page_targets[-1]["targetId"])
         if not target_id:
-            created = await cdp.call("Target.createTarget", {"url": url})
+            created = await cdp.call("Target.createTarget", {"url": url, "browserContextId": context_id})
             target_id = str(created.get("targetId") or "")
 
         await cdp.call("Target.activateTarget", {"targetId": target_id})
         attached = await cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
-        sid = str(attached.get("sessionId") or "")
+        sid = _session_or_raise(attached)
+        # Several twins have tabs open at once; each must behave as if it were in front.
+        await cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=sid)
         await cdp.call("Page.enable", session_id=sid)
         await cdp.call("Runtime.enable", session_id=sid)
 
@@ -495,7 +552,8 @@ async def cdp_read_full_page(
             await _eval_str(
                 "(() => { window.scrollBy(0, 650); document.querySelectorAll('*').forEach(el => { if (el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 200) el.scrollTop += 650; }); })()"
             )
-            await cdp.call(
+            # Not awaited: Chromium may never acknowledge a wheel event on a tab behind another.
+            await cdp.notify(
                 "Input.dispatchMouseEvent",
                 {"type": "mouseWheel", "x": 400, "y": 400, "deltaX": 0, "deltaY": 650},
                 session_id=sid,
@@ -510,13 +568,9 @@ async def cdp_read_full_page(
         await cdp.close()
 
 
-async def _attach_url(cdp: AsyncCDPClient, url: str) -> tuple[str, str]:
+async def _attach_url(cdp: AsyncCDPClient, url: str, context_id: str) -> tuple[str, str]:
     """Attach to an existing tab or create one and navigate to `url`; returns (target_id, session_id)."""
-    targets_res = await cdp.call("Target.getTargets")
-    page_targets = [
-        t for t in (targets_res.get("targetInfos") or [])
-        if t.get("type") == "page" and not str(t.get("url") or "").startswith("devtools://")
-    ]
+    page_targets = await _own_pages(cdp, context_id)
     target_id = ""
     base_url = url.split("?")[0].rstrip("/")
     for t in reversed(page_targets):
@@ -526,12 +580,14 @@ async def _attach_url(cdp: AsyncCDPClient, url: str) -> tuple[str, str]:
     if not target_id and page_targets:
         target_id = str(page_targets[-1]["targetId"])
     if not target_id:
-        created = await cdp.call("Target.createTarget", {"url": url})
+        created = await cdp.call("Target.createTarget", {"url": url, "browserContextId": context_id})
         target_id = str(created.get("targetId") or "")
 
     await cdp.call("Target.activateTarget", {"targetId": target_id})
     attached = await cdp.call("Target.attachToTarget", {"targetId": target_id, "flatten": True})
-    sid = str(attached.get("sessionId") or "")
+    sid = _session_or_raise(attached)
+    # Several twins have tabs open at once; each must behave as if it were in front.
+    await cdp.call("Emulation.setFocusEmulationEnabled", {"enabled": True}, session_id=sid)
     await cdp.call("Page.enable", session_id=sid)
     await cdp.call("Runtime.enable", session_id=sid)
     cur_info = next((t for t in page_targets if t.get("targetId") == target_id), None)
@@ -543,13 +599,13 @@ async def _attach_url(cdp: AsyncCDPClient, url: str) -> tuple[str, str]:
     return target_id, sid
 
 
-async def cdp_inspect_social_profile(cdp_ws_url: str, url: str) -> dict[str, Any]:
+async def cdp_inspect_social_profile(cdp_ws_url: str, url: str, *, context_id: str) -> dict[str, Any]:
     """Inspect a LinkedIn or X profile in the live Cloud Browser to check login state
     and whether direct DM (`message`) or connection invite (`connect`) is available."""
     cdp = AsyncCDPClient(cdp_ws_url)
     try:
         await cdp.connect(timeout=10.0)
-        _, sid = await _attach_url(cdp, url)
+        _, sid = await _attach_url(cdp, url, context_id)
         js = """(() => {
           const href = location.href.toLowerCase();
           const txt = (document.body?.innerText || '').slice(0, 2000).toLowerCase();
@@ -602,13 +658,14 @@ async def cdp_execute_social_outreach(
     url: str,
     message: str,
     *,
+    context_id: str,
     mode: str = "auto",
 ) -> dict[str, Any]:
     """Send a DM or Connection Request (with note) on LinkedIn / X using the user's logged-in Cloud Browser."""
     cdp = AsyncCDPClient(cdp_ws_url)
     try:
         await cdp.connect(timeout=10.0)
-        _, sid = await _attach_url(cdp, url)
+        _, sid = await _attach_url(cdp, url, context_id)
 
         async def _eval_json(expr: str) -> dict[str, Any]:
             r = await cdp.call("Runtime.evaluate", {"expression": expr, "returnByValue": True}, session_id=sid, timeout=8.0)
@@ -749,7 +806,7 @@ async def cdp_execute_social_outreach(
         await cdp.close()
 
 
-def render_viewer_html(session_id: str) -> str:
+def render_viewer_html(view_token: str) -> str:
     """Full-bleed, zero-chrome interactive HTML5 Canvas viewer (no duplicate URL bar, auto-resizes to pane)."""
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -793,7 +850,7 @@ def render_viewer_html(session_id: str) -> str:
   </div>
 <script>
 (() => {{
-  const sid = {json.dumps(session_id)};
+  const token = {json.dumps(view_token)};
   const cv = document.getElementById('cv');
   const ctx = cv.getContext('2d');
   const pill = document.getElementById('pill');
@@ -836,7 +893,7 @@ def render_viewer_html(session_id: str) -> str:
 
   function connect() {{
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${{proto}}//${{location.host}}/api/twin/v1/browser/cdp-stream/${{encodeURIComponent(sid)}}`;
+    const url = `${{proto}}//${{location.host}}/api/twin/v1/browser/cdp-stream/${{encodeURIComponent(token)}}`;
     pill.textContent = '正在连接云端浏览器…';
     pill.classList.remove('hidden');
     ws = new WebSocket(url);

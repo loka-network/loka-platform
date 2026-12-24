@@ -10,6 +10,7 @@ Powers the dedicated Scout People Finder UI (`feat/scout-ui`):
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -24,6 +25,7 @@ from . import people_engine
 
 _ROSTER_PATH = Path(__file__).resolve().parent / "scout_roster.json"
 _ROSTER_CACHE: list[dict[str, Any]] | None = None
+log = logging.getLogger("loka_twin.scout_api")
 _LOCK = threading.Lock()
 
 
@@ -180,7 +182,7 @@ class ScoutStore:
     """Stores Scout personalization profiles and invitation-based two-way chat rooms."""
 
     def __init__(self, database_url: str | None = None) -> None:
-        self._dsn = (database_url or os.getenv("DATABASE_URL") or "").strip()
+        self._dsn = (database_url or os.getenv("DATABASE_URL") or os.getenv("LOKA_TWIN_DSN") or "").strip()
         self._mem_profiles: dict[str, dict[str, Any]] = {}
         self._mem_rooms: dict[str, dict[str, Any]] = {}
         self._mem_messages: dict[str, list[dict[str, Any]]] = {}
@@ -195,6 +197,7 @@ class ScoutStore:
             self._ensure_schema()
             self._pg_ready = True
         except Exception:
+            log.exception("scout store cannot reach Postgres; keeping data in memory until it can")
             self._pg_ready = False
         return self._pg_ready
 
@@ -251,22 +254,20 @@ class ScoutStore:
     def get_profile(self, owner_id: str) -> dict[str, Any]:
         default = {"role": "", "goal": "", "recent_query": "", "connection_domains": []}
         if self._try_init_pg():
-            try:
-                with self._conn() as conn:
-                    row = conn.execute(
-                        "SELECT role, goal, recent_query, connection_domains FROM scout_profiles WHERE owner_id = %s",
-                        (owner_id,),
-                    ).fetchone()
-                    if row:
-                        return {
-                            "role": row["role"] or "",
-                            "goal": row["goal"] or "",
-                            "recent_query": row["recent_query"] or "",
-                            "connection_domains": list(row["connection_domains"] or []),
-                        }
-                    return default
-            except Exception:
-                pass
+            # A failed read must not look like an empty profile: save_profile would write it back.
+            with self._conn() as conn:
+                row = conn.execute(
+                    "SELECT role, goal, recent_query, connection_domains FROM scout_profiles WHERE owner_id = %s",
+                    (owner_id,),
+                ).fetchone()
+            if row:
+                return {
+                    "role": row["role"] or "",
+                    "goal": row["goal"] or "",
+                    "recent_query": row["recent_query"] or "",
+                    "connection_domains": list(row["connection_domains"] or []),
+                }
+            return default
         with _LOCK:
             return dict(self._mem_profiles.get(owner_id) or default)
 
@@ -291,31 +292,28 @@ class ScoutStore:
             ),
         }
         if self._try_init_pg():
-            try:
-                with self._conn() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO scout_profiles (owner_id, role, goal, recent_query, connection_domains, updated_at)
-                        VALUES (%s, %s, %s, %s, %s::jsonb, NOW())
-                        ON CONFLICT (owner_id) DO UPDATE
-                        SET role = EXCLUDED.role,
-                            goal = EXCLUDED.goal,
-                            recent_query = EXCLUDED.recent_query,
-                            connection_domains = EXCLUDED.connection_domains,
-                            updated_at = NOW()
-                        """,
-                        (
-                            owner_id,
-                            updated["role"],
-                            updated["goal"],
-                            updated["recent_query"],
-                            json.dumps(updated["connection_domains"]),
-                        ),
-                    )
-                    conn.commit()
-                return updated
-            except Exception:
-                pass
+            with self._conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO scout_profiles (owner_id, role, goal, recent_query, connection_domains, updated_at)
+                    VALUES (%s, %s, %s, %s, %s::jsonb, NOW())
+                    ON CONFLICT (owner_id) DO UPDATE
+                    SET role = EXCLUDED.role,
+                        goal = EXCLUDED.goal,
+                        recent_query = EXCLUDED.recent_query,
+                        connection_domains = EXCLUDED.connection_domains,
+                        updated_at = NOW()
+                    """,
+                    (
+                        owner_id,
+                        updated["role"],
+                        updated["goal"],
+                        updated["recent_query"],
+                        json.dumps(updated["connection_domains"]),
+                    ),
+                )
+                conn.commit()
+            return updated
         with _LOCK:
             self._mem_profiles[owner_id] = updated
         return updated

@@ -101,7 +101,6 @@ services:
       LOKA_SEARCH_URL: "http://searxng:8080"
       # Self-hosted open-source Steel.dev cloud browser (free, zero third-party keys needed).
       LOKA_STEEL_URL: "${LOKA_STEEL_URL:-http://steel:3000}"
-      LOKA_STEEL_PUBLIC_PREFIX: "${LOKA_STEEL_PUBLIC_PREFIX:-/api/steel}"
       # Carried on every judgment; nothing is broadcast in v1.
       LOKA_NOSTR_RELAYS: "wss://relay.damus.io,wss://nos.lol"
     volumes:
@@ -242,11 +241,13 @@ services:
       retries: 3
 
   # Self-hosted open-source Cloud Browser (Steel.dev) giving each Twin a live interactive
-  # Chromium browser with persistent cookies and Human-in-the-Loop takeover via /api/steel/.
+  # Chromium browser with persistent cookies and Human-in-the-Loop takeover through the twin's viewer.
   steel:
     image: ghcr.io/steel-dev/steel-browser:latest
+    # Loopback only. Steel has no login of its own, and whoever reaches it controls the browser
+    # people are signed in to. The twin reaches it over the internal network.
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     shm_size: "2gb"
     environment:
       CHROME_HEADLESS: "true"

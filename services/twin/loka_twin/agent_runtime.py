@@ -676,13 +676,12 @@ def _execute_tool(
     if name == "inspect_social_profile":
         url = str(args.get("url") or "").strip()
         sess = cloud_browser.start_session(twin_id, target_url=url)
-        steel_base = (os.getenv("LOKA_STEEL_URL") or "").strip().rstrip("/")
+        target = cloud_browser.steel_target(twin_id)
         info: dict[str, Any] = {"ok": False, "recommended_mode": "login_required"}
-        if steel_base and url:
+        if target and url:
             import asyncio
 
-            cdp_ws = steel_base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/"
-            info = asyncio.run(cdp_viewer.cdp_inspect_social_profile(cdp_ws, url))
+            info = asyncio.run(cdp_viewer.cdp_inspect_social_profile(target[0], url, context_id=target[1]))
         return info, {"mode": "browser", "session": sess}, "done"
 
     if name == "approve_and_send_drafts":
@@ -691,7 +690,6 @@ def _execute_tool(
         contacts = people_store.list_contacts(twin_id)
         results: list[dict[str, Any]] = []
         ws_browser: dict[str, Any] | None = None
-        steel_base = (os.getenv("LOKA_STEEL_URL") or "").strip().rstrip("/")
         for c in contacts:
             person = c.get("person") or {}
             cname = str(person.get("name") or "")
@@ -731,12 +729,13 @@ def _execute_tool(
                     if ws_browser is None:
                         ws_browser = {"mode": "browser", "session": sess}
                     social_res: dict[str, Any] = {"sent": False, "status": "login_required"}
-                    if steel_base and profile_url:
+                    target = cloud_browser.steel_target(twin_id)
+                    if target and profile_url:
                         import asyncio
 
-                        cdp_ws = steel_base.replace("http://", "ws://", 1).replace("https://", "wss://", 1) + "/"
                         social_res = asyncio.run(
-                            cdp_viewer.cdp_execute_social_outreach(cdp_ws, profile_url, text_body, mode="auto")
+                            cdp_viewer.cdp_execute_social_outreach(
+                                target[0], profile_url, text_body, context_id=target[1], mode="auto")
                         )
                     if social_res.get("sent"):
                         m["status"] = "sent"

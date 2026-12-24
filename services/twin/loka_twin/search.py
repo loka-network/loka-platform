@@ -264,8 +264,12 @@ def _is_ip(host: str) -> bool:
         return False
 
 
-def fetch(url: str) -> dict[str, str] | None:
-    """``{url, title, text}`` for one page, or None if it is unsafe, too big, or not text."""
+def fetch(url: str, *, min_text: int = 200) -> dict[str, str] | None:
+    """``{url, title, text}`` for one page, or None if it is unsafe, too big, or not text.
+
+    ``min_text`` is the least readable text worth having; a page someone names themselves may
+    be shorter than one found by searching.
+    """
     try:
         with httpx.Client(timeout=TIMEOUT, follow_redirects=False,
                           headers={"User-Agent": _UA}) as client:
@@ -287,7 +291,7 @@ def fetch(url: str) -> dict[str, str] | None:
                             return None
                     html = body.decode(resp.encoding or "utf-8", errors="replace")
                     title, text = extract(html) if "html" in ctype else ("", html)
-                    if len(text) < 200:
+                    if len(text) < min_text:
                         return None
                     return {"url": url, "title": title, "text": text[:MAX_TEXT]}
     except (Unsafe, httpx.HTTPError):
