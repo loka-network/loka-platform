@@ -53,7 +53,7 @@ from . import connectors
 from . import agent_runtime
 from . import cdp_viewer
 from . import cloud_browser
-from . import composio_oauth, open_oauth, scout_api
+from . import composio_oauth, open_oauth, scout_api, twin_v2
 from . import outreach_mail
 from . import outreach_social
 from . import people_engine
@@ -4566,6 +4566,7 @@ class ScoutProfileBody(BaseModel):
 
 class ScoutSearchBody(BaseModel):
     query: str = Field(..., min_length=1, max_length=600)
+    bias: str = Field(default="", max_length=32)
 
 
 class ScoutCreateRoomBody(BaseModel):
@@ -4658,7 +4659,7 @@ async def scout_search(request: Request, body: ScoutSearchBody) -> dict[str, Any
     owner = _scout_owner(request)
     tid, mem_text, _ = await run_in_threadpool(_scout_memory_snapshot, owner)
     try:
-        return await run_in_threadpool(
+        raw = await run_in_threadpool(
             scout_api.run_scout_search,
             _scout_store,
             owner,
@@ -4666,6 +4667,13 @@ async def scout_search(request: Request, body: ScoutSearchBody) -> dict[str, Any
             memory_text=mem_text,
             twin_id=tid,
             connectors_mod=connectors,
+        )
+        v2_prof = await run_in_threadpool(_twin_v2_store.get_profile, owner)
+        return await run_in_threadpool(
+            twin_v2.evaluate_search_result,
+            raw,
+            profile=v2_prof,
+            bias_override=body.bias,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -5029,6 +5037,178 @@ async def open_twin_events(request: Request, body: OpenEventBody) -> dict[str, A
     return {"ok": True, "twin_id": tid, "ingested": True}
 
 
+# ═══════════ Loka Twin v2 Workbench (1:1 Growth · Intent Card · Fit×Path×Timing · Bet Ledger) ═══════════
+
+_twin_v2_store = twin_v2.TwinV2Store()
+
+
+class TwinV2ProfileBody(BaseModel):
+    twin_name: str | None = Field(default=None, max_length=60)
+    role: str | None = Field(default=None, max_length=60)
+    bias: str | None = Field(default=None, max_length=32)
+    tone: str | None = Field(default=None, max_length=32)
+    goal: str | None = Field(default=None, max_length=500)
+    exclusions: str | None = Field(default=None, max_length=400)
+    onboarded: bool | None = None
+    manual_links: dict[str, str] | None = None
+
+
+class TwinV2IntentBody(BaseModel):
+    query: str = Field(default="", max_length=600)
+
+
+class TwinV2FeedbackBody(BaseModel):
+    candidate_id: str = Field(..., min_length=1, max_length=160)
+    verdict: Literal["useful", "not_useful"]
+    tags: list[str] = Field(default_factory=list)
+    exclude: bool = False
+
+
+class TwinV2LockBetBody(BaseModel):
+    candidate_id: str = Field(..., min_length=1, max_length=160)
+    candidate_name: str = Field(..., min_length=1, max_length=160)
+    candidate_company: str = Field(default="", max_length=160)
+    playbook_id: str = Field(..., min_length=1, max_length=80)
+    playbook_title: str = Field(..., min_length=1, max_length=160)
+    query: str = Field(default="", max_length=500)
+    fpt: dict[str, Any] = Field(default_factory=dict)
+    predictions: dict[str, Any] = Field(default_factory=dict)
+
+
+class TwinV2SettleBetBody(BaseModel):
+    outcome: Literal["met", "second_meeting", "closed", "declined", "no_reply"]
+    reason: str = Field(default="", max_length=80)
+    note: str = Field(default="", max_length=500)
+
+
+@app.get("/v1/scout/v2/state")
+async def twin_v2_state(request: Request) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    tid, mem_text, mem_count = await run_in_threadpool(_scout_memory_snapshot, owner)
+    prof = await run_in_threadpool(_twin_v2_store.get_profile, owner)
+    bets = await run_in_threadpool(_twin_v2_store.list_bets, owner)
+
+    connected_scopes: list[str] = []
+    if tid:
+        for sc in ("mail", "git", "notion", "calendar", "gdrive", "slack"):
+            if connectors.held(tid, sc):
+                connected_scopes.append("github" if sc == "git" else "drive" if sc == "gdrive" else sc)
+
+    fb_count = sum(
+        int(v.get("good", 0)) + int(v.get("bad", 0))
+        for v in (prof.get("feedback_prefs") or {}).values()
+        if isinstance(v, dict)
+    )
+    similarity = twin_v2.compute_similarity(
+        prof,
+        connected_scopes=connected_scopes,
+        memory_count=mem_count,
+        bet_count=len(bets),
+        feedback_count=fb_count,
+    )
+    mem_hint = scout_api._extract_project_hint(mem_text)
+    intent_bundle = twin_v2.build_intent_card(prof, memory_hint=mem_hint)
+    return {
+        "twin_id": tid or "",
+        "profile": prof,
+        "similarity": similarity,
+        "memory_count": mem_count,
+        **intent_bundle,
+        "bets": bets,
+    }
+
+
+@app.post("/v1/scout/v2/profile")
+async def twin_v2_update_profile(request: Request, body: TwinV2ProfileBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    patch = body.model_dump(exclude_none=True)
+    prof = await run_in_threadpool(_twin_v2_store.save_profile, owner, patch)
+    # Sync role & goal to Scout profile + Twin record + 15D Memory Sea
+    if body.role is not None or body.goal is not None:
+        await run_in_threadpool(_scout_store.save_profile, owner, role=body.role, goal=body.goal)
+    tid = await run_in_threadpool(_ensure_scout_twin, owner)
+    if tid and (body.twin_name or body.goal):
+        cur_twin = await run_in_threadpool(_store.get_twin, tid)
+        p_obj = dict((cur_twin or {}).get("profile") or {})
+        if body.twin_name:
+            p_obj["display_name"] = body.twin_name.strip()
+        if body.goal:
+            p_obj["about"] = body.goal.strip()
+        await run_in_threadpool(_store.update_profile, tid, p_obj, body.goal or (cur_twin or {}).get("resident_context") or "")
+        if body.goal and _memory is not None:
+            _remember_safely(
+                _memory.ingest,
+                tid,
+                f"Twin owner ({prof.get('twin_name')}, {prof.get('role')}) goal: {body.goal.strip()}",
+            )
+    return await twin_v2_state(request)
+
+
+@app.post("/v1/scout/v2/intent")
+async def twin_v2_intent(request: Request, body: TwinV2IntentBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    _, mem_text, _ = await run_in_threadpool(_scout_memory_snapshot, owner)
+    prof = await run_in_threadpool(_twin_v2_store.get_profile, owner)
+    mem_hint = scout_api._extract_project_hint(mem_text)
+    return twin_v2.build_intent_card(prof, query=body.query, memory_hint=mem_hint)
+
+
+@app.post("/v1/scout/v2/feedback")
+async def twin_v2_feedback(request: Request, body: TwinV2FeedbackBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    prof = await run_in_threadpool(
+        _twin_v2_store.record_feedback,
+        owner,
+        candidate_id=body.candidate_id,
+        verdict=body.verdict,
+        tags=body.tags,
+        exclude=body.exclude,
+    )
+    return {"ok": True, "profile": prof}
+
+
+@app.post("/v1/scout/v2/bets", status_code=201)
+async def twin_v2_lock_bet(request: Request, body: TwinV2LockBetBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    bet = await run_in_threadpool(
+        _twin_v2_store.lock_bet,
+        owner,
+        candidate_id=body.candidate_id,
+        candidate_name=body.candidate_name,
+        candidate_company=body.candidate_company,
+        playbook_id=body.playbook_id,
+        playbook_title=body.playbook_title,
+        query=body.query,
+        fpt=body.fpt,
+        predictions=body.predictions,
+    )
+    return {"bet": bet}
+
+
+@app.post("/v1/scout/v2/bets/{bet_id}/settle")
+async def twin_v2_settle_bet(request: Request, bet_id: str, body: TwinV2SettleBetBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    bet = await run_in_threadpool(
+        _twin_v2_store.settle_bet,
+        owner,
+        bet_id,
+        outcome=body.outcome,
+        reason=body.reason,
+        note=body.note,
+    )
+    if bet is None:
+        raise HTTPException(404, "bet not found")
+    # Write settled real-world outcome back into 15D Memory Sea for future ranking calibration
+    tid = await run_in_threadpool(_ensure_scout_twin, owner)
+    if tid and _memory is not None:
+        _remember_safely(
+            _memory.ingest,
+            tid,
+            f"Outreach bet settled for {bet['candidate_name']} ({bet['candidate_company']}): outcome={body.outcome}, reason={body.reason or 'n/a'}. {body.note}",
+        )
+    return {"bet": bet}
+
+
 @app.post("/v1/scout/public/rooms/{room_id}/messages", status_code=201)
 async def scout_public_post_msg(request: Request, room_id: str, body: ScoutMessageBody, token: str = "") -> dict[str, Any]:
     tok = (body.token or token or request.headers.get("x-scout-guest-token") or "").strip()
@@ -5339,3 +5519,175 @@ async def open_twin_events(request: Request, body: OpenEventBody) -> dict[str, A
     if _memory is not None:
         _remember_safely(_memory.ingest, tid, ingest_payload[:3500])
     return {"ok": True, "twin_id": tid, "ingested": True}
+
+
+# ═══════════ Loka Twin v2 Workbench (1:1 Growth · Intent Card · Fit×Path×Timing · Bet Ledger) ═══════════
+
+_twin_v2_store = twin_v2.TwinV2Store()
+
+
+class TwinV2ProfileBody(BaseModel):
+    twin_name: str | None = Field(default=None, max_length=60)
+    role: str | None = Field(default=None, max_length=60)
+    bias: str | None = Field(default=None, max_length=32)
+    tone: str | None = Field(default=None, max_length=32)
+    goal: str | None = Field(default=None, max_length=500)
+    exclusions: str | None = Field(default=None, max_length=400)
+    onboarded: bool | None = None
+    manual_links: dict[str, str] | None = None
+
+
+class TwinV2IntentBody(BaseModel):
+    query: str = Field(default="", max_length=600)
+
+
+class TwinV2FeedbackBody(BaseModel):
+    candidate_id: str = Field(..., min_length=1, max_length=160)
+    verdict: Literal["useful", "not_useful"]
+    tags: list[str] = Field(default_factory=list)
+    exclude: bool = False
+
+
+class TwinV2LockBetBody(BaseModel):
+    candidate_id: str = Field(..., min_length=1, max_length=160)
+    candidate_name: str = Field(..., min_length=1, max_length=160)
+    candidate_company: str = Field(default="", max_length=160)
+    playbook_id: str = Field(..., min_length=1, max_length=80)
+    playbook_title: str = Field(..., min_length=1, max_length=160)
+    query: str = Field(default="", max_length=500)
+    fpt: dict[str, Any] = Field(default_factory=dict)
+    predictions: dict[str, Any] = Field(default_factory=dict)
+
+
+class TwinV2SettleBetBody(BaseModel):
+    outcome: Literal["met", "second_meeting", "closed", "declined", "no_reply"]
+    reason: str = Field(default="", max_length=80)
+    note: str = Field(default="", max_length=500)
+
+
+@app.get("/v1/scout/v2/state")
+async def twin_v2_state(request: Request) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    tid, mem_text, mem_count = await run_in_threadpool(_scout_memory_snapshot, owner)
+    prof = await run_in_threadpool(_twin_v2_store.get_profile, owner)
+    bets = await run_in_threadpool(_twin_v2_store.list_bets, owner)
+
+    connected_scopes: list[str] = []
+    if tid:
+        for sc in ("mail", "git", "notion", "calendar", "gdrive", "slack"):
+            if connectors.held(tid, sc):
+                connected_scopes.append("github" if sc == "git" else "drive" if sc == "gdrive" else sc)
+
+    fb_count = sum(
+        int(v.get("good", 0)) + int(v.get("bad", 0))
+        for v in (prof.get("feedback_prefs") or {}).values()
+        if isinstance(v, dict)
+    )
+    similarity = twin_v2.compute_similarity(
+        prof,
+        connected_scopes=connected_scopes,
+        memory_count=mem_count,
+        bet_count=len(bets),
+        feedback_count=fb_count,
+    )
+    mem_hint = scout_api._extract_project_hint(mem_text)
+    intent_bundle = twin_v2.build_intent_card(prof, memory_hint=mem_hint)
+    return {
+        "twin_id": tid or "",
+        "profile": prof,
+        "similarity": similarity,
+        "memory_count": mem_count,
+        **intent_bundle,
+        "bets": bets,
+    }
+
+
+@app.post("/v1/scout/v2/profile")
+async def twin_v2_update_profile(request: Request, body: TwinV2ProfileBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    patch = body.model_dump(exclude_none=True)
+    prof = await run_in_threadpool(_twin_v2_store.save_profile, owner, patch)
+    # Sync role & goal to Scout profile + Twin record + 15D Memory Sea
+    if body.role is not None or body.goal is not None:
+        await run_in_threadpool(_scout_store.save_profile, owner, role=body.role, goal=body.goal)
+    tid = await run_in_threadpool(_ensure_scout_twin, owner)
+    if tid and (body.twin_name or body.goal):
+        cur_twin = await run_in_threadpool(_store.get_twin, tid)
+        p_obj = dict((cur_twin or {}).get("profile") or {})
+        if body.twin_name:
+            p_obj["display_name"] = body.twin_name.strip()
+        if body.goal:
+            p_obj["about"] = body.goal.strip()
+        await run_in_threadpool(_store.update_profile, tid, p_obj, body.goal or (cur_twin or {}).get("resident_context") or "")
+        if body.goal and _memory is not None:
+            _remember_safely(
+                _memory.ingest,
+                tid,
+                f"Twin owner ({prof.get('twin_name')}, {prof.get('role')}) goal: {body.goal.strip()}",
+            )
+    return await twin_v2_state(request)
+
+
+@app.post("/v1/scout/v2/intent")
+async def twin_v2_intent(request: Request, body: TwinV2IntentBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    _, mem_text, _ = await run_in_threadpool(_scout_memory_snapshot, owner)
+    prof = await run_in_threadpool(_twin_v2_store.get_profile, owner)
+    mem_hint = scout_api._extract_project_hint(mem_text)
+    return twin_v2.build_intent_card(prof, query=body.query, memory_hint=mem_hint)
+
+
+@app.post("/v1/scout/v2/feedback")
+async def twin_v2_feedback(request: Request, body: TwinV2FeedbackBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    prof = await run_in_threadpool(
+        _twin_v2_store.record_feedback,
+        owner,
+        candidate_id=body.candidate_id,
+        verdict=body.verdict,
+        tags=body.tags,
+        exclude=body.exclude,
+    )
+    return {"ok": True, "profile": prof}
+
+
+@app.post("/v1/scout/v2/bets", status_code=201)
+async def twin_v2_lock_bet(request: Request, body: TwinV2LockBetBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    bet = await run_in_threadpool(
+        _twin_v2_store.lock_bet,
+        owner,
+        candidate_id=body.candidate_id,
+        candidate_name=body.candidate_name,
+        candidate_company=body.candidate_company,
+        playbook_id=body.playbook_id,
+        playbook_title=body.playbook_title,
+        query=body.query,
+        fpt=body.fpt,
+        predictions=body.predictions,
+    )
+    return {"bet": bet}
+
+
+@app.post("/v1/scout/v2/bets/{bet_id}/settle")
+async def twin_v2_settle_bet(request: Request, bet_id: str, body: TwinV2SettleBetBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    bet = await run_in_threadpool(
+        _twin_v2_store.settle_bet,
+        owner,
+        bet_id,
+        outcome=body.outcome,
+        reason=body.reason,
+        note=body.note,
+    )
+    if bet is None:
+        raise HTTPException(404, "bet not found")
+    # Write settled real-world outcome back into 15D Memory Sea for future ranking calibration
+    tid = await run_in_threadpool(_ensure_scout_twin, owner)
+    if tid and _memory is not None:
+        _remember_safely(
+            _memory.ingest,
+            tid,
+            f"Outreach bet settled for {bet['candidate_name']} ({bet['candidate_company']}): outcome={body.outcome}, reason={body.reason or 'n/a'}. {body.note}",
+        )
+    return {"bet": bet}
