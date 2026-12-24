@@ -5094,6 +5094,34 @@ async def twin_v2_state(request: Request) -> dict[str, Any]:
             if connectors.held(tid, sc):
                 connected_scopes.append("github" if sc == "git" else "drive" if sc == "gdrive" else sc)
 
+    # Hydrate existing users from their real Twin / Scout profile & 15D Memory Sea so they NEVER lose data or re-onboard
+    twin_rec = (await run_in_threadpool(_store.get_twin, tid)) if tid else None
+    scout_prof = await run_in_threadpool(_scout_store.get_profile, owner)
+    existing_name = str(
+        ((twin_rec or {}).get("profile") or {}).get("display_name")
+        or (twin_rec or {}).get("display_name")
+        or ""
+    ).strip()
+    existing_goal = str(
+        scout_prof.get("goal")
+        or (twin_rec or {}).get("resident_context")
+        or ((twin_rec or {}).get("profile") or {}).get("about")
+        or ""
+    ).strip()
+    existing_role = str(scout_prof.get("role") or "").strip()
+
+    hydrated_patch: dict[str, Any] = {}
+    if prof.get("twin_name") == "Nora" and existing_name and existing_name not in ("My Twin", "Loka Twin"):
+        hydrated_patch["twin_name"] = existing_name
+    if not (prof.get("goal") or "").strip() and existing_goal:
+        hydrated_patch["goal"] = existing_goal
+    if existing_role and prof.get("role") == "Founder":
+        hydrated_patch["role"] = existing_role
+    if not prof.get("onboarded") and (mem_count > 0 or bool(connected_scopes) or bool(existing_goal)):
+        hydrated_patch["onboarded"] = True
+    if hydrated_patch:
+        prof = await run_in_threadpool(_twin_v2_store.save_profile, owner, hydrated_patch)
+
     fb_count = sum(
         int(v.get("good", 0)) + int(v.get("bad", 0))
         for v in (prof.get("feedback_prefs") or {}).values()
@@ -5577,6 +5605,34 @@ async def twin_v2_state(request: Request) -> dict[str, Any]:
         for sc in ("mail", "git", "notion", "calendar", "gdrive", "slack"):
             if connectors.held(tid, sc):
                 connected_scopes.append("github" if sc == "git" else "drive" if sc == "gdrive" else sc)
+
+    # Hydrate existing users from their real Twin / Scout profile & 15D Memory Sea so they NEVER lose data or re-onboard
+    twin_rec = (await run_in_threadpool(_store.get_twin, tid)) if tid else None
+    scout_prof = await run_in_threadpool(_scout_store.get_profile, owner)
+    existing_name = str(
+        ((twin_rec or {}).get("profile") or {}).get("display_name")
+        or (twin_rec or {}).get("display_name")
+        or ""
+    ).strip()
+    existing_goal = str(
+        scout_prof.get("goal")
+        or (twin_rec or {}).get("resident_context")
+        or ((twin_rec or {}).get("profile") or {}).get("about")
+        or ""
+    ).strip()
+    existing_role = str(scout_prof.get("role") or "").strip()
+
+    hydrated_patch: dict[str, Any] = {}
+    if prof.get("twin_name") == "Nora" and existing_name and existing_name not in ("My Twin", "Loka Twin"):
+        hydrated_patch["twin_name"] = existing_name
+    if not (prof.get("goal") or "").strip() and existing_goal:
+        hydrated_patch["goal"] = existing_goal
+    if existing_role and prof.get("role") == "Founder":
+        hydrated_patch["role"] = existing_role
+    if not prof.get("onboarded") and (mem_count > 0 or bool(connected_scopes) or bool(existing_goal)):
+        hydrated_patch["onboarded"] = True
+    if hydrated_patch:
+        prof = await run_in_threadpool(_twin_v2_store.save_profile, owner, hydrated_patch)
 
     fb_count = sum(
         int(v.get("good", 0)) + int(v.get("bad", 0))
