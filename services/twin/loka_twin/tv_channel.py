@@ -12,9 +12,37 @@ Generates:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import secrets
 from typing import Any
+
+_log = logging.getLogger(__name__)
+
+
+def _call_llm(llm_backend: Any, system: str, user: str, *, max_tokens: int = 720, temperature: float = 0.5) -> str:
+    """Invoke the Twin LLM backend cleanly using its OpenAI-style messages API."""
+    if llm_backend is None:
+        return ""
+    try:
+        if hasattr(llm_backend, "_call"):
+            res = llm_backend._call(
+                [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            if isinstance(res, tuple) and res:
+                return str(res[0] or "")
+        if hasattr(llm_backend, "complete"):
+            res = llm_backend.complete(system, user)
+            if isinstance(res, tuple) and res:
+                return str(res[0] or "")
+    except Exception as exc:
+        _log.warning("tv_channel LLM call failed: %s", exc)
+    return ""
 
 
 DOMAIN_EXPERT_POOLS: dict[str, list[dict[str, Any]]] = {
@@ -440,32 +468,31 @@ def summon_expert(
         "voice_rate": 1.03,
         "custom": True,
     }
-    if llm_backend is None or not hasattr(llm_backend, "_call"):
+    if llm_backend is None:
         return fallback
 
-    try:
-        raw, _, _ = llm_backend._call(
-            system=(
-                "You design a sharp specialist advisor persona for a professional roundtable. "
-                "Return ONLY compact JSON with keys: name_zh, name_en, initials (2 uppercase chars), "
-                "domain (max 30 chars), lens_zh (1 sentence), lens_en (1 sentence)."
-            ),
-            user=f"User wants to summon this expert into a {domain} roundtable: {clean}",
-            max_tokens=220,
-        )
-        obj = _extract_json_obj(raw)
-        if isinstance(obj, dict) and (obj.get("name_zh") or obj.get("name_en")):
-            return {
-                **fallback,
-                "name_zh": str(obj.get("name_zh") or fallback["name_zh"])[:40],
-                "name_en": str(obj.get("name_en") or fallback["name_en"])[:48],
-                "initials": str(obj.get("initials") or initials)[:2].upper(),
-                "domain": str(obj.get("domain") or "Specialist")[:36],
-                "lens_zh": str(obj.get("lens_zh") or fallback["lens_zh"])[:140],
-                "lens_en": str(obj.get("lens_en") or fallback["lens_en"])[:160],
-            }
-    except Exception:
-        pass
+    raw = _call_llm(
+        llm_backend,
+        system=(
+            "You design a sharp specialist advisor persona for a professional roundtable. "
+            "Return ONLY compact JSON with keys: name_zh, name_en, initials (2 uppercase chars), "
+            "domain (max 30 chars), lens_zh (1 sentence), lens_en (1 sentence)."
+        ),
+        user=f"User wants to summon this expert into a {domain} roundtable: {clean}",
+        max_tokens=260,
+        temperature=0.4,
+    )
+    obj = _extract_json_obj(raw)
+    if isinstance(obj, dict) and (obj.get("name_zh") or obj.get("name_en")):
+        return {
+            **fallback,
+            "name_zh": str(obj.get("name_zh") or fallback["name_zh"])[:40],
+            "name_en": str(obj.get("name_en") or fallback["name_en"])[:48],
+            "initials": str(obj.get("initials") or initials)[:2].upper(),
+            "domain": str(obj.get("domain") or "Specialist")[:36],
+            "lens_zh": str(obj.get("lens_zh") or fallback["lens_zh"])[:140],
+            "lens_en": str(obj.get("lens_en") or fallback["lens_en"])[:160],
+        }
     return fallback
 
 
@@ -524,48 +551,44 @@ def run_roundtable(
     find_people_query = topic[:120]
     used_llm = False
 
-    if llm_backend is not None and hasattr(llm_backend, "_call"):
-        try:
-            raw, _, _ = llm_backend._call(system=sys_prompt, user=user_prompt, max_tokens=720)
-            parsed = _extract_json_obj(raw)
-            if isinstance(parsed, dict) and isinstance(parsed.get("turns"), list):
-                by_id = {str(a.get("id")): a for a in speakers_on_turn}
-                for t in parsed["turns"][:4]:
-                    if not isinstance(t, dict):
-                        continue
-                    sid = str(t.get("speaker_id") or "").strip()
-                    txt = str(t.get("text") or "").strip()
-                    if not txt:
-                        continue
-                    if sid == "twin":
-                        turns_out.append({
-                            "speaker_id": "twin",
-                            "speaker_name": twin_name,
-                            "speaker_role": "1:1 Twin" if not is_zh else "你的 1:1 分身",
-                            "initials": (twin_name[:2] or "TW").upper(),
-                            "accent": "#1e875c",
-                            "voice_pitch": 1.0,
-                            "voice_rate": 1.02,
-                            "text": txt,
-                        })
-                    elif sid in by_id:
-                        ag = by_id[sid]
-                        turns_out.append({
-                            "speaker_id": sid,
-                            "speaker_name": ag.get("name_zh") if is_zh else ag.get("name_en"),
-                            "speaker_role": ag.get("domain") or "Specialist",
-                            "initials": ag.get("initials") or "EX",
-                            "accent": ag.get("accent") or "#2563eb",
-                            "voice_pitch": ag.get("voice_pitch") or 1.0,
-                            "voice_rate": ag.get("voice_rate") or 1.02,
-                            "text": txt,
-                        })
-                if parsed.get("find_people_query"):
-                    find_people_query = str(parsed["find_people_query"]).strip()[:140]
-                if turns_out:
-                    used_llm = True
-        except Exception:
-            pass
+    raw = _call_llm(llm_backend, system=sys_prompt, user=user_prompt, max_tokens=720, temperature=0.55)
+    parsed = _extract_json_obj(raw)
+    if isinstance(parsed, dict) and isinstance(parsed.get("turns"), list):
+        by_id = {str(a.get("id")): a for a in speakers_on_turn}
+        for t in parsed["turns"][:4]:
+            if not isinstance(t, dict):
+                continue
+            sid = str(t.get("speaker_id") or "").strip()
+            txt = str(t.get("text") or "").strip()
+            if not txt:
+                continue
+            if sid == "twin":
+                turns_out.append({
+                    "speaker_id": "twin",
+                    "speaker_name": twin_name,
+                    "speaker_role": "1:1 Twin" if not is_zh else "你的 1:1 分身",
+                    "initials": (twin_name[:2] or "TW").upper(),
+                    "accent": "#1e875c",
+                    "voice_pitch": 1.0,
+                    "voice_rate": 1.02,
+                    "text": txt,
+                })
+            elif sid in by_id:
+                ag = by_id[sid]
+                turns_out.append({
+                    "speaker_id": sid,
+                    "speaker_name": ag.get("name_zh") if is_zh else ag.get("name_en"),
+                    "speaker_role": ag.get("domain") or "Specialist",
+                    "initials": ag.get("initials") or "EX",
+                    "accent": ag.get("accent") or "#2563eb",
+                    "voice_pitch": ag.get("voice_pitch") or 1.0,
+                    "voice_rate": ag.get("voice_rate") or 1.02,
+                    "text": txt,
+                })
+        if parsed.get("find_people_query"):
+            find_people_query = str(parsed["find_people_query"]).strip()[:140]
+        if turns_out:
+            used_llm = True
 
     if not turns_out:
         # Honest fallback if LLM key/quota is temporarily unavailable
