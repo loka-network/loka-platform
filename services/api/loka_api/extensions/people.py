@@ -1423,6 +1423,23 @@ def list_people(
     }
 
 
+@router.get("/search")
+def search_people_get(
+    q: str = Query(default="", description="Search query"),
+    query: str = Query(default="", description="Alias for q"),
+    limit: int = Query(default=12, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """GET wrapper for multi-dimensional explainable people search."""
+    return search_people(
+        PeopleSearchRequest(
+            query=q or query,
+            limit=limit,
+            offset=offset,
+        )
+    )
+
+
 @router.post("/search")
 def search_people(req: PeopleSearchRequest) -> dict[str, Any]:
     """Run real-time explainable multi-dimensional evidence scoring over the corpus."""

@@ -585,10 +585,29 @@ def _extract_work_anchor(profile: dict[str, Any], max_words: int = 8) -> str:
     return clipped or "production systems work"
 
 
-def _build_subject(track: TrackType, topic: str, org: str) -> str:
+def _build_subject(track: TrackType, topic: str, org: str, attempt_number: int = 1) -> str:
     """Generate a peer-only subject line strictly <= 52 chars with zero exclamation marks."""
     clean_topic = _clean_inline(topic)
     clean_org = _truncate_words(org, 14)
+
+    if attempt_number >= 2:
+        prefix = f"Re ({attempt_number}): " if attempt_number > 2 else "Re: "
+        if clean_org and clean_org.lower() != "their team":
+            tail = f" — {clean_org} note?"
+            budget = 52 - len(prefix) - len(tail)
+            if budget >= 12:
+                short_t = _truncate_words(clean_topic, budget)
+                subject = f"{prefix}{short_t}{tail}"
+            else:
+                short_t = _truncate_words(clean_topic, 52 - len(prefix) - 1)
+                subject = f"{prefix}{short_t}?"
+        else:
+            short_t = _truncate_words(clean_topic, 52 - len(prefix) - 1)
+            subject = f"{prefix}{short_t}?"
+        subject = _clean_inline(subject)
+        if len(subject) > 52:
+            subject = _truncate_words(subject, 52)
+        return subject
 
     if track == "humanity":
         prefix = "Clinical snag: "
@@ -631,6 +650,7 @@ def _build_peer_copy(
     twin_name: str,
     join_url: str,
     corpus_size: int,
+    attempt_number: int = 1,
 ) -> dict[str, Any]:
     """Generate 3-paragraph 65-85 word email body plus X DM and LinkedIn DM copy."""
     full_name = _clean_inline(str(profile["name"]))
@@ -641,7 +661,7 @@ def _build_peer_copy(
     clean_topic = _clean_inline(topic)
     corpus_label = f"{max(corpus_size, 2181):,}"
 
-    subject = _build_subject(track, clean_topic, org)
+    subject = _build_subject(track, clean_topic, org, attempt_number=attempt_number)
 
     bottleneck_map: dict[TrackType, str] = {
         "frontiers": "deterministic evals and sandbox edge cases",
@@ -650,20 +670,35 @@ def _build_peer_copy(
     }
     bottleneck = bottleneck_map[track]
 
-    cta = f"Zero deck, zero pitch — drop in for 3 minutes or leave one sharp note: {join_url}"
+    cta = (
+        f"Still zero deck or pitch — drop one quick counterexample or 2-minute note: {join_url}"
+        if attempt_number >= 2
+        else f"Zero deck, zero pitch — drop in for 3 minutes or leave one sharp note: {join_url}"
+    )
 
     def _compose_body(anchor_words: int, topic_words: int, extra_line: bool) -> str:
         work_anchor = _extract_work_anchor(profile, max_words=anchor_words)
         short_topic = " ".join(clean_topic.split()[:topic_words]).rstrip(".,;:")
-        p1 = (
-            f"{first_name}, out of {corpus_label} founders we indexed for {short_topic}, "
-            f"your work at {org} on {work_anchor} stood out as the clearest signal "
-            f"grounded in real production trade-offs."
-        )
-        p2 = (
-            f"{clean_sender} and {clean_twin} are in a live voice room right now, "
-            f"stuck on {short_topic} where {bottleneck} break down under real load."
-        )
+        if attempt_number >= 2:
+            p1 = (
+                f"{first_name}, quick follow-up #{attempt_number} on {short_topic} — "
+                f"your work at {org} on {work_anchor} came up again as we audited "
+                f"production failure modes across {corpus_label} founders."
+            )
+            p2 = (
+                f"{clean_sender} and {clean_twin} narrowed the open snag to {bottleneck} "
+                f"and wanted one grounded reality check from someone who shipped this."
+            )
+        else:
+            p1 = (
+                f"{first_name}, out of {corpus_label} founders we indexed for {short_topic}, "
+                f"your work at {org} on {work_anchor} stood out as the clearest signal "
+                f"grounded in real production trade-offs."
+            )
+            p2 = (
+                f"{clean_sender} and {clean_twin} are in a live voice room right now, "
+                f"stuck on {short_topic} where {bottleneck} break down under real load."
+            )
         if extra_line:
             p2 += " Two builders are comparing live failure traces right now."
         return _strip_exclamations(f"{p1}\n\n{p2}\n\n{cta}")
@@ -1015,6 +1050,7 @@ def _run_recipient_analysis(
         twin_name=twin_name,
         join_url=join_url,
         corpus_size=corpus_size,
+        attempt_number=attempt_number,
     )
     llm_crafted = _craft_copy_with_llm(
         profile=profile,
@@ -1152,7 +1188,7 @@ def analyze_invite_reach(payload: InviteAnalyzeRequest) -> dict[str, Any]:
     join_url = (
         payload.join_url.strip()
         if payload.join_url and payload.join_url.strip()
-        else f"{base_url}/rooms/{room_slug}"
+        else f"{base_url}/?room={quote(room_slug, safe='')}"
     )
 
     result = _run_recipient_analysis(
@@ -1226,7 +1262,7 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
     join_url = (
         payload.join_url.strip()
         if payload.join_url and payload.join_url.strip()
-        else f"{base_url}/rooms/{payload.room_id}"
+        else f"{base_url}/?room={quote(payload.room_id.strip(), safe='')}"
     )
 
     invites: list[dict[str, Any]] = []
@@ -1235,14 +1271,25 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
 
     for recipient in payload.recipients:
         existing = store.get_email_invite(payload.room_id, recipient.key)
-        if existing is not None:
+        existing_attempt = int(existing.get("attempt_number", 1)) if existing is not None else 0
+        is_followup = existing is not None and payload.attempt_number > existing_attempt
+
+        if existing is not None and not is_followup:
             deduped = dict(existing)
+            deduped.setdefault("attempt_number", max(1, existing_attempt))
+            deduped.setdefault("copy_source", "template")
             deduped["deduplicated"] = True
             seen_statuses.add(
                 str(deduped.get("delivery_status", "queued_provider_unconfigured"))
             )
             invites.append(deduped)
             continue
+
+        effective_attempt = (
+            max(payload.attempt_number, existing_attempt + 1)
+            if is_followup
+            else max(1, payload.attempt_number)
+        )
 
         analysis = _run_recipient_analysis(
             key=recipient.key,
@@ -1260,7 +1307,7 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
             sender_name=payload.sender_name,
             twin_name=payload.twin_name,
             join_url=join_url,
-            attempt_number=payload.attempt_number,
+            attempt_number=effective_attempt,
             llm_api_key=payload.llm_api_key,
             llm_provider=payload.llm_provider,
             llm_model=payload.llm_model,
@@ -1272,7 +1319,11 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
         inferred = bool(profile["email_inferred"])
         subject = str(copy_pack["subject"])
         body_preview = str(copy_pack["body"])
-        accept_token = secrets.token_urlsafe(24)
+        accept_token = (
+            str(existing.get("accept_token", ""))
+            if is_followup and existing is not None and existing.get("accept_token")
+            else secrets.token_urlsafe(24)
+        )
 
         delivery_status = "queued_provider_unconfigured"
         delivery_mode = "queued_provider_unconfigured"
@@ -1312,6 +1363,40 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
                 status = "queued"
                 smtp_error = err
 
+        now_sent_at = utc_now_iso()
+        if is_followup and existing is not None:
+            followup_updates: dict[str, Any] = {
+                "attempt_number": effective_attempt,
+                "subject": subject,
+                "body_preview": body_preview,
+                "copy_source": str(copy_pack.get("copy_source", "template")),
+                "x_dm": copy_pack["x_dm"],
+                "x_url": copy_pack["x_url"],
+                "linkedin_dm": copy_pack["linkedin_dm"],
+                "linkedin_url": copy_pack["linkedin_url"],
+                "mailto_url": copy_pack["mailto_url"],
+                "join_url": join_url,
+                "delivery_status": delivery_status,
+                "delivery_mode": delivery_mode,
+                "status": status,
+                "follow_up_status": f"followup_attempt_{effective_attempt}",
+                "sent_at": now_sent_at,
+            }
+            if copy_pack.get("llm_provider"):
+                followup_updates["llm_provider"] = copy_pack["llm_provider"]
+            if smtp_error is not None:
+                followup_updates["smtp_error"] = smtp_error
+            updated_inv = store.update_email_invite(
+                str(existing["invite_id"]),
+                **followup_updates,
+            )
+            out = dict(updated_inv if updated_inv is not None else {**existing, **followup_updates})
+            out["deduplicated"] = False
+            sent_count += 1
+            seen_statuses.add(str(out.get("delivery_status", "queued_provider_unconfigured")))
+            invites.append(out)
+            continue
+
         record: dict[str, Any] = {
             "invite_id": f"inv_{uuid.uuid4().hex[:12]}",
             "accept_token": accept_token,
@@ -1332,6 +1417,8 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
             "channels": analysis["channels"],
             "subject": subject,
             "body_preview": body_preview,
+            "copy_source": str(copy_pack.get("copy_source", "template")),
+            "attempt_number": effective_attempt,
             "x_dm": copy_pack["x_dm"],
             "x_url": copy_pack["x_url"],
             "linkedin_dm": copy_pack["linkedin_dm"],
@@ -1347,8 +1434,10 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
             "follow_up_status": "outreach_active",
             "follow_up_cadence": "Auto follow-up in 4h via best channel + email",
             "joined_at": None,
-            "sent_at": utc_now_iso(),
+            "sent_at": now_sent_at,
         }
+        if copy_pack.get("llm_provider"):
+            record["llm_provider"] = copy_pack["llm_provider"]
         if smtp_error is not None:
             record["smtp_error"] = smtp_error
 
@@ -1390,6 +1479,7 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
     }
 
 
+@router.get("")
 @router.get("/email")
 def list_email_invites(
     request: Request,

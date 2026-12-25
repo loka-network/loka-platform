@@ -181,6 +181,7 @@ def _transition_call(
     }
 
 
+@router.post("")
 @router.post("/invite")
 async def invite_call(req: CallInviteRequest, request: Request) -> dict[str, Any]:
     """Create a ringing call session and immediately broadcast ``call.incoming``."""

@@ -228,6 +228,10 @@ async def transcribe_audio(
     x_openai_api_key: str | None = Header(default=None, alias="X-OpenAI-API-Key"),
 ) -> dict[str, Any] | JSONResponse:
     """Proxy uploaded audio bytes to OpenAI Whisper STT, or return honest 503 if unconfigured."""
+    content_length_raw = request.headers.get("content-length", "").strip()
+    if content_length_raw.isdigit() and int(content_length_raw) > MAX_STT_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded audio exceeds 25MB limit")
+
     api_key = (x_openai_api_key or "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key:
         return JSONResponse(
@@ -241,10 +245,6 @@ async def transcribe_audio(
                 ),
             },
         )
-
-    content_length_raw = request.headers.get("content-length", "").strip()
-    if content_length_raw.isdigit() and int(content_length_raw) > MAX_STT_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Uploaded audio exceeds 25MB limit")
 
     raw_body = await request.body()
     if len(raw_body) > MAX_STT_UPLOAD_BYTES:

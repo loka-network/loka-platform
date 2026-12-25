@@ -44,7 +44,7 @@ def _extract_event_room_ids(event: dict[str, Any]) -> set[str]:
                 and len(tag) >= 2
                 and isinstance(tag[0], str)
                 and isinstance(tag[1], str)
-                and tag[0] in {"room", "room_id", "d", "t"}
+                and tag[0] in {"room", "room_id", "d", "t", "r"}
                 and tag[1]
             ):
                 rooms.add(tag[1])

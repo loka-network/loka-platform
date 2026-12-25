@@ -2782,7 +2782,7 @@ def test_portable_bundled_people_loka_db_path_and_invite_defaults_and_llm_copy(
     assert an_no_email.status_code == 200
     ab = an_no_email.json()
     assert ab["join_url"] == (
-        "https://yinghe-cmyk.github.io/lokachat-twin-demo/studio/rooms/room-portable"
+        "https://yinghe-cmyk.github.io/lokachat-twin-demo/studio/?room=room-portable"
     )
     assert ab["mailto_url"].startswith("mailto:?subject=")
     assert "&body=" in ab["mailto_url"]
@@ -2829,3 +2829,133 @@ def test_portable_bundled_people_loka_db_path_and_invite_defaults_and_llm_copy(
     assert "Follow-up on agent evals" in lb["subject"]
     assert "!" not in lb["subject"] and "!" not in lb["body_preview"]
     assert lb["mailto_url"].startswith("mailto:perbhat.kumar@anchorhead.ai?subject=")
+
+
+def test_verification_fixes_followup_copy_get_search_stt_413_and_route_aliases(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for real-world verification fixes across 6 subsystems."""
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:1")
+
+    # 1. GET /api/v1/people/search?q=...&limit=5 works identically to POST
+    r_search = client.get(
+        "/api/v1/people/search",
+        params={"q": "AI agent security founder", "limit": 5},
+    )
+    assert r_search.status_code == 200
+    sbody = r_search.json()
+    assert sbody["total_corpus"] >= 2174
+    assert len(sbody["candidates"]) == 5
+    assert "match_pct" in sbody["candidates"][0]
+    assert sbody["candidates"][0]["reasons"]
+
+    # 2. Invites: studio ?room= default join_url, copy_source, GET /api/v1/invites,
+    #    and attempt_number=2 follow-up copy evolution + SQLite persistence
+    inv1_resp = client.post(
+        "/api/v1/invites/email",
+        json={
+            "room_id": "room-followup-verify",
+            "topic": "Agent sandbox verification",
+            "sender_name": "Alice",
+            "twin_name": "Nora",
+            "recipients": [
+                {
+                    "key": "anchorhead.ai|Perbhat Kumar",
+                    "name": "Perbhat Kumar",
+                }
+            ],
+        },
+    )
+    assert inv1_resp.status_code == 200
+    inv1 = inv1_resp.json()["invites"][0]
+    assert inv1["join_url"] == (
+        "https://yinghe-cmyk.github.io/lokachat-twin-demo/studio/?room=room-followup-verify"
+    )
+    assert inv1["copy_source"] == "template"
+    assert inv1["attempt_number"] == 1
+    assert inv1["delivery_status"] == "queued_provider_unconfigured"
+
+    list_root = client.get("/api/v1/invites", params={"room_id": "room-followup-verify"})
+    assert list_root.status_code == 200
+    assert list_root.json()["count"] == 1
+
+    # Explicit follow-up attempt_number=2 evolves copy & persists
+    inv2_resp = client.post(
+        "/api/v1/invites/email",
+        json={
+            "room_id": "room-followup-verify",
+            "topic": "Agent sandbox verification",
+            "sender_name": "Alice",
+            "twin_name": "Nora",
+            "attempt_number": 2,
+            "recipients": [
+                {
+                    "key": "anchorhead.ai|Perbhat Kumar",
+                    "name": "Perbhat Kumar",
+                }
+            ],
+        },
+    )
+    assert inv2_resp.status_code == 200
+    assert inv2_resp.json()["sent_count"] == 1
+    inv2 = inv2_resp.json()["invites"][0]
+    assert inv2["deduplicated"] is False
+    assert inv2["attempt_number"] == 2
+    assert inv2["subject"] != inv1["subject"]
+    assert inv2["body_preview"] != inv1["body_preview"]
+    assert "!" not in inv2["subject"] and "!" not in inv2["body_preview"]
+
+    persisted = client.get("/api/v1/invites", params={"room_id": "room-followup-verify"}).json()
+    assert persisted["invites"][0]["attempt_number"] == 2
+
+    # 3. Voice STT rejects >25MB with 413 even when OPENAI_API_KEY is unconfigured
+    oversize_no_key = client.post(
+        "/api/v1/voice/stt",
+        headers={"Content-Length": str(26 * 1024 * 1024)},
+        content=b"",
+    )
+    assert oversize_no_key.status_code == 413
+
+    # 4. System integrations exposes consistent top-level readiness booleans
+    integ = client.get("/api/v1/system/integrations").json()
+    for flag in ("llm_ready", "tts_ready", "stt_ready", "realtime_voice_ready", "email_ready"):
+        assert flag in integ and integ[flag] is False
+
+    # 5. Route aliases: GET /api/v1/passport, POST /api/v1/calls, and Nostr ["r", room_id] tag
+    p_alias = client.get("/api/v1/passport", params={"account_id": "alias-user"})
+    assert p_alias.status_code == 200
+    assert p_alias.json()["passport"]["tier"] == 0
+
+    c_alias = client.post(
+        "/api/v1/calls",
+        json={"caller_name": "Peer", "callee_id": "alias-user", "topic": "Alias check"},
+    )
+    assert c_alias.status_code == 200
+    assert c_alias.json()["status"] == "ringing"
+
+    ev_pubkey = "b" * 64
+    ev_ts = 1766700000
+    ev_tags = [["r", "room-nostr-r-tag"]]
+    ev_content = "opaque-ciphertext"
+    ev_id = hashlib.sha256(
+        json.dumps([0, ev_pubkey, ev_ts, 4, ev_tags, ev_content], separators=(",", ":")).encode()
+    ).hexdigest()
+    assert (
+        client.post(
+            "/api/v1/nostr/events",
+            json={
+                "id": ev_id,
+                "pubkey": ev_pubkey,
+                "created_at": ev_ts,
+                "kind": 4,
+                "tags": ev_tags,
+                "content": ev_content,
+            },
+        ).status_code
+        == 200
+    )
+    r_nostr = client.get("/api/v1/nostr/events", params={"room_id": "room-nostr-r-tag"})
+    assert r_nostr.status_code == 200
+    assert r_nostr.json()["count"] == 1
+

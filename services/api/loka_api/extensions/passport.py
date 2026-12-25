@@ -190,6 +190,7 @@ def _compute_passport_state(
     }
 
 
+@router.get("")
 @router.get("/me")
 def get_passport_me(
     request: Request,
