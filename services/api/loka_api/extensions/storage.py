@@ -227,6 +227,29 @@ class ExtensionStore:
             );
             CREATE INDEX IF NOT EXISTS idx_twin_training_user_seq
                 ON twin_training(user_id, seq DESC);
+
+            CREATE TABLE IF NOT EXISTS external_agents (
+                agent_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                short TEXT NOT NULL DEFAULT '',
+                role TEXT NOT NULL DEFAULT '',
+                org TEXT NOT NULL DEFAULT '',
+                bio TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL,
+                endpoint_url TEXT NOT NULL DEFAULT '',
+                endpoint_protocol TEXT NOT NULL DEFAULT 'openai_compatible',
+                auth_header_name TEXT NOT NULL DEFAULT 'Authorization',
+                secret_key TEXT NOT NULL DEFAULT '',
+                upstream_skill_url TEXT NOT NULL DEFAULT '',
+                hf_model_id TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_external_agents_account
+                ON external_agents(account_id, created_at DESC);
             """
         )
 
@@ -1206,3 +1229,144 @@ class ExtensionStore:
             1 for rec in all_items if rec.get("source") in {"twin", "agent"}
         )
         return total, user_conclusions, twin_conclusions, all_items[:safe_limit]
+
+    # ------------------------------------------------------------------
+    # Custom external trained agents registry (secret never exposed in lists)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_external_agent(
+        row: sqlite3.Row,
+        *,
+        include_secret: bool = False,
+    ) -> dict[str, Any]:
+        agent_id = str(row["agent_id"])
+        mode = str(row["mode"])
+        runtime_map = {
+            "endpoint": "external_endpoint",
+            "github_skill": "github_skill",
+            "hf_model": "hf_weights",
+        }
+        hf_model_id = str(row["hf_model_id"])
+        secret = str(row["secret_key"])
+        out: dict[str, Any] = {
+            "agent_id": agent_id,
+            "id": agent_id,
+            "key": f"custom:{agent_id}",
+            "account_id": str(row["account_id"]),
+            "name": str(row["name"]),
+            "short": str(row["short"]) or str(row["name"])[:18],
+            "role": str(row["role"]),
+            "org": str(row["org"]),
+            "bio": str(row["bio"]),
+            "mode": mode,
+            "runtime_type": runtime_map.get(mode, "external_endpoint"),
+            "endpoint_url": str(row["endpoint_url"]),
+            "endpoint_protocol": str(row["endpoint_protocol"]),
+            "auth_header_name": str(row["auth_header_name"]),
+            "has_secret": bool(secret),
+            "upstream_skill_url": str(row["upstream_skill_url"]),
+            "hf_model_id": hf_model_id,
+            "hf_url": f"https://huggingface.co/{hf_model_id}" if hf_model_id else "",
+            "model": str(row["model"]),
+            "tags": json.loads(row["tags_json"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+        if include_secret:
+            out["secret_key"] = secret
+        return out
+
+    def create_external_agent(self, record: dict[str, Any]) -> dict[str, Any]:
+        agent_id = str(record["agent_id"])
+        now_iso = utc_now_iso()
+        created_at = str(record.get("created_at") or now_iso)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO external_agents
+                    (agent_id, account_id, name, short, role, org, bio, mode,
+                     endpoint_url, endpoint_protocol, auth_header_name, secret_key,
+                     upstream_skill_url, hf_model_id, model, tags_json,
+                     created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    agent_id,
+                    str(record.get("account_id", "me")),
+                    str(record["name"]),
+                    str(record.get("short", "")),
+                    str(record.get("role", "")),
+                    str(record.get("org", "")),
+                    str(record.get("bio", "")),
+                    str(record["mode"]),
+                    str(record.get("endpoint_url", "")),
+                    str(record.get("endpoint_protocol", "openai_compatible")),
+                    str(record.get("auth_header_name", "Authorization")),
+                    str(record.get("secret_key", "")),
+                    str(record.get("upstream_skill_url", "")),
+                    str(record.get("hf_model_id", "")),
+                    str(record.get("model", "")),
+                    json.dumps(record.get("tags", []), ensure_ascii=False),
+                    created_at,
+                    now_iso,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM external_agents WHERE agent_id = ?",
+                (agent_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_external_agent(row, include_secret=False)
+
+    def list_external_agents(
+        self,
+        *,
+        account_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if account_id is not None:
+                rows = self._conn.execute(
+                    "SELECT * FROM external_agents WHERE account_id = ? ORDER BY created_at DESC",
+                    (account_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM external_agents ORDER BY created_at DESC"
+                ).fetchall()
+        return [self._row_to_external_agent(r, include_secret=False) for r in rows]
+
+    def get_external_agent(
+        self,
+        agent_id_or_key: str,
+        *,
+        include_secret: bool = False,
+    ) -> dict[str, Any] | None:
+        clean = agent_id_or_key.strip()
+        if clean.startswith("custom:"):
+            clean = clean[len("custom:") :]
+        if not clean:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM external_agents WHERE agent_id = ?",
+                (clean,),
+            ).fetchone()
+            return (
+                self._row_to_external_agent(row, include_secret=include_secret)
+                if row is not None
+                else None
+            )
+
+    def delete_external_agent(self, agent_id: str) -> bool:
+        clean = agent_id.strip()
+        if clean.startswith("custom:"):
+            clean = clean[len("custom:") :]
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM external_agents WHERE agent_id = ?",
+                (clean,),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0

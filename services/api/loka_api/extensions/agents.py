@@ -1,29 +1,46 @@
-"""GitHub celebrity persona agents & flagship open-source AI agent aggregator."""
+"""GitHub celebrity persona agents, HuggingFace trained models, & external agent registry.
+
+Aggregates verified upstream GitHub ``SKILL.md`` / ``AGENT.md`` / ElizaOS ``character.json``
+sources, HuggingFace fine-tuned weights, flagship open-source agent repositories, and
+user-registered external running agent endpoints stored in SQLite.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from fastapi import APIRouter, Query
+import httpx
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from .storage import ExtensionStore, utc_now_iso
 
 router = APIRouter(prefix="/api/v1/agents", tags=["agents"])
 
 AgentCategory = Literal["legend", "titan", "github_agent"]
+RuntimeType = Literal["github_skill", "hf_weights", "external_endpoint", "open_source_repo"]
+CustomAgentMode = Literal["endpoint", "github_skill", "hf_model"]
+EndpointProtocol = Literal["openai_compatible", "elizaos", "a2a"]
 
 GITHUB_API_BASE = "https://api.github.com/repos"
 REFRESH_TIMEOUT_SECONDS = 3.5
+ALLOWED_SOURCE_HOSTS: frozenset[str] = frozenset({"raw.githubusercontent.com", "huggingface.co"})
+MAX_UPSTREAM_SOURCE_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True, slots=True)
 class GitHubAgentSpec:
-    """Verified snapshot metadata for a GitHub celebrity or open-source AI agent."""
+    """Verified metadata for a GitHub celebrity agent, HF weights model, or open-source agent."""
 
     id: str
     name: str
@@ -36,6 +53,10 @@ class GitHubAgentSpec:
     github_repo: str
     stars: int
     tags: tuple[str, ...]
+    runtime_type: RuntimeType = "open_source_repo"
+    upstream_skill_url: str = ""
+    secondary_skill_urls: tuple[str, ...] = ()
+    hf_model_id: str = ""
     secondary_repos: tuple[str, ...] = ()
     avatar_url: str = ""
 
@@ -47,6 +68,10 @@ class GitHubAgentSpec:
     @property
     def github_url(self) -> str:
         return f"https://github.com/{self.github_repo}"
+
+    @property
+    def hf_url(self) -> str:
+        return f"https://huggingface.co/{self.hf_model_id}" if self.hf_model_id else ""
 
     def resolved_avatar_url(self) -> str:
         if self.avatar_url:
@@ -64,7 +89,8 @@ def format_stars(stars: int) -> str:
     return f"{max(0, stars)}★"
 
 
-# Verified live GitHub snapshot: 16 celebrity/legend persona agents + 15 flagship AI agents.
+# Verified live GitHub snapshot: 16 celebrity/legend persona agents + 15 flagship AI agents,
+# enriched with HTTP-200 verified upstream SKILL.md / AGENT.md files and HF fine-tuned weights.
 GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
     # ------------------------------------------------------------------
     # a.1) Historical Legends (6)
@@ -80,11 +106,13 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         bio=(
             "Thought-experiment sparring partner grounded in first-principles physics, "
             "gedankenexperiments, and conceptual clarity; backed by kisszpy/Einstein "
-            "and f/prompts.chat persona prompts."
+            "and HuggingFace fine-tuned weights Weyaxi/Einstein-v6.1-Llama3-8B."
         ),
         github_repo="kisszpy/Einstein",
         secondary_repos=("f/prompts.chat",),
         stars=12,
+        runtime_type="hf_weights",
+        hf_model_id="Weyaxi/Einstein-v6.1-Llama3-8B",
         tags=("legend", "physics", "first-principles", "relativity", "science", "爱因斯坦"),
     ),
     GitHubAgentSpec(
@@ -101,6 +129,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="f/prompts.chat",
         stars=124_000,
+        runtime_type="open_source_repo",
         tags=("legend", "computer-science", "ai", "cryptography", "formal-methods", "图灵"),
     ),
     GitHubAgentSpec(
@@ -117,6 +146,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="SakanaAI/AI-Scientist",
         stars=15_179,
+        runtime_type="open_source_repo",
         tags=("legend", "science", "chemistry", "physics", "research", "居里夫人"),
     ),
     GitHubAgentSpec(
@@ -129,10 +159,16 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         domain="quantum.explanation",
         bio=(
             "Strips away jargon to expose hidden assumptions using the Feynman Technique "
-            "and bottom-up mental models via AskRoundtable/expert-skills."
+            "backed by live upstream SKILL.md (AskRoundtable/expert-skills) and HF weights."
         ),
         github_repo="AskRoundtable/expert-skills",
         stars=480,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/AskRoundtable/expert-skills/main/"
+            "skills/expert-feynman/SKILL.md"
+        ),
+        hf_model_id="prithivMLmods/Feynman-Grpo-Exp-GGUF",
         tags=("legend", "physics", "teaching", "mental-models", "first-principles", "费曼"),
     ),
     GitHubAgentSpec(
@@ -149,6 +185,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="f/prompts.chat",
         stars=124_000,
+        runtime_type="open_source_repo",
         tags=("legend", "computing", "algorithms", "creativity", "architecture", "阿达"),
     ),
     GitHubAgentSpec(
@@ -165,6 +202,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="f/prompts.chat",
         stars=124_000,
+        runtime_type="open_source_repo",
         tags=("legend", "polymath", "design", "engineering", "art", "达芬奇"),
     ),
     # ------------------------------------------------------------------
@@ -179,11 +217,17 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         org="SpaceX · Tesla · xAI",
         domain="x.ai",
         bio=(
-            "Ruthless bottleneck deletion, physics-limit cost analysis, and aggressive "
-            "execution cadence modeled via amirsohail100/PersonaChat-VIP-Studio."
+            "Ruthless bottleneck deletion and physics-limit engineering powered by the "
+            "13.1k-char upstream alchaincyf/elon-musk-skill SKILL.md and HF Llama3 weights."
         ),
         github_repo="amirsohail100/PersonaChat-VIP-Studio",
+        secondary_repos=("alchaincyf/elon-musk-skill",),
         stars=18,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/alchaincyf/elon-musk-skill/main/SKILL.md"
+        ),
+        hf_model_id="mradermacher/Llama3-ElonMusk-v1-GGUF",
         tags=("titan", "first-principles", "hardware", "ai", "manufacturing", "马斯克"),
     ),
     GitHubAgentSpec(
@@ -195,11 +239,13 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         org="Policy & Negotiation",
         domain="policypulse.ai",
         bio=(
-            "High-leverage negotiation, tariff/policy impact simulation, and media framing "
-            "persona powered by righteousrenegade/PolicyPulseAI."
+            "High-leverage negotiation and policy framing agent paired with "
+            "righteousrenegade/PolicyPulseAI and HuggingFace model BumBelDumBel/TRUMP."
         ),
         github_repo="righteousrenegade/PolicyPulseAI",
         stars=24,
+        runtime_type="hf_weights",
+        hf_model_id="BumBelDumBel/TRUMP",
         tags=("titan", "policy", "negotiation", "macro", "politics", "特朗普"),
     ),
     GitHubAgentSpec(
@@ -216,6 +262,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="f/prompts.chat",
         stars=124_000,
+        runtime_type="open_source_repo",
         tags=("titan", "gpu", "ai-infra", "semiconductors", "leadership", "黄仁勋"),
     ),
     GitHubAgentSpec(
@@ -232,6 +279,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="f/prompts.chat",
         stars=124_000,
+        runtime_type="open_source_repo",
         tags=("titan", "ai", "startups", "scaling", "product", "奥特曼"),
     ),
     GitHubAgentSpec(
@@ -243,11 +291,16 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         org="Apple · Pixar",
         domain="apple.com",
         bio=(
-            "Obsessive product taste, saying no to 1,000 features, and intersection of "
-            "technology and liberal arts via shubh24/elevator."
+            "Obsessive product taste and radical simplicity backed directly by the "
+            "15.8k-char upstream alchaincyf/steve-jobs-skill SKILL.md and shubh24/elevator."
         ),
         github_repo="shubh24/elevator",
+        secondary_repos=("alchaincyf/steve-jobs-skill",),
         stars=35,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/alchaincyf/steve-jobs-skill/main/SKILL.md"
+        ),
         tags=("titan", "product", "design", "taste", "simplicity", "乔布斯"),
     ),
     GitHubAgentSpec(
@@ -259,11 +312,20 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         org="Berkshire Hathaway",
         domain="berkshirehathaway.com",
         bio=(
-            "Durable economic moats, margin of safety, and capital allocation discipline "
-            "from virattt/ai-hedge-fund multi-legend investor agent."
+            "Durable economic moats and capital allocation powered by upstream "
+            "MrMaii/Warren-Buffett-Agent AGENT.md, virattt/ai-hedge-fund, and HF weights."
         ),
         github_repo="virattt/ai-hedge-fund",
+        secondary_repos=("MrMaii/Warren-Buffett-Agent",),
         stars=65_273,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/MrMaii/Warren-Buffett-Agent/main/agent/AGENT.md"
+        ),
+        secondary_skill_urls=(
+            "https://raw.githubusercontent.com/virattt/ai-hedge-fund/main/hedge_fund/signals/buffett.py",
+        ),
+        hf_model_id="shivaprasadks/Llama-3.2-3B-Buffett-Reasoning-v1-GGUF",
         tags=("titan", "investing", "value", "moats", "finance", "buffett", "巴菲特"),
     ),
     GitHubAgentSpec(
@@ -275,12 +337,20 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         org="Berkshire Hathaway",
         domain="berkshirehathaway.com",
         bio=(
-            "Inversion thinking, multidisciplinary mental models, and incentive-caused "
-            "bias audits via virattt/ai-hedge-fund and AskRoundtable/expert-skills."
+            "Inversion thinking and multidisciplinary mental models driven by the "
+            "14.1k-char upstream alchaincyf/munger-skill SKILL.md & AskRoundtable/expert-skills."
         ),
         github_repo="virattt/ai-hedge-fund",
-        secondary_repos=("AskRoundtable/expert-skills",),
+        secondary_repos=("alchaincyf/munger-skill", "AskRoundtable/expert-skills"),
         stars=65_273,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/alchaincyf/munger-skill/main/SKILL.md"
+        ),
+        secondary_skill_urls=(
+            "https://raw.githubusercontent.com/AskRoundtable/expert-skills/main/"
+            "skills/expert-munger/SKILL.md",
+        ),
         tags=("titan", "mental-models", "inversion", "investing", "munger", "芒格"),
     ),
     GitHubAgentSpec(
@@ -292,12 +362,18 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         org="Y Combinator",
         domain="paulgraham.com",
         bio=(
-            "Make something people want, do things that don't scale, and sharp essay-level "
-            "founder feedback via PocketFlow-Tutorial-AI-Paul-Graham & nozomio-labs/paulgraham-ai."
+            "Make something people want and sharp essay-level feedback driven by the "
+            "9.8k-char upstream AskRoundtable expert-graham SKILL.md and HF Llama-3.2 weights."
         ),
         github_repo="The-Pocket/PocketFlow-Tutorial-AI-Paul-Graham",
-        secondary_repos=("nozomio-labs/paulgraham-ai",),
+        secondary_repos=("nozomio-labs/paulgraham-ai", "AskRoundtable/expert-skills"),
         stars=210,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/AskRoundtable/expert-skills/main/"
+            "skills/expert-graham/SKILL.md"
+        ),
+        hf_model_id="dhruvsangani/Meta-Llma-3.2-3B-Instruct-Paul-Graham-GGUF",
         tags=("titan", "yc", "startups", "essays", "founder-mode", "保罗格雷厄姆"),
     ),
     GitHubAgentSpec(
@@ -309,11 +385,16 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         org="AngelList · Spearhead",
         domain="nav.al",
         bio=(
-            "Permissionless leverage via code and media, specific knowledge compounding, "
-            "and clear decision heuristics via AskRoundtable/expert-skills."
+            "Permissionless leverage and specific knowledge heuristics loaded directly "
+            "from the 7.8k-char upstream AskRoundtable/expert-skills expert-naval SKILL.md."
         ),
         github_repo="AskRoundtable/expert-skills",
         stars=480,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/AskRoundtable/expert-skills/main/"
+            "skills/expert-naval/SKILL.md"
+        ),
         tags=("titan", "leverage", "angel", "philosophy", "wealth", "纳瓦尔"),
     ),
     GitHubAgentSpec(
@@ -330,6 +411,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="karpathy/autoresearch",
         stars=102_919,
+        runtime_type="open_source_repo",
         tags=("titan", "llm", "deep-learning", "research", "systems", "karpathy", "卡帕西"),
     ),
     # ------------------------------------------------------------------
@@ -349,6 +431,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="openclaw/openclaw",
         stars=396_779,
+        runtime_type="open_source_repo",
         tags=("github_agent", "runtime", "local-first", "personal-agent", "openclaw"),
     ),
     GitHubAgentSpec(
@@ -365,6 +448,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="NousResearch/hermes-agent",
         stars=276_098,
+        runtime_type="open_source_repo",
         tags=("github_agent", "skill-learning", "self-improving", "nous", "hermes"),
     ),
     GitHubAgentSpec(
@@ -376,11 +460,16 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         org="msitarzewski",
         domain="github.com/msitarzewski/agency-agents",
         bio=(
-            "Turnkey roster of specialized engineering, design, marketing, and product "
-            "AI agent personas ready to collaborate in structured workflows."
+            "Turnkey roster of specialized engineering, design, and product AI agents "
+            "with 11.0k-char upstream role specs ready to execute directly."
         ),
         github_repo="msitarzewski/agency-agents",
         stars=177_951,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "engineering/engineering-frontend-developer.md"
+        ),
         tags=("github_agent", "multi-agent", "agency", "personas", "workflows"),
     ),
     GitHubAgentSpec(
@@ -397,6 +486,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="browser-use/browser-use",
         stars=124_312,
+        runtime_type="open_source_repo",
         tags=("github_agent", "browser", "web-automation", "playwright", "infra"),
     ),
     GitHubAgentSpec(
@@ -413,6 +503,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="karpathy/autoresearch",
         stars=102_919,
+        runtime_type="open_source_repo",
         tags=("github_agent", "research", "ml", "autonomous", "karpathy"),
     ),
     GitHubAgentSpec(
@@ -429,6 +520,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="OpenHands/OpenHands",
         stars=96_335,
+        runtime_type="open_source_repo",
         tags=("github_agent", "coding", "swe", "sandbox", "openhands"),
     ),
     GitHubAgentSpec(
@@ -445,6 +537,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="bytedance/deer-flow",
         stars=86_776,
+        runtime_type="open_source_repo",
         tags=("github_agent", "superagent", "research", "bytedance", "deer-flow"),
     ),
     GitHubAgentSpec(
@@ -461,6 +554,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="cline/cline",
         stars=72_346,
+        runtime_type="open_source_repo",
         tags=("github_agent", "ide", "cli", "coding", "mcp", "cline"),
     ),
     GitHubAgentSpec(
@@ -477,6 +571,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="FoundationAgents/MetaGPT",
         stars=71_859,
+        runtime_type="open_source_repo",
         tags=("github_agent", "multi-agent", "sop", "software-company", "metagpt"),
     ),
     GitHubAgentSpec(
@@ -493,6 +588,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="virattt/ai-hedge-fund",
         stars=65_273,
+        runtime_type="open_source_repo",
         tags=("github_agent", "finance", "investing", "buffett", "munger", "hedge-fund"),
     ),
     GitHubAgentSpec(
@@ -509,6 +605,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="crewAIInc/crewAI",
         stars=62_240,
+        runtime_type="open_source_repo",
         tags=("github_agent", "multi-agent", "orchestration", "flows", "crewai"),
     ),
     GitHubAgentSpec(
@@ -525,6 +622,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="microsoft/autogen",
         stars=62_036,
+        runtime_type="open_source_repo",
         tags=("github_agent", "multi-agent", "microsoft", "framework", "autogen"),
     ),
     GitHubAgentSpec(
@@ -541,6 +639,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="elizaOS/eliza",
         stars=20_008,
+        runtime_type="open_source_repo",
         tags=("github_agent", "character", "celebrity", "agent-os", "eliza"),
     ),
     GitHubAgentSpec(
@@ -557,6 +656,7 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="SakanaAI/AI-Scientist",
         stars=15_179,
+        runtime_type="open_source_repo",
         tags=("github_agent", "science", "research", "sakana", "discovery"),
     ),
     GitHubAgentSpec(
@@ -573,12 +673,167 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         ),
         github_repo="langchain-ai/open_deep_research",
         stars=12_668,
+        runtime_type="open_source_repo",
         tags=("github_agent", "deep-research", "langchain", "synthesis", "literature"),
     ),
 )
 
 _LIVE_STARS_LOCK = threading.Lock()
 _LIVE_STARS_CACHE: dict[str, int] = {}
+
+_UPSTREAM_SOURCE_LOCK = threading.Lock()
+_UPSTREAM_SOURCE_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _get_store(request: Request) -> ExtensionStore:
+    store: ExtensionStore = request.app.state.ext_store
+    return store
+
+
+def resolve_builtin_agent(
+    speaker_key: str = "",
+    speaker_name: str = "",
+) -> GitHubAgentSpec | None:
+    """Lookup a built-in GitHubAgentSpec by ``key``, ``id``, or exact ``name``."""
+    key_clean = speaker_key.strip().lower()
+    name_clean = speaker_name.strip().lower()
+    for spec in GITHUB_AGENTS_SNAPSHOT:
+        if key_clean and (spec.key.lower() == key_clean or spec.id.lower() == key_clean):
+            return spec
+    if name_clean:
+        for spec in GITHUB_AGENTS_SNAPSHOT:
+            if spec.name.lower() == name_clean or spec.short.lower() == name_clean:
+                return spec
+    return None
+
+
+def validate_upstream_source_url(url: str) -> str:
+    """Strictly allow HTTPS URLs on ``raw.githubusercontent.com`` and ``huggingface.co``."""
+    cleaned = url.strip()
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme != "https":
+        raise HTTPException(
+            status_code=400,
+            detail="Only https:// upstream agent source URLs are allowed",
+        )
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_SOURCE_HOSTS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Host '{host}' is not allowed. Permitted hosts: "
+                "raw.githubusercontent.com, huggingface.co"
+            ),
+        )
+    if parsed.username or parsed.password or (parsed.port not in {None, 443}):
+        raise HTTPException(status_code=400, detail="Unsupported credentials or port in source URL")
+    if ".." in parsed.path or not parsed.path or parsed.path == "/":
+        raise HTTPException(status_code=400, detail="Invalid upstream agent source path")
+    return cleaned
+
+
+def parse_upstream_agent_source(url: str, raw_text: str) -> tuple[str, str]:
+    """Parse upstream SKILL.md, AGENT.md, or ElizaOS character.json into a system prompt."""
+    stripped = raw_text.strip()
+    lower_url = url.lower()
+
+    if lower_url.endswith(".json") or (stripped.startswith("{") and stripped.endswith("}")):
+        try:
+            obj = json.loads(stripped)
+            if isinstance(obj, dict):
+                parts: list[str] = []
+                name = str(obj.get("name") or "").strip()
+                if name:
+                    parts.append(f"Character Name: {name}")
+                sys_prompt = str(obj.get("system") or "").strip()
+                if sys_prompt:
+                    parts.append(sys_prompt)
+                for field_name in ("bio", "lore", "topics", "adjectives"):
+                    val = obj.get(field_name)
+                    if isinstance(val, list) and val:
+                        joined = "\n".join(f"- {str(v).strip()}" for v in val if str(v).strip())
+                        if joined:
+                            parts.append(f"{field_name.capitalize()}:\n{joined}")
+                    elif isinstance(val, str) and val.strip():
+                        parts.append(f"{field_name.capitalize()}: {val.strip()}")
+                style = obj.get("style")
+                if isinstance(style, dict):
+                    style_lines: list[str] = []
+                    for k, v in style.items():
+                        if isinstance(v, list) and v:
+                            style_lines.append(
+                                f"{k}: " + "; ".join(str(x).strip() for x in v if str(x).strip())
+                            )
+                    if style_lines:
+                        parts.append("Style:\n" + "\n".join(style_lines))
+                if parts:
+                    return "eliza_character_json", "\n\n".join(parts)
+                return "json", stripped
+        except json.JSONDecodeError:
+            pass
+
+    if lower_url.endswith(".md") or stripped.startswith("---") or stripped.startswith("#"):
+        # Strip optional YAML frontmatter while keeping the full authentic skill/agent markdown
+        body = re.sub(r"\A---\s*\n.*?\n---\s*\n?", "", stripped, flags=re.DOTALL).strip()
+        return "skill_markdown", body or stripped
+
+    return "text", stripped
+
+
+async def fetch_upstream_agent_source(
+    url: str,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, Any]:
+    """Fetch, validate, parse, and cache a real upstream SKILL.md / AGENT.md / character.json."""
+    safe_url = validate_upstream_source_url(url)
+    if not force_refresh:
+        with _UPSTREAM_SOURCE_LOCK:
+            cached = _UPSTREAM_SOURCE_CACHE.get(safe_url)
+            if cached is not None:
+                return dict(cached)
+
+    current_url = safe_url
+    try:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            resp: httpx.Response | None = None
+            for _ in range(3):
+                resp = await client.get(
+                    current_url,
+                    headers={"User-Agent": "loka-platform-agent-loader/1.0"},
+                )
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("location", "").strip()
+                    if not location:
+                        break
+                    next_url = urllib.parse.urljoin(current_url, location)
+                    current_url = validate_upstream_source_url(next_url)
+                    continue
+                break
+            assert resp is not None
+            resp.raise_for_status()
+            raw_bytes = resp.content[:MAX_UPSTREAM_SOURCE_BYTES]
+            content = raw_bytes.decode("utf-8", errors="replace")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to fetch upstream agent source: {exc}",
+        ) from exc
+
+    fmt, parsed_prompt = parse_upstream_agent_source(safe_url, content)
+    result: dict[str, Any] = {
+        "ok": True,
+        "url": safe_url,
+        "format": fmt,
+        "chars": len(content),
+        "content": content,
+        "parsed_system_prompt": parsed_prompt,
+    }
+    with _UPSTREAM_SOURCE_LOCK:
+        _UPSTREAM_SOURCE_CACHE[safe_url] = result
+    return dict(result)
 
 
 def _fetch_repo_stars(full_name: str) -> tuple[str, int | None]:
@@ -629,6 +884,7 @@ def _spec_to_dict(spec: GitHubAgentSpec) -> dict[str, Any]:
         "name": spec.name,
         "short": spec.short,
         "category": spec.category,
+        "runtime_type": spec.runtime_type,
         "role": spec.role,
         "org": spec.org,
         "domain": spec.domain,
@@ -636,12 +892,17 @@ def _spec_to_dict(spec: GitHubAgentSpec) -> dict[str, Any]:
         "avatar_url": spec.resolved_avatar_url(),
         "github_repo": spec.github_repo,
         "github_url": spec.github_url,
+        "upstream_skill_url": spec.upstream_skill_url,
+        "hf_model_id": spec.hf_model_id,
+        "hf_url": spec.hf_url,
         "stars": stars,
         "stars_display": format_stars(stars),
         "tags": list(spec.tags),
     }
     if spec.secondary_repos:
         out["secondary_repos"] = list(spec.secondary_repos)
+    if spec.secondary_skill_urls:
+        out["secondary_skill_urls"] = list(spec.secondary_skill_urls)
     return out
 
 
@@ -655,16 +916,36 @@ def _matches_query(agent: dict[str, Any], query: str) -> bool:
         str(agent.get("name", "")),
         str(agent.get("short", "")),
         str(agent.get("category", "")),
+        str(agent.get("runtime_type", "")),
         str(agent.get("role", "")),
         str(agent.get("org", "")),
         str(agent.get("domain", "")),
         str(agent.get("bio", "")),
         str(agent.get("github_repo", "")),
+        str(agent.get("hf_model_id", "")),
         " ".join(str(t) for t in agent.get("tags", [])),
         " ".join(str(r) for r in agent.get("secondary_repos", [])),
     ]
     haystack = " ".join(parts).lower()
     return all(term in haystack for term in terms)
+
+
+class CustomExternalAgentIn(BaseModel):
+    account_id: str = "me"
+    name: str = Field(..., min_length=1, max_length=80)
+    short: str = ""
+    role: str = ""
+    org: str = ""
+    bio: str = ""
+    mode: CustomAgentMode
+    endpoint_url: str = ""
+    endpoint_protocol: EndpointProtocol = "openai_compatible"
+    auth_header_name: str = "Authorization"
+    secret_key: str = ""
+    upstream_skill_url: str = ""
+    hf_model_id: str = ""
+    model: str = ""
+    tags: list[str] = Field(default_factory=list)
 
 
 @router.get("/github")
@@ -679,7 +960,7 @@ def list_github_agents(
         description="When true, attempt best-effort live GitHub star refresh with safe fallback",
     ),
 ) -> dict[str, Any]:
-    """Return verified GitHub celebrity persona agents and flagship open-source AI agents."""
+    """Return verified GitHub celebrity persona agents, HF weights, and flagship AI agents."""
     refreshed_repos = _refresh_live_stars(GITHUB_AGENTS_SNAPSHOT) if refresh else 0
 
     all_items = [_spec_to_dict(spec) for spec in GITHUB_AGENTS_SNAPSHOT]
@@ -704,4 +985,97 @@ def list_github_agents(
         "refreshed": bool(refresh and refreshed_repos > 0),
         "refreshed_repos": refreshed_repos,
         "agents": filtered,
+    }
+
+
+@router.get("/source")
+async def get_upstream_agent_source(
+    url: str = Query(..., min_length=12, description="Allowlisted raw GitHub or HuggingFace URL"),
+    refresh: bool = Query(default=False, description="Bypass cache and re-fetch upstream source"),
+) -> dict[str, Any]:
+    """Live-fetch and parse an allowlisted upstream SKILL.md / AGENT.md / character.json file."""
+    return await fetch_upstream_agent_source(url, force_refresh=refresh)
+
+
+@router.get("/custom")
+def list_custom_agents(
+    request: Request,
+    account_id: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """List user-registered external trained agents from SQLite (secrets never exposed)."""
+    store = _get_store(request)
+    agents = store.list_external_agents(account_id=account_id)
+    return {
+        "ok": True,
+        "count": len(agents),
+        "agents": agents,
+    }
+
+
+@router.post("/custom")
+def register_custom_agent(
+    payload: CustomExternalAgentIn,
+    request: Request,
+) -> dict[str, Any]:
+    """Persist a user-supplied external agent (HTTP endpoint, GitHub skill, or HF model)."""
+    endpoint_url = payload.endpoint_url.strip()
+    upstream_skill_url = payload.upstream_skill_url.strip()
+    hf_model_id = payload.hf_model_id.strip()
+
+    if payload.mode == "endpoint":
+        parsed = urllib.parse.urlparse(endpoint_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise HTTPException(
+                status_code=400,
+                detail="endpoint_url must be a valid http:// or https:// URL",
+            )
+    elif payload.mode == "github_skill":
+        upstream_skill_url = validate_upstream_source_url(upstream_skill_url)
+    elif payload.mode == "hf_model":
+        if "/" not in hf_model_id or any(ch.isspace() for ch in hf_model_id):
+            raise HTTPException(
+                status_code=400,
+                detail="hf_model_id must be a valid HuggingFace repository id (owner/model)",
+            )
+
+    agent_id = f"ext_{uuid.uuid4().hex[:12]}"
+    store = _get_store(request)
+    saved = store.create_external_agent(
+        {
+            "agent_id": agent_id,
+            "account_id": payload.account_id.strip() or "me",
+            "name": payload.name.strip(),
+            "short": payload.short.strip() or payload.name.strip()[:18],
+            "role": payload.role.strip() or f"External Agent ({payload.mode})",
+            "org": payload.org.strip() or "Custom Registry",
+            "bio": payload.bio.strip(),
+            "mode": payload.mode,
+            "endpoint_url": endpoint_url,
+            "endpoint_protocol": payload.endpoint_protocol,
+            "auth_header_name": payload.auth_header_name.strip() or "Authorization",
+            "secret_key": payload.secret_key.strip(),
+            "upstream_skill_url": upstream_skill_url,
+            "hf_model_id": hf_model_id,
+            "model": payload.model.strip(),
+            "tags": [t.strip() for t in payload.tags if t.strip()],
+            "created_at": utc_now_iso(),
+        }
+    )
+    return {
+        "ok": True,
+        "agent": saved,
+    }
+
+
+@router.delete("/custom/{agent_id}")
+def delete_custom_agent(agent_id: str, request: Request) -> dict[str, Any]:
+    """Delete a user-registered external agent from SQLite."""
+    store = _get_store(request)
+    deleted = store.delete_external_agent(agent_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"custom agent '{agent_id}' not found")
+    return {
+        "ok": True,
+        "deleted": True,
+        "agent_id": agent_id,
     }

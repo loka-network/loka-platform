@@ -1876,3 +1876,392 @@ def test_webrtc_call_signaling_persisted_and_sse_broadcast() -> None:
     assert events[3][1]["signal_type"] == "ice"
     assert len(signals) == 2
     assert [s["seq"] for s in signals] == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# 10. Real upstream SKILL.md/AGENT.md, HF weights, SSRF guard & external agents
+# ---------------------------------------------------------------------------
+
+
+def test_external_agents_crud_and_ssrf_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from loka_api.extensions import agents as agents_mod
+
+    db_file = tmp_path / "external_agents.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    agents_mod._UPSTREAM_SOURCE_CACHE.clear()
+
+    c = TestClient(create_app())
+
+    # 1. Verify real upstream SKILL.md / AGENT.md and HuggingFace weights metadata in catalog
+    catalog = c.get("/api/v1/agents/github").json()["agents"]
+    by_id = {a["id"]: a for a in catalog}
+
+    assert by_id["steve-jobs"]["runtime_type"] == "github_skill"
+    assert (
+        by_id["steve-jobs"]["upstream_skill_url"]
+        == "https://raw.githubusercontent.com/alchaincyf/steve-jobs-skill/main/SKILL.md"
+    )
+    assert (
+        by_id["elon-musk"]["upstream_skill_url"]
+        == "https://raw.githubusercontent.com/alchaincyf/elon-musk-skill/main/SKILL.md"
+    )
+    assert by_id["elon-musk"]["hf_model_id"] == "mradermacher/Llama3-ElonMusk-v1-GGUF"
+    assert by_id["charlie-munger"]["upstream_skill_url"].endswith("/munger-skill/main/SKILL.md")
+    assert by_id["warren-buffett"]["upstream_skill_url"].endswith("/agent/AGENT.md")
+    assert (
+        by_id["warren-buffett"]["hf_model_id"]
+        == "shivaprasadks/Llama-3.2-3B-Buffett-Reasoning-v1-GGUF"
+    )
+    assert by_id["richard-feynman"]["hf_model_id"] == "prithivMLmods/Feynman-Grpo-Exp-GGUF"
+    assert by_id["paul-graham"]["hf_model_id"] == (
+        "dhruvsangani/Meta-Llma-3.2-3B-Instruct-Paul-Graham-GGUF"
+    )
+    assert by_id["naval-ravikant"]["upstream_skill_url"].endswith("expert-naval/SKILL.md")
+    assert by_id["agency-agents"]["upstream_skill_url"].endswith(
+        "engineering-frontend-developer.md"
+    )
+    assert by_id["albert-einstein"]["runtime_type"] == "hf_weights"
+    assert by_id["albert-einstein"]["hf_model_id"] == "Weyaxi/Einstein-v6.1-Llama3-8B"
+    assert (
+        by_id["albert-einstein"]["hf_url"]
+        == "https://huggingface.co/Weyaxi/Einstein-v6.1-Llama3-8B"
+    )
+    assert by_id["donald-trump"]["hf_model_id"] == "BumBelDumBel/TRUMP"
+
+    # 2. SSRF guard strictly blocks non-allowlisted hosts & non-HTTPS schemes
+    for bad_url in (
+        "http://127.0.0.1:8080/internal",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://evil.example.com/SKILL.md",
+        "http://raw.githubusercontent.com/alchaincyf/steve-jobs-skill/main/SKILL.md",
+    ):
+        bad_resp = c.get("/api/v1/agents/source", params={"url": bad_url})
+        assert bad_resp.status_code == 400
+
+    # 3. Allowlisted upstream SKILL.md and ElizaOS character.json fetch & parse
+    skill_md = (
+        "---\nname: steve-jobs\n---\n# Steve Jobs Product Discipline\n"
+        "Say no to 1,000 good ideas so the one great product ships cleanly."
+    )
+    eliza_json = json.dumps(
+        {
+            "name": "ElizaOracle",
+            "system": "Speak with crisp quantitative rigor.",
+            "bio": ["Autonomous crypto & AI researcher"],
+            "style": {"chat": ["Concise", "Evidence-backed"]},
+        }
+    )
+
+    class FakeSourceResp:
+        def __init__(self, body: str) -> None:
+            self.status_code = 200
+            self.headers: dict[str, str] = {}
+            self.content = body.encode("utf-8")
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class FakeSourceClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeSourceClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> FakeSourceResp:
+            if url.endswith(".json"):
+                return FakeSourceResp(eliza_json)
+            return FakeSourceResp(skill_md)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeSourceClient)
+
+    src_md = c.get(
+        "/api/v1/agents/source",
+        params={
+            "url": "https://raw.githubusercontent.com/alchaincyf/steve-jobs-skill/main/SKILL.md"
+        },
+    )
+    assert src_md.status_code == 200
+    sb = src_md.json()
+    assert sb["ok"] is True
+    assert sb["format"] == "skill_markdown"
+    assert sb["chars"] == len(skill_md)
+    assert "Steve Jobs Product Discipline" in sb["parsed_system_prompt"]
+    assert "---" not in sb["parsed_system_prompt"]
+
+    src_json = c.get(
+        "/api/v1/agents/source",
+        params={"url": "https://raw.githubusercontent.com/elizaOS/eliza/main/character.json"},
+    )
+    assert src_json.status_code == 200
+    assert src_json.json()["format"] == "eliza_character_json"
+    assert "Character Name: ElizaOracle" in src_json.json()["parsed_system_prompt"]
+
+    # 4. Custom external agent CRUD (endpoint, github_skill, hf_model) + secret redaction + SQLite
+    r_ep = c.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "My OpenClaw Daemon",
+            "mode": "endpoint",
+            "endpoint_url": "https://agent.example.test/v1",
+            "endpoint_protocol": "openai_compatible",
+            "secret_key": "sk-top-secret-never-return",
+            "model": "openclaw-pro",
+        },
+    )
+    assert r_ep.status_code == 200
+    ep_agent = r_ep.json()["agent"]
+    assert ep_agent["has_secret"] is True
+    assert "secret_key" not in ep_agent
+    assert "sk-top-secret-never-return" not in json.dumps(ep_agent)
+
+    r_sk = c.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "Custom Munger Skill",
+            "mode": "github_skill",
+            "upstream_skill_url": (
+                "https://raw.githubusercontent.com/alchaincyf/munger-skill/main/SKILL.md"
+            ),
+        },
+    )
+    assert r_sk.status_code == 200
+
+    # SSRF rejected on github_skill registration too
+    r_bad_sk = c.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "Evil Skill",
+            "mode": "github_skill",
+            "upstream_skill_url": "https://evil.example.com/SKILL.md",
+        },
+    )
+    assert r_bad_sk.status_code == 400
+
+    r_hf = c.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "Einstein HF Weights",
+            "mode": "hf_model",
+            "hf_model_id": "Weyaxi/Einstein-v6.1-Llama3-8B",
+        },
+    )
+    assert r_hf.status_code == 200
+
+    # Reload via fresh create_app() to verify SQLite persistence & secret redaction
+    c2 = TestClient(create_app())
+    listed = c2.get("/api/v1/agents/custom", params={"account_id": "me"})
+    assert listed.status_code == 200
+    assert listed.json()["count"] == 3
+    assert "sk-top-secret-never-return" not in json.dumps(listed.json())
+
+    del_resp = c2.delete(f"/api/v1/agents/custom/{ep_agent['agent_id']}")
+    assert del_resp.status_code == 200
+    assert c2.get("/api/v1/agents/custom", params={"account_id": "me"}).json()["count"] == 2
+    assert c2.delete("/api/v1/agents/custom/ext_missing").status_code == 404
+
+
+def test_chat_turn_external_agent_endpoint_and_skill_loading(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from loka_api.extensions import agents as agents_mod
+
+    agents_mod._UPSTREAM_SOURCE_CACHE.clear()
+    captured: list[dict[str, Any]] = []
+
+    authentic_jobs_skill = (
+        "# Authentic Steve Jobs Upstream Skill\n"
+        "Focus means saying no to the hundred other good ideas that exist. "
+        "Start with the customer experience and work backwards to the technology."
+    )
+
+    class MockHTTPResp:
+        def __init__(self, *, json_data: Any = None, raw_text: str = "") -> None:
+            self.status_code = 200
+            self.headers: dict[str, str] = {}
+            self._json = json_data
+            self.content = raw_text.encode("utf-8")
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._json
+
+    class MockAsyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> MockAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> MockHTTPResp:
+            captured.append({"method": "GET", "url": url})
+            return MockHTTPResp(raw_text=authentic_jobs_skill)
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            json: dict[str, Any] | None = None,
+            params: dict[str, str] | None = None,
+        ) -> MockHTTPResp:
+            captured.append({"method": "POST", "url": url, "headers": headers or {}, "json": json})
+            if url.endswith("/message"):
+                return MockHTTPResp(json_data=[{"text": "ElizaOS live daemon reply: ship it."}])
+            if "router.huggingface.co" in url:
+                return MockHTTPResp(
+                    json_data={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": (
+                                        "HF Einstein model: test the boundary condition first."
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                )
+            if "agent.live.test" in url:
+                return MockHTTPResp(
+                    json_data={
+                        "model": "openclaw-daemon-v2",
+                        "choices": [
+                            {"message": {"content": "Live external OpenClaw agent response."}}
+                        ],
+                    }
+                )
+            return MockHTTPResp(
+                json_data={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "Cut three menus and make the voice room start in one click."
+                                )
+                            }
+                        }
+                    ]
+                }
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockAsyncClient)
+
+    # A. Direct forwarding to a registered external OpenAI-compatible agent endpoint
+    reg_ep = client.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "Live OpenClaw Agent",
+            "mode": "endpoint",
+            "endpoint_url": "https://agent.live.test/v1",
+            "endpoint_protocol": "openai_compatible",
+            "secret_key": "ext-secret-123",
+            "model": "openclaw-daemon-v2",
+        },
+    ).json()["agent"]
+
+    turn_ext = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-ext-agent",
+            "account_id": "me",
+            "speaker_key": reg_ep["key"],
+            "speaker_name": "Live OpenClaw Agent",
+            "user_message": "Run the repo audit.",
+        },
+    )
+    assert turn_ext.status_code == 200
+    eb = turn_ext.json()
+    assert eb["ok"] is True
+    assert eb["provider"] == "external_agent"
+    assert eb["model"] == "openclaw-daemon-v2"
+    assert eb["reply_message"]["content"] == "Live external OpenClaw agent response."
+    assert any(
+        c["method"] == "POST"
+        and c["url"] == "https://agent.live.test/v1/chat/completions"
+        and c["headers"].get("Authorization") == "Bearer ext-secret-123"
+        for c in captured
+    )
+
+    # A2. Direct forwarding to an ElizaOS /message external endpoint
+    turn_eliza = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-ext-agent",
+            "account_id": "me",
+            "speaker_name": "Eliza Bot",
+            "user_message": "Status check?",
+            "external_endpoint_url": "https://eliza.live.test/agents/alpha/message",
+            "external_endpoint_protocol": "elizaos",
+        },
+    )
+    assert turn_eliza.status_code == 200
+    assert turn_eliza.json()["provider"] == "external_agent"
+    assert "ElizaOS live daemon reply" in turn_eliza.json()["reply_message"]["content"]
+
+    # B. Built-in Steve Jobs agent auto-fetches upstream SKILL.md as authentic System Prompt
+    turn_skill = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-jobs-skill",
+            "account_id": "me",
+            "speaker_key": "github:titan|steve-jobs",
+            "speaker_name": "Steve Jobs",
+            "topic": "Onboarding simplicity",
+            "user_message": "Should we add 5 configuration tabs on first launch?",
+            "provider": "openai",
+            "api_key": "sk-test-byok",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert turn_skill.status_code == 200
+    sb = turn_skill.json()
+    assert sb["ok"] is True
+    assert (
+        sb["agent_source_url"]
+        == "https://raw.githubusercontent.com/alchaincyf/steve-jobs-skill/main/SKILL.md"
+    )
+    assert sb["agent_source_chars"] == len(authentic_jobs_skill)
+    openai_post = next(
+        c for c in captured if c["method"] == "POST" and "api.openai.com" in c["url"]
+    )
+    sys_msg = openai_post["json"]["messages"][0]["content"]
+    assert "Authentic Steve Jobs Upstream Skill" in sys_msg
+    assert "Start with the customer experience" in sys_msg
+
+    # C. HuggingFace Router provider invokes real HF fine-tuned model ID
+    turn_hf = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-hf-einstein",
+            "account_id": "me",
+            "speaker_key": "github:legend|albert-einstein",
+            "speaker_name": "Albert Einstein",
+            "user_message": "Explain invariance simply.",
+            "provider": "huggingface",
+            "api_key": "hf_test_token",
+        },
+    )
+    assert turn_hf.status_code == 200
+    hb = turn_hf.json()
+    assert hb["provider"] == "huggingface"
+    assert hb["model"] == "Weyaxi/Einstein-v6.1-Llama3-8B"
+    assert "HF Einstein model" in hb["reply_message"]["content"]

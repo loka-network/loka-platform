@@ -1,4 +1,4 @@
-"""Real multi-provider LLM gateway & live system integration probes (zero fake replies)."""
+"""Real multi-provider LLM, HuggingFace, upstream SKILL.md, & external agent gateway."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from .agents import fetch_upstream_agent_source, resolve_builtin_agent
 from .rooms import summarize_world_model
 from .storage import ExtensionStore, utc_now_iso
 
@@ -21,6 +22,8 @@ DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_ANTHROPIC_MODEL = "claude-3-5-sonnet-latest"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_HF_BASE = "https://router.huggingface.co/v1"
+DEFAULT_HF_MODEL = "meta-llama/Llama-3.1-8B-Instruct"
 DEFAULT_OLLAMA_BASE = "http://127.0.0.1:11434"
 DEFAULT_NOSTR_RELAYS = ("wss://relay.damus.io", "wss://nos.lol")
 
@@ -36,6 +39,12 @@ class ChatTurnRequest(BaseModel):
     user_message: str = Field(..., min_length=1)
     user_name: str = "You"
     nostr_event_id: str = ""
+    # Real external agent / upstream skill / HuggingFace weights bindings
+    external_agent_id: str | None = None
+    external_endpoint_url: str | None = None
+    external_endpoint_protocol: str | None = None
+    upstream_skill_url: str | None = None
+    hf_model_id: str | None = None
     # Ephemeral per-request BYOK overrides — held only in memory, never logged or persisted.
     provider: str | None = None
     api_key: str | None = None
@@ -95,6 +104,9 @@ async def get_system_integrations(request: Request) -> dict[str, Any]:
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     gemini_model = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
 
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    hf_model = os.environ.get("HF_MODEL", "").strip() or DEFAULT_HF_MODEL
+
     ollama_ok, ollama_models, ollama_base = await _probe_ollama()
 
     available_models: list[str] = []
@@ -108,6 +120,9 @@ async def get_system_integrations(request: Request) -> dict[str, Any]:
     if gemini_key:
         active_provider = active_provider or "gemini"
         available_models.append(gemini_model)
+    if hf_token:
+        active_provider = active_provider or "huggingface"
+        available_models.append(hf_model)
     if ollama_ok and ollama_models:
         active_provider = active_provider or "ollama"
         available_models.extend(ollama_models)
@@ -158,6 +173,11 @@ async def get_system_integrations(request: Request) -> dict[str, Any]:
                     "configured": bool(gemini_key),
                     "default_model": gemini_model,
                 },
+                "huggingface": {
+                    "configured": bool(hf_token),
+                    "base_url": DEFAULT_HF_BASE,
+                    "default_model": hf_model,
+                },
                 "ollama": {
                     "configured": bool(ollama_ok and ollama_models),
                     "reachable": ollama_ok,
@@ -189,11 +209,15 @@ def _infer_provider_from_key(api_key: str, base_url: str | None) -> str:
         return "anthropic"
     if api_key.startswith("AIza"):
         return "gemini"
+    if api_key.startswith("hf_"):
+        return "huggingface"
     return "openai"
 
 
 async def _resolve_llm_target(
     payload: ChatTurnRequest,
+    *,
+    resolved_hf_model_id: str = "",
 ) -> tuple[str, str, str, str] | None:
     """Resolve ``(provider, api_key, base_url, model)`` or ``None`` if unconfigured."""
     req_provider = (payload.provider or "").strip().lower()
@@ -236,6 +260,18 @@ async def _resolve_llm_target(
             )
             return "gemini", key, "https://generativelanguage.googleapis.com/v1beta", model
 
+        if req_provider in {"huggingface", "hf"}:
+            key = req_key or os.environ.get("HF_TOKEN", "").strip()
+            if not key:
+                return None
+            model = (
+                req_model
+                or resolved_hf_model_id
+                or os.environ.get("HF_MODEL", "").strip()
+                or DEFAULT_HF_MODEL
+            )
+            return "huggingface", key, req_base or DEFAULT_HF_BASE, model
+
         if req_provider == "ollama":
             ok, models, base = await _probe_ollama(req_base or None)
             if not ok:
@@ -264,12 +300,23 @@ async def _resolve_llm_target(
                 "https://generativelanguage.googleapis.com/v1beta",
                 req_model or DEFAULT_GEMINI_MODEL,
             )
+        if inferred == "huggingface":
+            return (
+                "huggingface",
+                req_key,
+                req_base or DEFAULT_HF_BASE,
+                req_model or resolved_hf_model_id or DEFAULT_HF_MODEL,
+            )
         return (
             inferred,
             req_key,
             req_base or DEFAULT_OPENAI_BASE,
             req_model or DEFAULT_OPENAI_MODEL,
         )
+
+    env_hf = os.environ.get("HF_TOKEN", "").strip()
+    if resolved_hf_model_id and env_hf:
+        return "huggingface", env_hf, DEFAULT_HF_BASE, req_model or resolved_hf_model_id
 
     env_openai = os.environ.get("OPENAI_API_KEY", "").strip()
     if env_openai:
@@ -297,6 +344,14 @@ async def _resolve_llm_target(
         )
         return "gemini", env_gemini, "https://generativelanguage.googleapis.com/v1beta", model
 
+    if env_hf:
+        return (
+            "huggingface",
+            env_hf,
+            DEFAULT_HF_BASE,
+            req_model or os.environ.get("HF_MODEL", "").strip() or DEFAULT_HF_MODEL,
+        )
+
     ollama_ok, ollama_models, ollama_base = await _probe_ollama(req_base or None)
     if ollama_ok and (req_model or ollama_models):
         return "ollama", "", ollama_base, req_model or ollama_models[0]
@@ -309,16 +364,27 @@ def _build_system_prompt(
     payload: ChatTurnRequest,
     room: dict[str, Any] | None,
     training_entries: list[dict[str, Any]],
+    upstream_skill_prompt: str = "",
+    upstream_skill_url: str = "",
 ) -> str:
     topic = payload.topic.strip() or (str(room["topic"]) if room else "Live Peer Discussion")
-    lines: list[str] = [
-        f"You are {payload.speaker_name}"
-        + (f" ({payload.speaker_role})" if payload.speaker_role.strip() else "")
-        + " participating in a live Loka peer discussion room.",
-        f"Room topic: {topic}",
-    ]
-    if payload.speaker_bio.strip():
-        lines.append(f"Background & expertise: {payload.speaker_bio.strip()}")
+    lines: list[str] = []
+
+    if upstream_skill_prompt.strip():
+        lines.append(
+            f"[AUTHENTIC UPSTREAM AGENT SPECIFICATION LOADED FROM {upstream_skill_url}]\n\n"
+            f"{upstream_skill_prompt.strip()}"
+        )
+        lines.append(f"Current live Loka peer room topic: {topic}")
+    else:
+        lines.append(
+            f"You are {payload.speaker_name}"
+            + (f" ({payload.speaker_role})" if payload.speaker_role.strip() else "")
+            + " participating in a live Loka peer discussion room."
+        )
+        lines.append(f"Room topic: {topic}")
+        if payload.speaker_bio.strip():
+            lines.append(f"Background & expertise: {payload.speaker_bio.strip()}")
 
     if room is not None:
         summary = summarize_world_model(room["world_model"], room["world_manifest_hash"])
@@ -346,6 +412,108 @@ def _build_system_prompt(
     return "\n\n".join(lines)
 
 
+async def _call_external_agent_endpoint(
+    *,
+    endpoint_url: str,
+    protocol: str,
+    auth_header_name: str,
+    secret_key: str,
+    model: str,
+    payload: ChatTurnRequest,
+    history: list[dict[str, Any]],
+    system_prompt: str,
+) -> tuple[str, str]:
+    """Forward a turn directly to a live external running agent HTTP endpoint."""
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if secret_key:
+        if auth_header_name.lower() == "authorization" and not secret_key.lower().startswith(
+            ("bearer ", "basic ", "token ")
+        ):
+            headers[auth_header_name] = f"Bearer {secret_key}"
+        else:
+            headers[auth_header_name] = secret_key
+
+    proto = protocol.strip().lower()
+    url_clean = endpoint_url.strip().rstrip("/")
+    is_eliza = proto == "elizaos" or url_clean.endswith("/message")
+
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        if is_eliza:
+            resp = await client.post(
+                url_clean,
+                headers=headers,
+                json={
+                    "text": payload.user_message.strip(),
+                    "userId": payload.account_id.strip() or "me",
+                    "userName": payload.user_name.strip() or "You",
+                    "roomId": payload.room_id,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, list):
+                texts = [
+                    str(item.get("text") or item.get("content") or "").strip()
+                    for item in data
+                    if isinstance(item, dict)
+                ]
+                reply = "\n".join(t for t in texts if t).strip()
+            elif isinstance(data, dict):
+                reply = str(
+                    data.get("text") or data.get("message") or data.get("content") or ""
+                ).strip()
+            else:
+                reply = str(data).strip()
+            if not reply:
+                raise ValueError("Empty reply from ElizaOS external agent endpoint")
+            return reply, model or "elizaos-agent"
+
+        # OpenAI-compatible / OpenClaw / A2A chat completions endpoint
+        target_url = (
+            url_clean
+            if url_clean.endswith("/chat/completions")
+            else f"{url_clean}/chat/completions"
+        )
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        for msg in history:
+            role_raw = str(msg.get("role", "user")).lower()
+            chat_role = "assistant" if role_raw in {"assistant", "twin", "agent"} else "user"
+            messages.append({"role": chat_role, "content": str(msg.get("content", ""))})
+        messages.append({"role": "user", "content": payload.user_message.strip()})
+
+        req_model = model or payload.speaker_name.strip() or "external-agent"
+        resp = await client.post(
+            target_url,
+            headers=headers,
+            json={"model": req_model, "messages": messages},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        reply = ""
+        if isinstance(data, dict):
+            choices = data.get("choices")
+            if isinstance(choices, list) and choices:
+                first = choices[0]
+                if isinstance(first, dict):
+                    msg_obj = first.get("message")
+                    if isinstance(msg_obj, dict):
+                        reply = str(msg_obj.get("content") or "").strip()
+                    elif isinstance(first.get("text"), str):
+                        reply = str(first["text"]).strip()
+            if not reply:
+                for key in ("reply", "content", "text", "output"):
+                    val = data.get(key)
+                    if isinstance(val, str) and val.strip():
+                        reply = val.strip()
+                        break
+            returned_model = str(data.get("model") or req_model)
+        else:
+            returned_model = req_model
+        if not reply:
+            raise ValueError("Empty reply from external agent endpoint")
+        return reply, returned_model
+
+
 async def _call_live_llm(
     *,
     provider: str,
@@ -356,7 +524,7 @@ async def _call_live_llm(
     history: list[dict[str, Any]],
     user_message: str,
 ) -> str:
-    """Invoke the configured real LLM endpoint via httpx.AsyncClient."""
+    """Invoke the configured real LLM or HuggingFace Router endpoint via httpx.AsyncClient."""
     messages: list[dict[str, str]] = []
     for msg in history:
         role_raw = str(msg.get("role", "user")).lower()
@@ -365,7 +533,7 @@ async def _call_live_llm(
     messages.append({"role": "user", "content": user_message})
 
     async with httpx.AsyncClient(timeout=45.0) as client:
-        if provider in {"openai", "openai_compatible"}:
+        if provider in {"openai", "openai_compatible", "huggingface"}:
             resp = await client.post(
                 f"{base_url}/chat/completions",
                 headers={
@@ -383,7 +551,7 @@ async def _call_live_llm(
             choices = data.get("choices") or []
             content = str(choices[0]["message"]["content"]).strip()
             if not content:
-                raise ValueError("Empty content returned by OpenAI-compatible provider")
+                raise ValueError(f"Empty content returned by {provider} provider")
             return content
 
         if provider == "anthropic":
@@ -461,67 +629,14 @@ async def _call_live_llm(
     raise ValueError(f"Unsupported LLM provider: {provider}")
 
 
-@router.post("/api/v1/chat/turn", response_model=None)
-async def chat_turn(payload: ChatTurnRequest, request: Request) -> dict[str, Any] | JSONResponse:
-    """Execute one real LLM turn grounded in SQLite room history, W(q,t), and twin training."""
-    target = await _resolve_llm_target(payload)
-    if target is None:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "ok": False,
-                "code": "LLM_NOT_CONFIGURED",
-                "detail": (
-                    "No live LLM provider configured. "
-                    "Add an API key in Models & API or start local Ollama."
-                ),
-            },
-        )
-
-    provider, api_key, base_url, model = target
-    store = _get_store(request)
-    room = store.get_voice_room(payload.room_id)
-    history = store.list_room_messages(payload.room_id, limit=12)
-    _, _, _, training_entries = store.list_twin_training_entries(
-        user_id=payload.account_id.strip() or "me",
-        limit=10,
-    )
-
-    system_prompt = _build_system_prompt(
-        payload=payload,
-        room=room,
-        training_entries=training_entries,
-    )
-
-    started = time.perf_counter()
-    try:
-        reply_text = await _call_live_llm(
-            provider=provider,
-            api_key=api_key,
-            base_url=base_url,
-            model=model,
-            system_prompt=system_prompt,
-            history=history,
-            user_message=payload.user_message.strip(),
-        )
-    except Exception as exc:
-        # Never leak api_key or fabricate a canned reply on upstream failure.
-        safe_detail = str(exc)
-        if api_key:
-            safe_detail = safe_detail.replace(api_key, "[REDACTED]")
-        return JSONResponse(
-            status_code=502,
-            content={
-                "ok": False,
-                "code": "LLM_UPSTREAM_ERROR",
-                "provider": provider,
-                "model": model,
-                "detail": f"Upstream LLM request failed: {safe_detail}",
-            },
-        )
-
-    latency_ms = int((time.perf_counter() - started) * 1000)
-
+def _persist_turn_messages(
+    *,
+    store: ExtensionStore,
+    payload: ChatTurnRequest,
+    reply_text: str,
+    provider: str,
+    model: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     user_msg = store.add_room_message(
         {
             "message_id": f"msg_{uuid.uuid4().hex[:12]}",
@@ -550,8 +665,200 @@ async def chat_turn(payload: ChatTurnRequest, request: Request) -> dict[str, Any
             "created_at": utc_now_iso(),
         }
     )
+    return user_msg, reply_msg
 
-    return {
+
+@router.post("/api/v1/chat/turn", response_model=None)
+async def chat_turn(payload: ChatTurnRequest, request: Request) -> dict[str, Any] | JSONResponse:
+    """Execute one real agent/LLM turn: external endpoint, live upstream SKILL.md, or live LLM."""
+    store = _get_store(request)
+    room = store.get_voice_room(payload.room_id)
+    history = store.list_room_messages(payload.room_id, limit=12)
+    _, _, _, training_entries = store.list_twin_training_entries(
+        user_id=payload.account_id.strip() or "me",
+        limit=10,
+    )
+
+    # Check if this speaker corresponds to a user-registered custom external agent in SQLite
+    custom_agent: dict[str, Any] | None = None
+    lookup_id = (payload.external_agent_id or "").strip()
+    if not lookup_id and payload.speaker_key.strip().startswith("custom:"):
+        lookup_id = payload.speaker_key.strip()
+    if lookup_id:
+        custom_agent = store.get_external_agent(lookup_id, include_secret=True)
+
+    # 1. Direct forwarding to a live external running agent HTTP endpoint (OpenClaw/ElizaOS/OpenAI)
+    endpoint_url = (payload.external_endpoint_url or "").strip() or (
+        str(custom_agent["endpoint_url"])
+        if custom_agent is not None and custom_agent.get("mode") == "endpoint"
+        else ""
+    )
+    if endpoint_url:
+        protocol = (
+            (payload.external_endpoint_protocol or "").strip()
+            or (str(custom_agent["endpoint_protocol"]) if custom_agent else "openai_compatible")
+        )
+        auth_header = (
+            str(custom_agent["auth_header_name"])
+            if custom_agent and custom_agent.get("auth_header_name")
+            else "Authorization"
+        )
+        secret_key = (payload.api_key or "").strip() or (
+            str(custom_agent.get("secret_key", "")) if custom_agent else ""
+        )
+        ext_model = (payload.model or "").strip() or (
+            str(custom_agent.get("model", "")) if custom_agent else ""
+        )
+        system_prompt = _build_system_prompt(
+            payload=payload,
+            room=room,
+            training_entries=training_entries,
+        )
+        started = time.perf_counter()
+        try:
+            reply_text, used_model = await _call_external_agent_endpoint(
+                endpoint_url=endpoint_url,
+                protocol=protocol,
+                auth_header_name=auth_header,
+                secret_key=secret_key,
+                model=ext_model,
+                payload=payload,
+                history=history,
+                system_prompt=system_prompt,
+            )
+        except Exception as exc:
+            safe_detail = str(exc)
+            if secret_key:
+                safe_detail = safe_detail.replace(secret_key, "[REDACTED]")
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "ok": False,
+                    "code": "EXTERNAL_AGENT_ERROR",
+                    "provider": "external_agent",
+                    "detail": f"External agent endpoint request failed: {safe_detail}",
+                },
+            )
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        user_msg, reply_msg = _persist_turn_messages(
+            store=store,
+            payload=payload,
+            reply_text=reply_text,
+            provider="external_agent",
+            model=used_model,
+        )
+        return {
+            "ok": True,
+            "user_message": user_msg,
+            "reply_message": reply_msg,
+            "provider": "external_agent",
+            "model": used_model,
+            "external_endpoint_url": endpoint_url,
+            "latency_ms": latency_ms,
+        }
+
+    # 2. Resolve authentic upstream SKILL.md / AGENT.md / HF weights bound to this speaker
+    builtin_spec = resolve_builtin_agent(
+        speaker_key=payload.speaker_key,
+        speaker_name=payload.speaker_name if payload.speaker_key.startswith("github:") else "",
+    )
+    resolved_skill_url = (
+        (payload.upstream_skill_url or "").strip()
+        or (
+            str(custom_agent["upstream_skill_url"])
+            if custom_agent is not None and custom_agent.get("mode") == "github_skill"
+            else ""
+        )
+        or (builtin_spec.upstream_skill_url if builtin_spec is not None else "")
+    )
+    resolved_hf_model_id = (
+        (payload.hf_model_id or "").strip()
+        or (
+            str(custom_agent["hf_model_id"])
+            if custom_agent is not None and custom_agent.get("mode") == "hf_model"
+            else ""
+        )
+        or (builtin_spec.hf_model_id if builtin_spec is not None else "")
+    )
+
+    target = await _resolve_llm_target(
+        payload,
+        resolved_hf_model_id=resolved_hf_model_id,
+    )
+    if target is None:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "code": "LLM_NOT_CONFIGURED",
+                "detail": (
+                    "No live LLM provider configured. "
+                    "Add an API key in Models & API or start local Ollama."
+                ),
+            },
+        )
+
+    provider, api_key, base_url, model = target
+
+    # Fetch real upstream SKILL.md / AGENT.md / character.json content as System Prompt
+    upstream_skill_prompt = ""
+    agent_source_url = ""
+    agent_source_chars = 0
+    agent_source_format = ""
+    if resolved_skill_url:
+        try:
+            source_doc = await fetch_upstream_agent_source(resolved_skill_url)
+            upstream_skill_prompt = str(source_doc["parsed_system_prompt"])
+            agent_source_url = str(source_doc["url"])
+            agent_source_chars = int(source_doc["chars"])
+            agent_source_format = str(source_doc["format"])
+        except Exception:
+            upstream_skill_prompt = ""
+
+    system_prompt = _build_system_prompt(
+        payload=payload,
+        room=room,
+        training_entries=training_entries,
+        upstream_skill_prompt=upstream_skill_prompt,
+        upstream_skill_url=agent_source_url,
+    )
+
+    started = time.perf_counter()
+    try:
+        reply_text = await _call_live_llm(
+            provider=provider,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            system_prompt=system_prompt,
+            history=history,
+            user_message=payload.user_message.strip(),
+        )
+    except Exception as exc:
+        safe_detail = str(exc)
+        if api_key:
+            safe_detail = safe_detail.replace(api_key, "[REDACTED]")
+        return JSONResponse(
+            status_code=502,
+            content={
+                "ok": False,
+                "code": "LLM_UPSTREAM_ERROR",
+                "provider": provider,
+                "model": model,
+                "detail": f"Upstream LLM request failed: {safe_detail}",
+            },
+        )
+
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    user_msg, reply_msg = _persist_turn_messages(
+        store=store,
+        payload=payload,
+        reply_text=reply_text,
+        provider=provider,
+        model=model,
+    )
+
+    response: dict[str, Any] = {
         "ok": True,
         "user_message": user_msg,
         "reply_message": reply_msg,
@@ -559,3 +866,8 @@ async def chat_turn(payload: ChatTurnRequest, request: Request) -> dict[str, Any
         "model": model,
         "latency_ms": latency_ms,
     }
+    if agent_source_url:
+        response["agent_source_url"] = agent_source_url
+        response["agent_source_chars"] = agent_source_chars
+        response["agent_source_format"] = agent_source_format
+    return response
