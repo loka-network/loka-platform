@@ -1687,6 +1687,9 @@ def create_app(world: World | None = None) -> FastAPI:
         except CompileError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    from .extensions import register_extensions
+
+    register_extensions(app)
     return app
 
 
