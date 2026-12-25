@@ -1187,3 +1187,93 @@ def test_twin_training_ingest_dedupe_ordering_and_sqlite_persistence(
     assert g_body["twin_conclusions"] == 2
     assert len(g_body["entries"]) == 2
     assert g_body["entries"][0]["room_id"] == "room-eval-02"
+
+
+# ---------------------------------------------------------------------------
+# 8. GitHub celebrity persona & flagship open-source AI agents aggregator
+# ---------------------------------------------------------------------------
+
+
+def test_github_agents_aggregator(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.error
+    import urllib.request
+
+    # 1. Full snapshot return & schema contract
+    all_resp = client.get("/api/v1/agents/github")
+    assert all_resp.status_code == 200
+    body = all_resp.json()
+    assert body["ok"] is True
+    assert body["total"] == 31
+    assert body["count"] == 31
+    assert body["counts_by_category"] == {
+        "legend": 6,
+        "titan": 10,
+        "github_agent": 15,
+    }
+
+    required_fields = (
+        "key",
+        "id",
+        "name",
+        "short",
+        "category",
+        "role",
+        "org",
+        "domain",
+        "bio",
+        "avatar_url",
+        "github_repo",
+        "github_url",
+        "stars",
+        "stars_display",
+        "tags",
+    )
+    for agent in body["agents"]:
+        for field in required_fields:
+            assert field in agent
+        assert agent["github_url"] == f"https://github.com/{agent['github_repo']}"
+        assert agent["stars_display"].endswith("★")
+        assert isinstance(agent["tags"], list) and len(agent["tags"]) >= 1
+
+    # 2. Category filtering
+    for cat, expected in (("legend", 6), ("titan", 10), ("github_agent", 15)):
+        r_cat = client.get("/api/v1/agents/github", params={"category": cat})
+        assert r_cat.status_code == 200
+        c_body = r_cat.json()
+        assert c_body["count"] == expected
+        assert all(item["category"] == cat for item in c_body["agents"])
+
+    # 3. Keyword search: buffett, openclaw, einstein
+    r_buffett = client.get("/api/v1/agents/github", params={"q": "buffett"})
+    assert r_buffett.status_code == 200
+    buffett_ids = {item["id"] for item in r_buffett.json()["agents"]}
+    assert "warren-buffett" in buffett_ids
+    assert "ai-hedge-fund" in buffett_ids
+
+    r_openclaw = client.get("/api/v1/agents/github", params={"q": "openclaw"})
+    assert r_openclaw.status_code == 200
+    oc_agents = r_openclaw.json()["agents"]
+    assert len(oc_agents) == 1
+    assert oc_agents[0]["github_repo"] == "openclaw/openclaw"
+    assert oc_agents[0]["stars"] == 396_779
+
+    r_einstein = client.get("/api/v1/agents/github", params={"q": "einstein"})
+    assert r_einstein.status_code == 200
+    ein_agents = r_einstein.json()["agents"]
+    assert len(ein_agents) == 1
+    assert ein_agents[0]["category"] == "legend"
+    assert ein_agents[0]["github_repo"] == "kisszpy/Einstein"
+
+    # 4. refresh=true gracefully falls back to snapshot on GitHub network failure (never 500)
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _boom)
+    r_refresh = client.get("/api/v1/agents/github", params={"refresh": "true", "q": "openclaw"})
+    assert r_refresh.status_code == 200
+    assert r_refresh.json()["ok"] is True
+    assert r_refresh.json()["refreshed"] is False
+    assert r_refresh.json()["agents"][0]["stars"] == 396_779

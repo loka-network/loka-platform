@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from .agents import router as agents_router
 from .auth import router as auth_router
 from .calls import CallBroker
 from .calls import router as calls_router
@@ -55,6 +56,7 @@ def register_extensions(app: FastAPI) -> None:
     app.include_router(auth_router)
     app.include_router(invites_router)
     app.include_router(training_router)
+    app.include_router(agents_router)
 
     corpus_dir = Path(
         os.environ.get(
@@ -71,6 +73,7 @@ __all__ = [
     "CallBroker",
     "DEFAULT_CORS_ORIGINS",
     "ExtensionStore",
+    "agents_router",
     "auth_router",
     "calls_router",
     "invites_router",
