@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import re
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -13,7 +14,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from ..ontology_compile import compile_wqt_from_ontology
 from .storage import ExtensionStore, utc_now_iso
@@ -23,15 +24,36 @@ router = APIRouter(prefix="/api/v1/rooms", tags=["rooms"])
 ROOM_HEARTBEAT_INTERVAL_SECONDS = 15.0
 
 
+def _safe_enqueue(
+    queue: asyncio.Queue[tuple[str, dict[str, Any]]],
+    item: tuple[str, dict[str, Any]],
+) -> None:
+    if queue.full():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+    try:
+        queue.put_nowait(item)
+    except asyncio.QueueFull:
+        pass
+
+
 class RoomEventBroker:
-    """In-process pub/sub SSE fan-out broker keyed by ``room_id``."""
+    """Thread-safe and event-loop-safe pub/sub SSE fan-out broker keyed by ``room_id``."""
 
     def __init__(self) -> None:
-        self._subscribers: dict[str, set[asyncio.Queue[tuple[str, dict[str, Any]]]]] = {}
+        self._lock = threading.Lock()
+        self._subscribers: dict[
+            str,
+            set[tuple[asyncio.AbstractEventLoop, asyncio.Queue[tuple[str, dict[str, Any]]]]],
+        ] = {}
 
     def subscribe(self, room_id: str) -> asyncio.Queue[tuple[str, dict[str, Any]]]:
+        loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=256)
-        self._subscribers.setdefault(room_id, set()).add(queue)
+        with self._lock:
+            self._subscribers.setdefault(room_id, set()).add((loop, queue))
         return queue
 
     def unsubscribe(
@@ -39,32 +61,34 @@ class RoomEventBroker:
         room_id: str,
         queue: asyncio.Queue[tuple[str, dict[str, Any]]],
     ) -> None:
-        bucket = self._subscribers.get(room_id)
-        if bucket is None:
-            return
-        bucket.discard(queue)
-        if not bucket:
-            self._subscribers.pop(room_id, None)
+        with self._lock:
+            bucket = self._subscribers.get(room_id)
+            if bucket is None:
+                return
+            to_remove = [entry for entry in bucket if entry[1] is queue]
+            for entry in to_remove:
+                bucket.discard(entry)
+            if not bucket:
+                self._subscribers.pop(room_id, None)
 
     def publish(self, room_id: str, event_name: str, payload: dict[str, Any]) -> int:
-        """Broadcast ``(event_name, payload)`` to all live SSE subscribers of ``room_id``."""
-        bucket = list(self._subscribers.get(room_id, ()))
+        """Broadcast ``(event_name, payload)`` safely across threads and event loops."""
+        with self._lock:
+            bucket = list(self._subscribers.get(room_id, ()))
         delivered = 0
-        for queue in bucket:
-            if queue.full():
-                try:
-                    queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
+        for loop, queue in bucket:
+            if loop.is_closed():
+                continue
             try:
-                queue.put_nowait((event_name, payload))
+                loop.call_soon_threadsafe(_safe_enqueue, queue, (event_name, payload))
                 delivered += 1
-            except asyncio.QueueFull:
-                pass
+            except RuntimeError:
+                continue
         return delivered
 
     def subscriber_count(self, room_id: str) -> int:
-        return len(self._subscribers.get(room_id, ()))
+        with self._lock:
+            return len(self._subscribers.get(room_id, ()))
 
 
 def get_room_broker(request: Request) -> RoomEventBroker:
@@ -80,11 +104,43 @@ def _format_room_sse(event_name: str, data: dict[str, Any]) -> str:
 
 
 class RoomMessageIn(BaseModel):
-    speaker_name: str = Field(..., min_length=1)
-    speaker_role: str = "human"
-    text: str = Field(..., min_length=1)
+    speaker_name: str | None = None
+    sender_name: str | None = None
+    text: str | None = None
+    content: str | None = None
+    speaker_role: str | None = None
+    role: str | None = None
+    sender_role: str | None = None
     participant_id: str | None = None
-    nostr_event_id: str | None = None
+    sender_key: str | None = None
+    provider: str = ""
+    model: str = ""
+    nostr_event_id: str = ""
+
+    @model_validator(mode="after")
+    def validate_required_aliases(self) -> RoomMessageIn:
+        if not self.resolved_speaker_name():
+            raise ValueError("speaker_name or sender_name is required")
+        if not self.resolved_content():
+            raise ValueError("text or content is required")
+        return self
+
+    def resolved_speaker_name(self) -> str:
+        return (self.speaker_name or self.sender_name or "").strip()
+
+    def resolved_content(self) -> str:
+        return (self.text or self.content or "").strip()
+
+    def resolved_role(self) -> str:
+        raw = (self.role or self.speaker_role or self.sender_role or "human").strip()
+        return raw or "human"
+
+    def resolved_sender_key(self) -> str:
+        return (
+            (self.sender_key or "").strip()
+            or (self.participant_id or "").strip()
+            or self.resolved_speaker_name()
+        )
 
 
 class RoomParticipantIn(BaseModel):
@@ -331,22 +387,17 @@ async def post_room_message(
     if room is None:
         raise HTTPException(status_code=404, detail=f"room '{room_id}' not found")
 
-    sender_key = (
-        payload.participant_id.strip()
-        if payload.participant_id and payload.participant_id.strip()
-        else payload.speaker_name.strip()
-    )
     saved = store.add_room_message(
         {
             "message_id": f"msg_{uuid.uuid4().hex[:12]}",
             "room_id": room_id,
-            "sender_key": sender_key,
-            "sender_name": payload.speaker_name.strip(),
-            "role": payload.speaker_role.strip() or "human",
-            "content": payload.text.strip(),
-            "provider": "",
-            "model": "",
-            "nostr_event_id": (payload.nostr_event_id or "").strip(),
+            "sender_key": payload.resolved_sender_key(),
+            "sender_name": payload.resolved_speaker_name(),
+            "role": payload.resolved_role(),
+            "content": payload.resolved_content(),
+            "provider": payload.provider.strip(),
+            "model": payload.model.strip(),
+            "nostr_event_id": payload.nostr_event_id.strip(),
             "created_at": utc_now_iso(),
         }
     )
@@ -362,6 +413,10 @@ async def post_room_message(
 @router.get("/{room_id}/stream")
 async def stream_room_events(room_id: str, request: Request) -> StreamingResponse:
     """Server-Sent Events stream delivering real-time ``room.message`` broadcasts."""
+    store = _get_store(request)
+    if store.get_voice_room(room_id) is None:
+        raise HTTPException(status_code=404, detail="Room not found")
+
     broker = get_room_broker(request)
     queue = broker.subscribe(room_id)
 

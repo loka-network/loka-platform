@@ -2539,3 +2539,184 @@ def test_voice_stt_and_realtime_session_honest_503_and_mocked_live_proxy(
     integ1 = client.get("/api/v1/system/integrations").json()
     assert integ1["stt_ready"] is True
     assert integ1["realtime_voice_ready"] is True
+
+    # 5. P2 hardening: OPENAI_BASE_URL respected, .m4a MIME inferred, >25MB rejected with 413
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.test/v1")
+    stt_m4a = client.post(
+        "/api/v1/voice/stt",
+        headers={"X-OpenAI-API-Key": "sk-byok-whisper-key"},
+        files={"file": ("memo.m4a", b"m4a-bytes", "text/plain")},
+    )
+    assert stt_m4a.status_code == 200
+    assert captured_calls[-1]["url"] == "https://proxy.example.test/v1/audio/transcriptions"
+    assert captured_calls[-1]["files"]["file"][2] == "audio/m4a"
+
+    rt_proxy = client.post(
+        "/api/v1/voice/realtime-session",
+        json={"api_key": "sk-byok-realtime-key"},
+    )
+    assert rt_proxy.status_code == 200
+    assert captured_calls[-1]["url"] == "https://proxy.example.test/v1/realtime/sessions"
+
+    oversize = client.post(
+        "/api/v1/voice/stt",
+        headers={
+            "X-OpenAI-API-Key": "sk-byok-whisper-key",
+            "Content-Length": str(26 * 1024 * 1024),
+        },
+        content=b"",
+    )
+    assert oversize.status_code == 413
+
+
+def test_audit_p0_p1_fixes_schema_aliases_stream_404_skill_resolver_and_legends(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from loka_api.extensions import agents as agents_mod
+
+    # 1. [P1-4] GET /api/v1/rooms/nonexistent/stream returns 404
+    missing_stream = client.get("/api/v1/rooms/nonexistent/stream")
+    assert missing_stream.status_code == 404
+
+    # 2. [P0-3] POST /api/v1/rooms/{id}/messages accepts BOTH {speaker_name, text}
+    #    AND {sender_name, content, role, sender_key}
+    room_id = client.post(
+        "/api/v1/rooms",
+        json={"account_id": "me", "topic": "Schema dual compatibility", "twin_name": "Nora"},
+    ).json()["room"]["room_id"]
+
+    r_legacy = client.post(
+        f"/api/v1/rooms/{room_id}/messages",
+        json={"speaker_name": "Alice", "speaker_role": "human", "text": "Hello from convention A"},
+    )
+    assert r_legacy.status_code == 200
+    m_a = r_legacy.json()["message"]
+    assert m_a["id"] == m_a["message_id"]
+    assert m_a["sender_name"] == "Alice"
+    assert m_a["content"] == "Hello from convention A"
+
+    r_canonical = client.post(
+        f"/api/v1/rooms/{room_id}/messages",
+        json={
+            "sender_name": "Bob",
+            "sender_key": "usr_bob",
+            "role": "user",
+            "content": "Hello from convention B",
+            "nostr_event_id": "evt_bob",
+        },
+    )
+    assert r_canonical.status_code == 200
+    m_b = r_canonical.json()["message"]
+    assert m_b["id"] == m_b["message_id"]
+    assert m_b["sender_key"] == "usr_bob"
+    assert m_b["sender_name"] == "Bob"
+    assert m_b["role"] == "user"
+    assert m_b["content"] == "Hello from convention B"
+    assert m_b["nostr_event_id"] == "evt_bob"
+
+    # Missing both speaker/sender or text/content -> 422
+    r_bad = client.post(f"/api/v1/rooms/{room_id}/messages", json={"role": "user"})
+    assert r_bad.status_code == 422
+
+    # 3. [P1-2] resolve_builtin_agent matches legend:feynman, karpathy, titan:jobs, etc.
+    feynman = agents_mod.resolve_builtin_agent("legend:feynman")
+    assert feynman is not None
+    assert feynman.id == "richard-feynman"
+    assert feynman.upstream_skill_url.endswith("expert-feynman/SKILL.md")
+
+    karpathy = agents_mod.resolve_builtin_agent("karpathy")
+    assert karpathy is not None
+    assert karpathy.id == "andrej-karpathy"
+    assert karpathy.upstream_skill_url.endswith("karpathy-skill/master/SKILL.md")
+
+    jobs = agents_mod.resolve_builtin_agent("titan:jobs")
+    assert jobs is not None and jobs.id == "steve-jobs"
+
+    # 4. [P0-4] persist_user_message=False skips duplicate user message persistence & returns IDs
+    agents_mod._UPSTREAM_SOURCE_CACHE.clear()
+
+    class MockTurnResp:
+        def __init__(self, *, text_body: str = "", json_body: Any = None) -> None:
+            self.status_code = 200
+            self.headers: dict[str, str] = {}
+            self.content = text_body.encode("utf-8")
+            self._json = json_body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._json
+
+    class MockTurnClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> MockTurnClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> MockTurnResp:
+            return MockTurnResp(text_body="# Feynman Skill\nExplain it without jargon.")
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            json: dict[str, Any] | None = None,
+            params: dict[str, str] | None = None,
+        ) -> MockTurnResp:
+            return MockTurnResp(
+                json_body={"choices": [{"message": {"content": "Check the first principles."}}]}
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockTurnClient)
+
+    before_count = len(client.get(f"/api/v1/rooms/{room_id}").json()["messages"])
+    relay_turn = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": room_id,
+            "account_id": "me",
+            "speaker_key": "legend:feynman",
+            "speaker_name": "Richard Feynman",
+            "user_message": "[Internal Relay Prompt] Respond to the previous agent.",
+            "persist_user_message": False,
+            "provider": "openai",
+            "api_key": "sk-relay-byok",
+        },
+    )
+    assert relay_turn.status_code == 200
+    rb = relay_turn.json()
+    assert rb["user_message"] is None
+    assert rb["user_message_id"] is None
+    assert rb["assistant_message_id"] == rb["reply_message"]["message_id"]
+    assert rb["message_id"] == rb["assistant_message_id"]
+    assert rb["agent_source_url"].endswith("expert-feynman/SKILL.md")
+
+    after_msgs = client.get(f"/api/v1/rooms/{room_id}").json()["messages"]
+    assert len(after_msgs) == before_count + 1
+    assert after_msgs[-1]["role"] == "assistant"
+    assert after_msgs[-1]["content"] == "Check the first principles."
+
+    # 5. [P1-1] /legends static mount returns HTTP 200
+    default_legends = Path(
+        "/Users/apple/.gemini/antigravity/scratch/lokachat-frontend/public/legends"
+    )
+    if (default_legends / "karpathy.jpg").is_file():
+        leg_resp = client.get("/legends/karpathy.jpg")
+        assert leg_resp.status_code == 200
+    else:
+        fake_legends = tmp_path / "legends"
+        fake_legends.mkdir()
+        (fake_legends / "karpathy.jpg").write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
+        monkeypatch.setenv("LOKA_LEGENDS_DIR", str(fake_legends))
+        c_leg = TestClient(create_app())
+        leg_resp = c_leg.get("/legends/karpathy.jpg")
+        assert leg_resp.status_code == 200
+        assert leg_resp.content.startswith(b"\xff\xd8\xff")

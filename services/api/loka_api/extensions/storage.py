@@ -943,8 +943,10 @@ class ExtensionStore:
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
+        message_id = str(row["message_id"])
         return {
-            "message_id": str(row["message_id"]),
+            "id": message_id,
+            "message_id": message_id,
             "room_id": str(row["room_id"]),
             "seq": int(row["seq"]),
             "sender_key": str(row["sender_key"]),

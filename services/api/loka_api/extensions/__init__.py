@@ -101,6 +101,15 @@ def register_extensions(app: FastAPI) -> None:
     if portraits_dir.is_dir():
         app.mount("/portraits", StaticFiles(directory=str(portraits_dir)), name="portraits")
 
+    legends_dir = Path(
+        os.environ.get(
+            "LOKA_LEGENDS_DIR",
+            "/Users/apple/.gemini/antigravity/scratch/lokachat-frontend/public/legends",
+        )
+    )
+    if legends_dir.is_dir():
+        app.mount("/legends", StaticFiles(directory=str(legends_dir)), name="legends")
+
 
 __all__ = [
     "CallBroker",

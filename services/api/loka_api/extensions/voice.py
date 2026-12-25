@@ -16,10 +16,32 @@ router = APIRouter(prefix="/api/v1/voice", tags=["voice"])
 
 DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
 DEFAULT_OPENAI_TTS_MODEL = "tts-1"
-DEFAULT_STT_API_URL = "https://api.openai.com/v1/audio/transcriptions"
-DEFAULT_REALTIME_API_URL = "https://api.openai.com/v1/realtime/sessions"
 DEFAULT_REALTIME_MODEL = "gpt-4o-realtime-preview-2024-12-17"
 DEFAULT_ELEVENLABS_VOICE = "21m00Tcm4TlvDq8ikWAM"  # Rachel
+MAX_STT_UPLOAD_BYTES = 25 * 1024 * 1024
+
+_AUDIO_EXT_MIME: dict[str, str] = {
+    ".m4a": "audio/m4a",
+    ".mp3": "audio/mpeg",
+    ".webm": "audio/webm",
+    ".wav": "audio/wav",
+    ".ogg": "audio/ogg",
+}
+
+
+def _openai_base_url() -> str:
+    return (os.environ.get("OPENAI_BASE_URL", "").strip() or DEFAULT_OPENAI_BASE).rstrip("/")
+
+
+def _infer_audio_mime(filename: str, part_mime: str) -> str:
+    clean_mime = part_mime.strip().lower()
+    if clean_mime and clean_mime != "text/plain":
+        return clean_mime
+    lower_name = filename.strip().lower()
+    for ext, mime in _AUDIO_EXT_MIME.items():
+        if lower_name.endswith(ext):
+            return mime
+    return "application/octet-stream"
 
 
 class TTSRequest(BaseModel):
@@ -50,7 +72,15 @@ def _parse_multipart_audio(
             status_code=400,
             detail="Content-Type must be multipart/form-data with an audio 'file' field",
         )
-    header_block = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+    try:
+        header_block = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode(
+            "latin-1"
+        )
+    except UnicodeEncodeError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid non-ASCII characters in Content-Type header",
+        ) from exc
     message = email.parser.BytesParser(policy=email.policy.default).parsebytes(
         header_block + raw_body
     )
@@ -75,8 +105,9 @@ def _parse_multipart_audio(
             if isinstance(part_filename, str) and part_filename.strip():
                 filename = part_filename.strip()
             part_mime = part.get_content_type()
-            if isinstance(part_mime, str) and part_mime:
-                audio_mime = part_mime
+            audio_mime = _infer_audio_mime(
+                filename, part_mime if isinstance(part_mime, str) else ""
+            )
         elif field_name == "language":
             val = raw_bytes.decode("utf-8", errors="ignore").strip()
             language = val or None
@@ -211,13 +242,23 @@ async def transcribe_audio(
             },
         )
 
+    content_length_raw = request.headers.get("content-length", "").strip()
+    if content_length_raw.isdigit() and int(content_length_raw) > MAX_STT_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded audio exceeds 25MB limit")
+
     raw_body = await request.body()
+    if len(raw_body) > MAX_STT_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded audio exceeds 25MB limit")
+
     content_type = request.headers.get("content-type", "")
     filename, audio_bytes, audio_mime, language, model = _parse_multipart_audio(
         content_type, raw_body
     )
 
-    stt_url = os.environ.get("STT_API_URL", "").strip() or DEFAULT_STT_API_URL
+    stt_url = (
+        os.environ.get("STT_API_URL", "").strip()
+        or f"{_openai_base_url()}/audio/transcriptions"
+    )
     form_data: dict[str, str] = {"model": model}
     if language:
         form_data["language"] = language
@@ -283,10 +324,11 @@ async def create_realtime_session(
     if payload.instructions and payload.instructions.strip():
         body["instructions"] = payload.instructions.strip()
 
+    realtime_url = f"{_openai_base_url()}/realtime/sessions"
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
             resp = await client.post(
-                DEFAULT_REALTIME_API_URL,
+                realtime_url,
                 headers={
                     "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",

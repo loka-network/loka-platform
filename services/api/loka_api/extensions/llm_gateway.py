@@ -39,6 +39,7 @@ class ChatTurnRequest(BaseModel):
     user_message: str = Field(..., min_length=1)
     user_name: str = "You"
     nostr_event_id: str = ""
+    persist_user_message: bool = Field(default=True)
     # Real external agent / upstream skill / HuggingFace weights bindings
     external_agent_id: str | None = None
     external_endpoint_url: str | None = None
@@ -639,21 +640,26 @@ def _persist_turn_messages(
     reply_text: str,
     provider: str,
     model: str,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    user_msg = store.add_room_message(
-        {
-            "message_id": f"msg_{uuid.uuid4().hex[:12]}",
-            "room_id": payload.room_id,
-            "sender_key": payload.account_id.strip() or "me",
-            "sender_name": payload.user_name.strip() or "You",
-            "role": "user",
-            "content": payload.user_message.strip(),
-            "provider": "",
-            "model": "",
-            "nostr_event_id": payload.nostr_event_id.strip(),
-            "created_at": utc_now_iso(),
-        }
-    )
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    broker = get_room_broker(request)
+    user_msg: dict[str, Any] | None = None
+    if payload.persist_user_message:
+        user_msg = store.add_room_message(
+            {
+                "message_id": f"msg_{uuid.uuid4().hex[:12]}",
+                "room_id": payload.room_id,
+                "sender_key": payload.account_id.strip() or "me",
+                "sender_name": payload.user_name.strip() or "You",
+                "role": "user",
+                "content": payload.user_message.strip(),
+                "provider": "",
+                "model": "",
+                "nostr_event_id": payload.nostr_event_id.strip(),
+                "created_at": utc_now_iso(),
+            }
+        )
+        broker.publish(payload.room_id, "room.message", user_msg)
+
     reply_msg = store.add_room_message(
         {
             "message_id": f"msg_{uuid.uuid4().hex[:12]}",
@@ -668,8 +674,6 @@ def _persist_turn_messages(
             "created_at": utc_now_iso(),
         }
     )
-    broker = get_room_broker(request)
-    broker.publish(payload.room_id, "room.message", user_msg)
     broker.publish(payload.room_id, "room.message", reply_msg)
     return user_msg, reply_msg
 
@@ -758,6 +762,9 @@ async def chat_turn(payload: ChatTurnRequest, request: Request) -> dict[str, Any
             "ok": True,
             "user_message": user_msg,
             "reply_message": reply_msg,
+            "user_message_id": user_msg["message_id"] if user_msg else None,
+            "assistant_message_id": reply_msg["message_id"],
+            "message_id": reply_msg["message_id"],
             "provider": "external_agent",
             "model": used_model,
             "external_endpoint_url": endpoint_url,
@@ -767,7 +774,7 @@ async def chat_turn(payload: ChatTurnRequest, request: Request) -> dict[str, Any
     # 2. Resolve authentic upstream SKILL.md / AGENT.md / HF weights bound to this speaker
     builtin_spec = resolve_builtin_agent(
         speaker_key=payload.speaker_key,
-        speaker_name=payload.speaker_name if payload.speaker_key.startswith("github:") else "",
+        speaker_name=payload.speaker_name,
     )
     resolved_skill_url = (
         (payload.upstream_skill_url or "").strip()
@@ -870,6 +877,9 @@ async def chat_turn(payload: ChatTurnRequest, request: Request) -> dict[str, Any
         "ok": True,
         "user_message": user_msg,
         "reply_message": reply_msg,
+        "user_message_id": user_msg["message_id"] if user_msg else None,
+        "assistant_message_id": reply_msg["message_id"],
+        "message_id": reply_msg["message_id"],
         "provider": provider,
         "model": model,
         "latency_ms": latency_ms,

@@ -1023,19 +1023,91 @@ def _get_store(request: Request) -> ExtensionStore:
     return store
 
 
+_AGENT_SHORT_ALIASES: dict[str, str] = {
+    "einstein": "albert-einstein",
+    "turing": "alan-turing",
+    "feynman": "richard-feynman",
+    "curie": "marie-curie",
+    "ada": "ada-lovelace",
+    "lovelace": "ada-lovelace",
+    "davinci": "leonardo-da-vinci",
+    "da-vinci": "leonardo-da-vinci",
+    "da vinci": "leonardo-da-vinci",
+    "tesla": "nikola-tesla",
+    "musk": "elon-musk",
+    "jobs": "steve-jobs",
+    "trump": "donald-trump",
+    "buffett": "warren-buffett",
+    "munger": "charlie-munger",
+    "naval": "naval-ravikant",
+    "pg": "paul-graham",
+    "graham": "paul-graham",
+    "huang": "jensen-huang",
+    "jensen": "jensen-huang",
+    "altman": "sam-altman",
+    "bezos": "jeff-bezos",
+    "karpathy": "andrej-karpathy",
+    "darwin": "charles-darwin",
+    "kahneman": "daniel-kahneman",
+    "freud": "sigmund-freud",
+    "mrbeast": "mrbeast",
+    "nuwa": "nuwa-skill-distiller",
+}
+
+_AGENT_KEY_PREFIXES: tuple[str, ...] = (
+    "github:legend|",
+    "github:titan|",
+    "github:agent|",
+    "legend:",
+    "titan:",
+    "agent:",
+)
+
+
+def _strip_agent_prefix(raw: str) -> str:
+    cleaned = raw.strip().lower()
+    for prefix in _AGENT_KEY_PREFIXES:
+        if cleaned.startswith(prefix):
+            return cleaned[len(prefix) :].strip()
+    return cleaned
+
+
 def resolve_builtin_agent(
     speaker_key: str = "",
     speaker_name: str = "",
 ) -> GitHubAgentSpec | None:
-    """Lookup a built-in GitHubAgentSpec by ``key``, ``id``, or exact ``name``."""
-    key_clean = speaker_key.strip().lower()
-    name_clean = speaker_name.strip().lower()
-    for spec in GITHUB_AGENTS_SNAPSHOT:
-        if key_clean and (spec.key.lower() == key_clean or spec.id.lower() == key_clean):
-            return spec
-    if name_clean:
+    """Lookup a built-in GitHubAgentSpec by key, stripped id, short name, or common alias."""
+    key_raw = speaker_key.strip().lower()
+    key_stripped = _strip_agent_prefix(key_raw)
+    name_raw = speaker_name.strip().lower()
+    name_stripped = _strip_agent_prefix(name_raw)
+
+    candidates: list[str] = []
+    for cand in (key_raw, key_stripped, name_raw, name_stripped):
+        if cand and cand not in candidates:
+            candidates.append(cand)
+        alias_target = _AGENT_SHORT_ALIASES.get(cand)
+        if alias_target and alias_target not in candidates:
+            candidates.append(alias_target)
+        # Also normalize spaces/underscores to hyphens for slug matching
+        slug = re.sub(r"[\s_]+", "-", cand)
+        if slug and slug not in candidates:
+            candidates.append(slug)
+            slug_alias = _AGENT_SHORT_ALIASES.get(slug)
+            if slug_alias and slug_alias not in candidates:
+                candidates.append(slug_alias)
+
+    if not candidates:
+        return None
+
+    for cand in candidates:
         for spec in GITHUB_AGENTS_SNAPSHOT:
-            if spec.name.lower() == name_clean or spec.short.lower() == name_clean:
+            if (
+                spec.key.lower() == cand
+                or spec.id.lower() == cand
+                or spec.short.lower() == cand
+                or spec.name.lower() == cand
+            ):
                 return spec
     return None
 
