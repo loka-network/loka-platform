@@ -54,7 +54,7 @@ from . import connectors
 from . import agent_runtime
 from . import cdp_viewer
 from . import cloud_browser
-from . import composio_oauth, open_oauth, scout_api, twin_v2
+from . import composio_oauth, open_oauth, scout_api, tv_channel, twin_v2
 from . import outreach_mail
 from . import outreach_social
 from . import people_engine
@@ -5297,3 +5297,84 @@ async def scout_public_post_msg(request: Request, room_id: str, body: ScoutMessa
     if room is None:
         raise HTTPException(404, "invitation invalid or expired")
     return {"room": room}
+
+
+# ═══════════ Magic TV Channel (15D-Personalized Experts · Dynamic Summon · Real LLM Roundtable) ═══════════
+
+
+class TvSummonBody(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=160)
+    domain: str = Field(default="web3_ai", max_length=40)
+
+
+class TvRoundtableBody(BaseModel):
+    topic: str = Field(..., min_length=1, max_length=300)
+    user_message: str = Field(default="", max_length=1200)
+    active_agents: list[dict[str, Any]] = Field(default_factory=list)
+    history: list[dict[str, str]] = Field(default_factory=list)
+    lang: str = Field(default="zh", max_length=16)
+
+
+@app.get("/v1/scout/tv/channel")
+async def tv_get_channel(request: Request) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    tid, mem_text, mem_count = await run_in_threadpool(_scout_memory_snapshot, owner)
+    prof = await run_in_threadpool(_twin_v2_store.get_profile, owner)
+    twin_rec = (await run_in_threadpool(_store.get_twin, tid)) if tid else None
+    tname = (
+        (prof.get("twin_name") or "").strip()
+        or str((twin_rec or {}).get("display_name") or "").strip()
+        or "My Twin"
+    )
+    return await run_in_threadpool(
+        tv_channel.build_channel_state,
+        twin_name=tname,
+        memory_text=mem_text,
+        memory_count=mem_count,
+        profile=prof,
+    )
+
+
+@app.post("/v1/scout/tv/summon")
+async def tv_summon_expert(request: Request, body: TvSummonBody) -> dict[str, Any]:
+    _scout_owner(request)
+    expert = await run_in_threadpool(
+        tv_channel.summon_expert,
+        body.prompt,
+        domain=body.domain,
+        llm_backend=_backend,
+    )
+    return {"expert": expert}
+
+
+@app.post("/v1/scout/tv/roundtable")
+async def tv_run_roundtable(request: Request, body: TvRoundtableBody) -> dict[str, Any]:
+    owner = _scout_owner(request)
+    tid, mem_text, _ = await run_in_threadpool(_scout_memory_snapshot, owner)
+    prof = await run_in_threadpool(_twin_v2_store.get_profile, owner)
+    twin_rec = (await run_in_threadpool(_store.get_twin, tid)) if tid else None
+    tname = (
+        (prof.get("twin_name") or "").strip()
+        or str((twin_rec or {}).get("display_name") or "").strip()
+        or "My Twin"
+    )
+    res = await run_in_threadpool(
+        tv_channel.run_roundtable,
+        twin_name=tname,
+        owner_role=str(prof.get("role") or "Founder"),
+        memory_text=mem_text,
+        topic=body.topic,
+        active_agents=body.active_agents,
+        user_message=body.user_message,
+        history=body.history,
+        lang=body.lang,
+        llm_backend=_backend,
+    )
+    # Persist meaningful live user interruptions back into 15D Memory Sea
+    if tid and body.user_message.strip() and len(body.user_message.strip()) >= 8 and _memory is not None:
+        _remember_safely(
+            _memory.ingest,
+            tid,
+            f"[Magic TV · {body.topic[:60]}] Owner: {body.user_message.strip()[:400]}",
+        )
+    return res
