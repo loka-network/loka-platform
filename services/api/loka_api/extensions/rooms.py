@@ -2,19 +2,89 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
 import uuid
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..ontology_compile import compile_wqt_from_ontology
 from .storage import ExtensionStore, utc_now_iso
 
 router = APIRouter(prefix="/api/v1/rooms", tags=["rooms"])
+
+ROOM_HEARTBEAT_INTERVAL_SECONDS = 15.0
+
+
+class RoomEventBroker:
+    """In-process pub/sub SSE fan-out broker keyed by ``room_id``."""
+
+    def __init__(self) -> None:
+        self._subscribers: dict[str, set[asyncio.Queue[tuple[str, dict[str, Any]]]]] = {}
+
+    def subscribe(self, room_id: str) -> asyncio.Queue[tuple[str, dict[str, Any]]]:
+        queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=256)
+        self._subscribers.setdefault(room_id, set()).add(queue)
+        return queue
+
+    def unsubscribe(
+        self,
+        room_id: str,
+        queue: asyncio.Queue[tuple[str, dict[str, Any]]],
+    ) -> None:
+        bucket = self._subscribers.get(room_id)
+        if bucket is None:
+            return
+        bucket.discard(queue)
+        if not bucket:
+            self._subscribers.pop(room_id, None)
+
+    def publish(self, room_id: str, event_name: str, payload: dict[str, Any]) -> int:
+        """Broadcast ``(event_name, payload)`` to all live SSE subscribers of ``room_id``."""
+        bucket = list(self._subscribers.get(room_id, ()))
+        delivered = 0
+        for queue in bucket:
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                queue.put_nowait((event_name, payload))
+                delivered += 1
+            except asyncio.QueueFull:
+                pass
+        return delivered
+
+    def subscriber_count(self, room_id: str) -> int:
+        return len(self._subscribers.get(room_id, ()))
+
+
+def get_room_broker(request: Request) -> RoomEventBroker:
+    broker = getattr(request.app.state, "room_broker", None)
+    if not isinstance(broker, RoomEventBroker):
+        broker = RoomEventBroker()
+        request.app.state.room_broker = broker
+    return broker
+
+
+def _format_room_sse(event_name: str, data: dict[str, Any]) -> str:
+    return f"event: {event_name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+class RoomMessageIn(BaseModel):
+    speaker_name: str = Field(..., min_length=1)
+    speaker_role: str = "human"
+    text: str = Field(..., min_length=1)
+    participant_id: str | None = None
+    nostr_event_id: str | None = None
 
 
 class RoomParticipantIn(BaseModel):
@@ -247,3 +317,85 @@ def end_room(room_id: str, request: Request) -> dict[str, Any]:
         "ok": True,
         "room": updated,
     }
+
+
+@router.post("/{room_id}/messages")
+async def post_room_message(
+    room_id: str,
+    payload: RoomMessageIn,
+    request: Request,
+) -> dict[str, Any]:
+    """Persist a human or participant message in SQLite and broadcast ``room.message`` via SSE."""
+    store = _get_store(request)
+    room = store.get_voice_room(room_id)
+    if room is None:
+        raise HTTPException(status_code=404, detail=f"room '{room_id}' not found")
+
+    sender_key = (
+        payload.participant_id.strip()
+        if payload.participant_id and payload.participant_id.strip()
+        else payload.speaker_name.strip()
+    )
+    saved = store.add_room_message(
+        {
+            "message_id": f"msg_{uuid.uuid4().hex[:12]}",
+            "room_id": room_id,
+            "sender_key": sender_key,
+            "sender_name": payload.speaker_name.strip(),
+            "role": payload.speaker_role.strip() or "human",
+            "content": payload.text.strip(),
+            "provider": "",
+            "model": "",
+            "nostr_event_id": (payload.nostr_event_id or "").strip(),
+            "created_at": utc_now_iso(),
+        }
+    )
+    broker = get_room_broker(request)
+    delivered = broker.publish(room_id, "room.message", saved)
+    return {
+        "ok": True,
+        "message": saved,
+        "delivered_subscribers": delivered,
+    }
+
+
+@router.get("/{room_id}/stream")
+async def stream_room_events(room_id: str, request: Request) -> StreamingResponse:
+    """Server-Sent Events stream delivering real-time ``room.message`` broadcasts."""
+    broker = get_room_broker(request)
+    queue = broker.subscribe(room_id)
+
+    async def event_generator() -> AsyncIterator[str]:
+        try:
+            yield _format_room_sse(
+                "connected",
+                {
+                    "room_id": room_id,
+                    "connected_at": datetime.now(UTC).isoformat(),
+                },
+            )
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event_name, data = await asyncio.wait_for(
+                        queue.get(),
+                        timeout=ROOM_HEARTBEAT_INTERVAL_SECONDS,
+                    )
+                    yield _format_room_sse(event_name, data)
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+        except asyncio.CancelledError:
+            raise
+        finally:
+            broker.unsubscribe(room_id, queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

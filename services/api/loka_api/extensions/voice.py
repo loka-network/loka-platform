@@ -1,11 +1,14 @@
-"""Live neural Text-to-Speech gateway (OpenAI TTS & ElevenLabs; honest 503 when unconfigured)."""
+"""Live neural TTS, Whisper STT proxy, and OpenAI Realtime WebRTC session token gateway."""
 
 from __future__ import annotations
 
+import email.parser
+import email.policy
 import os
+from typing import Any
 
 import httpx
-from fastapi import APIRouter
+from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -13,6 +16,9 @@ router = APIRouter(prefix="/api/v1/voice", tags=["voice"])
 
 DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
 DEFAULT_OPENAI_TTS_MODEL = "tts-1"
+DEFAULT_STT_API_URL = "https://api.openai.com/v1/audio/transcriptions"
+DEFAULT_REALTIME_API_URL = "https://api.openai.com/v1/realtime/sessions"
+DEFAULT_REALTIME_MODEL = "gpt-4o-realtime-preview-2024-12-17"
 DEFAULT_ELEVENLABS_VOICE = "21m00Tcm4TlvDq8ikWAM"  # Rachel
 
 
@@ -22,6 +28,67 @@ class TTSRequest(BaseModel):
     provider: str | None = None
     api_key: str | None = None
     model: str | None = None
+
+
+class RealtimeSessionRequest(BaseModel):
+    model: str = DEFAULT_REALTIME_MODEL
+    voice: str = "alloy"
+    instructions: str | None = None
+    api_key: str | None = None
+
+
+def _parse_multipart_audio(
+    content_type: str,
+    raw_body: bytes,
+) -> tuple[str, bytes, str, str | None, str]:
+    """Parse ``multipart/form-data`` using stdlib email parser (zero third-party dependency).
+
+    Returns ``(filename, audio_bytes, audio_mime, language, model)``.
+    """
+    if not content_type.lower().startswith("multipart/form-data"):
+        raise HTTPException(
+            status_code=400,
+            detail="Content-Type must be multipart/form-data with an audio 'file' field",
+        )
+    header_block = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1")
+    message = email.parser.BytesParser(policy=email.policy.default).parsebytes(
+        header_block + raw_body
+    )
+    if not message.is_multipart():
+        raise HTTPException(status_code=400, detail="Invalid multipart/form-data payload")
+
+    filename = "audio.webm"
+    audio_bytes = b""
+    audio_mime = "audio/webm"
+    language: str | None = None
+    model = "whisper-1"
+
+    for part in message.iter_parts():
+        field_name = part.get_param("name", header="content-disposition")
+        if not isinstance(field_name, str):
+            continue
+        payload = part.get_payload(decode=True)
+        raw_bytes = payload if isinstance(payload, bytes) else b""
+        if field_name == "file":
+            audio_bytes = raw_bytes
+            part_filename = part.get_filename()
+            if isinstance(part_filename, str) and part_filename.strip():
+                filename = part_filename.strip()
+            part_mime = part.get_content_type()
+            if isinstance(part_mime, str) and part_mime:
+                audio_mime = part_mime
+        elif field_name == "language":
+            val = raw_bytes.decode("utf-8", errors="ignore").strip()
+            language = val or None
+        elif field_name == "model":
+            val = raw_bytes.decode("utf-8", errors="ignore").strip()
+            if val:
+                model = val
+
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Missing non-empty 'file' audio upload")
+
+    return filename, audio_bytes, audio_mime, language, model
 
 
 @router.post("/tts", response_model=None)
@@ -120,5 +187,122 @@ async def synthesize_speech(payload: TTSRequest) -> Response:
                 "code": "TTS_UPSTREAM_ERROR",
                 "provider": chosen,
                 "detail": f"Upstream TTS request failed: {safe}",
+            },
+        )
+
+
+@router.post("/stt", response_model=None)
+async def transcribe_audio(
+    request: Request,
+    x_openai_api_key: str | None = Header(default=None, alias="X-OpenAI-API-Key"),
+) -> dict[str, Any] | JSONResponse:
+    """Proxy uploaded audio bytes to OpenAI Whisper STT, or return honest 503 if unconfigured."""
+    api_key = (x_openai_api_key or "").strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "code": "STT_NOT_CONFIGURED",
+                "message": (
+                    "Configure OPENAI_API_KEY (or pass X-OpenAI-API-Key) "
+                    "to enable Whisper speech-to-text."
+                ),
+            },
+        )
+
+    raw_body = await request.body()
+    content_type = request.headers.get("content-type", "")
+    filename, audio_bytes, audio_mime, language, model = _parse_multipart_audio(
+        content_type, raw_body
+    )
+
+    stt_url = os.environ.get("STT_API_URL", "").strip() or DEFAULT_STT_API_URL
+    form_data: dict[str, str] = {"model": model}
+    if language:
+        form_data["language"] = language
+
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                stt_url,
+                headers={"Authorization": f"Bearer {api_key}"},
+                data=form_data,
+                files={"file": (filename, audio_bytes, audio_mime)},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            text = str(data.get("text", "")).strip() if isinstance(data, dict) else ""
+    except Exception as exc:
+        safe = str(exc).replace(api_key, "[REDACTED]")
+        return JSONResponse(
+            status_code=502,
+            content={
+                "ok": False,
+                "code": "STT_UPSTREAM_ERROR",
+                "message": f"Upstream Whisper STT request failed: {safe}",
+            },
+        )
+
+    return {
+        "ok": True,
+        "text": text,
+        "model": model,
+        "provider": "openai_whisper",
+    }
+
+
+@router.post("/realtime-session", response_model=None)
+async def create_realtime_session(
+    payload: RealtimeSessionRequest,
+    x_openai_api_key: str | None = Header(default=None, alias="X-OpenAI-API-Key"),
+) -> dict[str, Any] | JSONResponse:
+    """Mint an ephemeral OpenAI Realtime WebRTC session token, or return honest 503."""
+    api_key = (
+        (payload.api_key or "").strip()
+        or (x_openai_api_key or "").strip()
+        or os.environ.get("OPENAI_API_KEY", "").strip()
+    )
+    if not api_key:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "code": "REALTIME_NOT_CONFIGURED",
+                "message": (
+                    "Configure OPENAI_API_KEY (or provide an OpenAI key in Models) "
+                    "to launch low-latency WebRTC Realtime Voice."
+                ),
+            },
+        )
+
+    body: dict[str, Any] = {
+        "model": payload.model.strip() or DEFAULT_REALTIME_MODEL,
+        "voice": payload.voice.strip() or "alloy",
+    }
+    if payload.instructions and payload.instructions.strip():
+        body["instructions"] = payload.instructions.strip()
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                DEFAULT_REALTIME_API_URL,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=body,
+            )
+            resp.raise_for_status()
+            session_data: dict[str, Any] = resp.json()
+            return session_data
+    except Exception as exc:
+        safe = str(exc).replace(api_key, "[REDACTED]")
+        return JSONResponse(
+            status_code=502,
+            content={
+                "ok": False,
+                "code": "REALTIME_UPSTREAM_ERROR",
+                "message": f"Upstream OpenAI Realtime session request failed: {safe}",
             },
         )

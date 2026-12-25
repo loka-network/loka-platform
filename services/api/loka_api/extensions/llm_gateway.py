@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from .agents import fetch_upstream_agent_source, resolve_builtin_agent
-from .rooms import summarize_world_model
+from .rooms import get_room_broker, summarize_world_model
 from .storage import ExtensionStore, utc_now_iso
 
 router = APIRouter(tags=["llm"])
@@ -194,6 +194,8 @@ async def get_system_integrations(request: Request) -> dict[str, Any]:
             "configured": bool(tts_providers),
             "providers": tts_providers,
         },
+        "stt_ready": bool(openai_key),
+        "realtime_voice_ready": bool(openai_key),
         "nostr_relays": _resolve_nostr_relays(),
         "webrtc_signaling": {
             "ok": True,
@@ -631,6 +633,7 @@ async def _call_live_llm(
 
 def _persist_turn_messages(
     *,
+    request: Request,
     store: ExtensionStore,
     payload: ChatTurnRequest,
     reply_text: str,
@@ -665,6 +668,9 @@ def _persist_turn_messages(
             "created_at": utc_now_iso(),
         }
     )
+    broker = get_room_broker(request)
+    broker.publish(payload.room_id, "room.message", user_msg)
+    broker.publish(payload.room_id, "room.message", reply_msg)
     return user_msg, reply_msg
 
 
@@ -741,6 +747,7 @@ async def chat_turn(payload: ChatTurnRequest, request: Request) -> dict[str, Any
             )
         latency_ms = int((time.perf_counter() - started) * 1000)
         user_msg, reply_msg = _persist_turn_messages(
+            request=request,
             store=store,
             payload=payload,
             reply_text=reply_text,
@@ -851,6 +858,7 @@ async def chat_turn(payload: ChatTurnRequest, request: Request) -> dict[str, Any
 
     latency_ms = int((time.perf_counter() - started) * 1000)
     user_msg, reply_msg = _persist_turn_messages(
+        request=request,
         store=store,
         payload=payload,
         reply_text=reply_text,

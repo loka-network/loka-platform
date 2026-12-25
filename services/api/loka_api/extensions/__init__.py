@@ -19,6 +19,7 @@ from .llm_gateway import router as llm_router
 from .nostr import router as nostr_router
 from .passport import router as passport_router
 from .people import router as people_router
+from .rooms import RoomEventBroker
 from .rooms import router as rooms_router
 from .storage import ExtensionStore
 from .training import router as training_router
@@ -76,6 +77,7 @@ def register_extensions(app: FastAPI) -> None:
     )
     app.state.ext_store = ExtensionStore()
     app.state.call_broker = CallBroker()
+    app.state.room_broker = RoomEventBroker()
     app.include_router(people_router)
     app.include_router(nostr_router)
     app.include_router(calls_router)
@@ -104,6 +106,7 @@ __all__ = [
     "CallBroker",
     "DEFAULT_CORS_ORIGINS",
     "ExtensionStore",
+    "RoomEventBroker",
     "agents_router",
     "auth_router",
     "calls_router",

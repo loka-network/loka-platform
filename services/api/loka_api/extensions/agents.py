@@ -402,17 +402,117 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         name="Andrej Karpathy",
         short="Karpathy",
         category="titan",
-        role="AI Researcher & Educator · LLM Systems Craftsman",
-        org="Eureka Labs · Ex-OpenAI / Tesla",
+        role="AI Researcher · Founding Member OpenAI & Former Tesla AI Director",
+        org="Eureka Labs",
         domain="karpathy.ai",
         bio=(
-            "From-scratch neural net intuition, LLM training dynamics, and autonomous "
-            "single-GPU research loops powered by karpathy/autoresearch."
+            "From-scratch neural net intuition, LLM training dynamics, and PyTorch "
+            "engineering craftsmanship backed by alchaincyf/karpathy-skill SKILL.md "
+            "and karpathy/autoresearch."
         ),
-        github_repo="karpathy/autoresearch",
-        stars=102_919,
-        runtime_type="open_source_repo",
-        tags=("titan", "llm", "deep-learning", "research", "systems", "karpathy", "卡帕西"),
+        github_repo="alchaincyf/karpathy-skill",
+        secondary_repos=("karpathy/autoresearch",),
+        stars=348,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/alchaincyf/karpathy-skill/master/SKILL.md"
+        ),
+        avatar_url="/legends/karpathy.jpg",
+        tags=("titan", "ai", "llm", "deep-learning", "pytorch", "coding", "karpathy", "卡帕西"),
+    ),
+    GitHubAgentSpec(
+        id="charles-darwin",
+        name="Charles Darwin",
+        short="Darwin",
+        category="legend",
+        role="Naturalist · Author of On the Origin of Species",
+        org="Down House",
+        domain="evolution.biology",
+        bio=(
+            "Patient empirical observation, evolutionary selection thinking, and "
+            "long-horizon hypothesis testing backed by alchaincyf/darwin-skill SKILL.md."
+        ),
+        github_repo="alchaincyf/darwin-skill",
+        stars=7_449,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/alchaincyf/darwin-skill/master/SKILL.md"
+        ),
+        avatar_url="/legends/darwin.jpg",
+        tags=("legend", "biology", "evolution", "science", "observation", "darwin", "达尔文"),
+    ),
+    GitHubAgentSpec(
+        id="daniel-kahneman",
+        name="Daniel Kahneman",
+        short="Kahneman",
+        category="legend",
+        role="Nobel Laureate · Behavioral Economics & System 1/2 Decision Science",
+        org="Princeton University",
+        domain="thinking.fastslow",
+        bio=(
+            "Cognitive bias auditing, base-rate discipline, and System 1/System 2 "
+            "decision hygiene powered by AskRoundtable expert-kahneman SKILL.md."
+        ),
+        github_repo="AskRoundtable/expert-skills",
+        stars=420,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/AskRoundtable/expert-skills/main/"
+            "skills/expert-kahneman/SKILL.md"
+        ),
+        avatar_url="/legends/kahneman.jpg",
+        tags=(
+            "legend",
+            "psychology",
+            "decision",
+            "economics",
+            "nobel",
+            "bias",
+            "kahneman",
+            "卡尼曼",
+        ),
+    ),
+    GitHubAgentSpec(
+        id="sigmund-freud",
+        name="Sigmund Freud",
+        short="Freud",
+        category="legend",
+        role="Founder of Psychoanalysis · Human Motivation & Subconscious Analyst",
+        org="Vienna Psychoanalytic Society",
+        domain="psychoanalysis.org",
+        bio=(
+            "Deep psychological motivation, defense mechanisms, and subconscious driver "
+            "analysis loaded from alchaincyf/freud-skill SKILL.md."
+        ),
+        github_repo="alchaincyf/freud-skill",
+        stars=68,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/alchaincyf/freud-skill/master/SKILL.md"
+        ),
+        avatar_url="/legends/freud.jpg",
+        tags=("legend", "psychology", "psychoanalysis", "human-nature", "freud", "弗洛伊德"),
+    ),
+    GitHubAgentSpec(
+        id="mrbeast",
+        name="MrBeast (Jimmy Donaldson)",
+        short="MrBeast",
+        category="titan",
+        role="Creator Economy Architect · Retention & Viral Storytelling Engine",
+        org="Beast Industries",
+        domain="mrbeast.com",
+        bio=(
+            "Attention mechanics, thumbnail/hook CTR optimization, and viral retention "
+            "storytelling powered by alchaincyf/mrbeast-skill SKILL.md."
+        ),
+        github_repo="alchaincyf/mrbeast-skill",
+        stars=133,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/alchaincyf/mrbeast-skill/master/SKILL.md"
+        ),
+        avatar_url="/legends/mrbeast.jpg",
+        tags=("titan", "media", "creator", "growth", "viral", "youtube", "retention", "mrbeast"),
     ),
     # ------------------------------------------------------------------
     # b) Flagship Open-Source GitHub AI Agents (15)
@@ -675,6 +775,239 @@ GITHUB_AGENTS_SNAPSHOT: tuple[GitHubAgentSpec, ...] = (
         stars=12_668,
         runtime_type="open_source_repo",
         tags=("github_agent", "deep-research", "langchain", "synthesis", "literature"),
+    ),
+    # ------------------------------------------------------------------
+    # c) Verified Specialized Domain Skill Agents (11)
+    # ------------------------------------------------------------------
+    GitHubAgentSpec(
+        id="nuwa-skill-distiller",
+        name="Nuwa Persona Distiller",
+        short="Nuwa",
+        category="github_agent",
+        role="Meta-Agent · Distill Any Domain Expert Into a Callable Skill",
+        org="alchaincyf/nuwa-skill",
+        domain="github.com/alchaincyf/nuwa-skill",
+        bio=(
+            "Meta-agent that distills any domain expert's writings, talks, and mental "
+            "models into a structured callable SKILL.md agent specification."
+        ),
+        github_repo="alchaincyf/nuwa-skill",
+        stars=41_242,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/alchaincyf/nuwa-skill/main/SKILL.md"
+        ),
+        tags=("agent", "meta", "distill", "skill", "expert", "nuwa", "女娲"),
+    ),
+    GitHubAgentSpec(
+        id="agency-ai-engineer",
+        name="Agency · AI Systems Engineer",
+        short="AI Eng",
+        category="github_agent",
+        role="Production LLM, RAG, Eval & Inference Pipeline Architect",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Production LLM architecture, retrieval pipelines, evaluation harnesses, "
+            "and low-latency inference engineering loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "engineering/engineering-ai-engineer.md"
+        ),
+        tags=("agent", "ai", "engineering", "llm", "rag", "mlops", "python"),
+    ),
+    GitHubAgentSpec(
+        id="agency-backend-architect",
+        name="Agency · Backend Architect",
+        short="Backend",
+        category="github_agent",
+        role="Distributed Systems, API Contracts & High-Throughput Data Architect",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Distributed systems reliability, schema design, API contracts, and "
+            "high-throughput backend architecture loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "engineering/engineering-backend-architect.md"
+        ),
+        tags=("agent", "backend", "architecture", "distributed", "database", "api", "infra"),
+    ),
+    GitHubAgentSpec(
+        id="agency-investment-researcher",
+        name="Agency · Investment Researcher",
+        short="Quant/IR",
+        category="github_agent",
+        role="Equity Valuation, Financial Modeling & Due Diligence Analyst",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Institutional equity valuation, unit-economics modeling, and rigorous "
+            "investment due diligence loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "finance/finance-investment-researcher.md"
+        ),
+        tags=("agent", "finance", "investing", "valuation", "fundraising", "due-diligence", "vc"),
+    ),
+    GitHubAgentSpec(
+        id="agency-statistician",
+        name="Agency · Applied Statistician",
+        short="Stats",
+        category="github_agent",
+        role="Causal Inference, Bayesian Modeling & Experimental Design",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Causal identification, Bayesian posterior modeling, and statistical "
+            "experimental power analysis loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "academic/academic-statistician.md"
+        ),
+        tags=("agent", "math", "statistics", "bayesian", "causal", "data-science", "research"),
+    ),
+    GitHubAgentSpec(
+        id="agency-ux-architect",
+        name="Agency · UX & Product Architect",
+        short="UX Arch",
+        category="github_agent",
+        role="Interaction Design, Information Architecture & Design Systems",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Interaction flows, information architecture, and tactile design systems "
+            "engineering loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "design/design-ux-architect.md"
+        ),
+        tags=("agent", "design", "ux", "ui", "product-design", "interaction", "figma"),
+    ),
+    GitHubAgentSpec(
+        id="agency-product-manager",
+        name="Agency · Principal Product Manager",
+        short="PM",
+        category="github_agent",
+        role="PRD Strategy, Positioning, Roadmap & Go-To-Market Execution",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Product positioning, crisp PRDs, prioritization trade-offs, and GTM "
+            "execution playbooks loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "product/product-manager.md"
+        ),
+        tags=("agent", "product", "pm", "strategy", "roadmap", "gtm", "startup"),
+    ),
+    GitHubAgentSpec(
+        id="agency-research-synthesist",
+        name="Agency · Research Synthesist",
+        short="Research",
+        category="github_agent",
+        role="Cross-Disciplinary Literature Synthesis & Hypothesis Testing",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Cross-disciplinary literature review, claim triangulation, and structured "
+            "hypothesis testing loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "research/research-synthesist.md"
+        ),
+        tags=("agent", "research", "papers", "synthesis", "science", "academic"),
+    ),
+    GitHubAgentSpec(
+        id="agency-security-architect",
+        name="Agency · Security Architect",
+        short="SecArch",
+        category="github_agent",
+        role="Threat Modeling, Cryptography, Zero-Trust & Smart-Contract Security",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Threat modeling, applied cryptography, zero-trust boundaries, and "
+            "security audit reviews loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "security/security-architect.md"
+        ),
+        tags=("agent", "security", "cryptography", "appsec", "audit", "zero-trust"),
+    ),
+    GitHubAgentSpec(
+        id="agency-clinical-evidence",
+        name="Agency · Clinical Evidence Specialist",
+        short="BioMed",
+        category="github_agent",
+        role="Biomedical Trial Design, Evidence Grading & Longevity Analysis",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Biomedical clinical trial rigor, evidence grading, and translational "
+            "longevity analysis loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "healthcare/healthcare-clinical-evidence-agent.md"
+        ),
+        tags=("agent", "healthcare", "biotech", "clinical", "longevity", "medicine", "biology"),
+    ),
+    GitHubAgentSpec(
+        id="agency-nexus-strategy",
+        name="Agency · Executive Strategy Lead",
+        short="Strategy",
+        category="github_agent",
+        role="Competitive Moats, Market Structure & Multi-Quarter Execution",
+        org="msitarzewski/agency-agents",
+        domain="github.com/msitarzewski/agency-agents",
+        bio=(
+            "Competitive moats, market structure analysis, and multi-quarter "
+            "operating execution strategy loaded from agency-agents."
+        ),
+        github_repo="msitarzewski/agency-agents",
+        stars=105_000,
+        runtime_type="github_skill",
+        upstream_skill_url=(
+            "https://raw.githubusercontent.com/msitarzewski/agency-agents/main/"
+            "strategy/nexus-strategy.md"
+        ),
+        tags=("agent", "strategy", "ceo", "moat", "growth", "fundraising", "operations"),
     ),
 )
 
@@ -948,6 +1281,7 @@ class CustomExternalAgentIn(BaseModel):
     tags: list[str] = Field(default_factory=list)
 
 
+@router.get("")
 @router.get("/github")
 def list_github_agents(
     q: str = Query(default="", description="Optional keyword filter"),

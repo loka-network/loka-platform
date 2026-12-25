@@ -1251,18 +1251,56 @@ def test_github_agents_aggregator(
     import urllib.error
     import urllib.request
 
-    # 1. Full snapshot return & schema contract
-    all_resp = client.get("/api/v1/agents/github")
+    # 1. Full snapshot return & schema contract (both /api/v1/agents and /api/v1/agents/github)
+    all_resp = client.get("/api/v1/agents")
     assert all_resp.status_code == 200
     body = all_resp.json()
     assert body["ok"] is True
-    assert body["total"] == 31
-    assert body["count"] == 31
+    assert body["total"] == 46
+    assert body["count"] == 46
     assert body["counts_by_category"] == {
-        "legend": 6,
-        "titan": 10,
-        "github_agent": 15,
+        "legend": 9,
+        "titan": 11,
+        "github_agent": 26,
     }
+    gh_alias = client.get("/api/v1/agents/github")
+    assert gh_alias.status_code == 200
+    assert gh_alias.json()["total"] == 46
+
+    ids = [a["id"] for a in body["agents"]]
+    keys = [a["key"] for a in body["agents"]]
+    assert len(ids) == len(set(ids))
+    assert len(keys) == len(set(keys))
+    for expected_id in (
+        "andrej-karpathy",
+        "charles-darwin",
+        "daniel-kahneman",
+        "sigmund-freud",
+        "mrbeast",
+        "nuwa-skill-distiller",
+        "agency-ai-engineer",
+        "agency-backend-architect",
+        "agency-investment-researcher",
+        "agency-statistician",
+        "agency-ux-architect",
+        "agency-product-manager",
+        "agency-research-synthesist",
+        "agency-security-architect",
+        "agency-clinical-evidence",
+        "agency-nexus-strategy",
+    ):
+        assert expected_id in ids
+
+    by_id = {a["id"]: a for a in body["agents"]}
+    assert by_id["andrej-karpathy"]["github_repo"] == "alchaincyf/karpathy-skill"
+    assert by_id["andrej-karpathy"]["upstream_skill_url"].endswith(
+        "/karpathy-skill/master/SKILL.md"
+    )
+    assert by_id["charles-darwin"]["stars"] == 7_449
+    assert by_id["nuwa-skill-distiller"]["stars"] == 41_242
+    assert by_id["agency-ai-engineer"]["upstream_skill_url"].endswith(
+        "engineering/engineering-ai-engineer.md"
+    )
 
     required_fields = (
         "key",
@@ -1289,7 +1327,7 @@ def test_github_agents_aggregator(
         assert isinstance(agent["tags"], list) and len(agent["tags"]) >= 1
 
     # 2. Category filtering
-    for cat, expected in (("legend", 6), ("titan", 10), ("github_agent", 15)):
+    for cat, expected in (("legend", 9), ("titan", 11), ("github_agent", 26)):
         r_cat = client.get("/api/v1/agents/github", params={"category": cat})
         assert r_cat.status_code == 200
         c_body = r_cat.json()
@@ -2265,3 +2303,239 @@ def test_chat_turn_external_agent_endpoint_and_skill_loading(
     assert hb["provider"] == "huggingface"
     assert hb["model"] == "Weyaxi/Einstein-v6.1-Llama3-8B"
     assert "HF Einstein model" in hb["reply_message"]["content"]
+
+
+# ---------------------------------------------------------------------------
+# 11. Real-time room SSE messaging + Whisper STT + OpenAI Realtime Voice
+# ---------------------------------------------------------------------------
+
+
+def test_room_messages_persistence_and_sse_realtime_broadcast() -> None:
+    """POST /api/v1/rooms/{room_id}/messages persists to SQLite and streams over SSE."""
+    import httpx
+
+    app = create_app()
+
+    async def _run_room_sse() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]], list[Any]]:
+        received: list[tuple[str, dict[str, Any]]] = []
+        connected_evt = asyncio.Event()
+        done_evt = asyncio.Event()
+        disconnect_gate = asyncio.Event()
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            # Unknown room returns 404
+            missing = await ac.post(
+                "/api/v1/rooms/room_nonexistent/messages",
+                json={"speaker_name": "Alice", "speaker_role": "human", "text": "Hello"},
+            )
+            assert missing.status_code == 404
+
+            created = await ac.post(
+                "/api/v1/rooms",
+                json={
+                    "account_id": "me",
+                    "topic": "Live multi-human room SSE",
+                    "twin_name": "Nora",
+                },
+            )
+            assert created.status_code == 200
+            room_id = created.json()["room"]["room_id"]
+
+            scope: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": f"/api/v1/rooms/{room_id}/stream",
+                "raw_path": f"/api/v1/rooms/{room_id}/stream".encode(),
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 12348),
+                "server": ("testserver", 80),
+            }
+
+            async def receive() -> dict[str, Any]:
+                await disconnect_gate.wait()
+                return {"type": "http.disconnect"}
+
+            buffer = ""
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal buffer
+                if message["type"] == "http.response.body":
+                    buffer += message.get("body", b"").decode("utf-8")
+                    while "\n\n" in buffer:
+                        frame, buffer = buffer.split("\n\n", 1)
+                        ev_name = ""
+                        ev_data = ""
+                        for line in frame.splitlines():
+                            if line.startswith("event:"):
+                                ev_name = line.split(":", 1)[1].strip()
+                            elif line.startswith("data:"):
+                                ev_data = line.split(":", 1)[1].strip()
+                        if ev_name and ev_data:
+                            received.append((ev_name, json.loads(ev_data)))
+                            if ev_name == "connected":
+                                connected_evt.set()
+                            if len(received) >= 2:
+                                done_evt.set()
+                                disconnect_gate.set()
+
+            sse_task = asyncio.create_task(app(scope, receive, send))
+            await asyncio.wait_for(connected_evt.wait(), timeout=3.0)
+
+            posted = await ac.post(
+                f"/api/v1/rooms/{room_id}/messages",
+                json={
+                    "speaker_name": "Alice",
+                    "speaker_role": "human",
+                    "text": "Let's test causal graph convergence live.",
+                    "participant_id": "usr_alice",
+                    "nostr_event_id": "evt_123",
+                },
+            )
+            assert posted.status_code == 200
+            posted_body = posted.json()
+
+            room_get = await ac.get(f"/api/v1/rooms/{room_id}")
+            assert room_get.status_code == 200
+            persisted_msgs = room_get.json()["messages"]
+
+            await asyncio.wait_for(done_evt.wait(), timeout=3.0)
+            await asyncio.wait_for(sse_task, timeout=3.0)
+            assert app.state.room_broker.subscriber_count(room_id) == 0
+            return posted_body, received, persisted_msgs
+
+    posted_body, events, persisted_msgs = asyncio.run(_run_room_sse())
+    assert posted_body["ok"] is True
+    assert posted_body["delivered_subscribers"] == 1
+    assert [name for name, _ in events] == ["connected", "room.message"]
+    assert events[1][1]["sender_name"] == "Alice"
+    assert events[1][1]["content"] == "Let's test causal graph convergence live."
+    assert len(persisted_msgs) == 1
+    assert persisted_msgs[0]["nostr_event_id"] == "evt_123"
+
+
+def test_voice_stt_and_realtime_session_honest_503_and_mocked_live_proxy(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:1")
+
+    # 1. Integrations truthfully reports stt_ready=False & realtime_voice_ready=False without key
+    integ0 = client.get("/api/v1/system/integrations").json()
+    assert integ0["stt_ready"] is False
+    assert integ0["realtime_voice_ready"] is False
+
+    # 2. Honest 503 when unconfigured
+    stt_503 = client.post(
+        "/api/v1/voice/stt",
+        files={"file": ("clip.webm", b"fake-audio-bytes", "audio/webm")},
+        data={"language": "en", "model": "whisper-1"},
+    )
+    assert stt_503.status_code == 503
+    assert stt_503.json()["code"] == "STT_NOT_CONFIGURED"
+
+    rt_503 = client.post(
+        "/api/v1/voice/realtime-session",
+        json={"voice": "alloy", "instructions": "Be concise."},
+    )
+    assert rt_503.status_code == 503
+    assert rt_503.json()["code"] == "REALTIME_NOT_CONFIGURED"
+
+    # 3. With key configured + mocked httpx.AsyncClient, both proxy cleanly
+    captured_calls: list[dict[str, Any]] = []
+
+    class FakeVoiceResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.status_code = 200
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class FakeVoiceClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeVoiceClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            data: dict[str, str] | None = None,
+            files: dict[str, Any] | None = None,
+            json: dict[str, Any] | None = None,
+        ) -> FakeVoiceResp:
+            captured_calls.append(
+                {
+                    "url": url,
+                    "headers": headers or {},
+                    "data": data,
+                    "files": files,
+                    "json": json,
+                }
+            )
+            if "transcriptions" in url:
+                return FakeVoiceResp({"text": "Ship the real world model room today."})
+            return FakeVoiceResp(
+                {
+                    "id": "sess_live_001",
+                    "model": "gpt-4o-realtime-preview-2024-12-17",
+                    "voice": "verse",
+                    "client_secret": {"value": "ek_ephemeral_token_123", "expires_at": 1999999999},
+                }
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeVoiceClient)
+
+    stt_ok = client.post(
+        "/api/v1/voice/stt",
+        headers={"X-OpenAI-API-Key": "sk-byok-whisper-key"},
+        files={"file": ("voice.wav", b"RIFF0000WAVEfmt ", "audio/wav")},
+        data={"language": "zh", "model": "whisper-1"},
+    )
+    assert stt_ok.status_code == 200
+    assert stt_ok.json() == {
+        "ok": True,
+        "text": "Ship the real world model room today.",
+        "model": "whisper-1",
+        "provider": "openai_whisper",
+    }
+    assert captured_calls[0]["url"] == "https://api.openai.com/v1/audio/transcriptions"
+    assert captured_calls[0]["headers"]["Authorization"] == "Bearer sk-byok-whisper-key"
+    assert captured_calls[0]["data"] == {"model": "whisper-1", "language": "zh"}
+    assert captured_calls[0]["files"]["file"][0] == "voice.wav"
+    assert captured_calls[0]["files"]["file"][1] == b"RIFF0000WAVEfmt "
+
+    rt_ok = client.post(
+        "/api/v1/voice/realtime-session",
+        json={
+            "voice": "verse",
+            "instructions": "Speak like a crisp peer founder.",
+            "api_key": "sk-byok-realtime-key",
+        },
+    )
+    assert rt_ok.status_code == 200
+    assert rt_ok.json()["id"] == "sess_live_001"
+    assert rt_ok.json()["client_secret"]["value"] == "ek_ephemeral_token_123"
+    assert captured_calls[1]["url"] == "https://api.openai.com/v1/realtime/sessions"
+    assert captured_calls[1]["json"]["voice"] == "verse"
+
+    # 4. Integrations truthfully reports stt_ready=True & realtime_voice_ready=True when env set
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-live-key")
+    integ1 = client.get("/api/v1/system/integrations").json()
+    assert integ1["stt_ready"] is True
+    assert integ1["realtime_voice_ready"] is True
