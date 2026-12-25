@@ -29,7 +29,7 @@ secrets/
 local.settings.*
 
 # Data / models (never commit large artifacts)
-data/
+/data/
 *.ckpt
 *.pt
 *.bin
