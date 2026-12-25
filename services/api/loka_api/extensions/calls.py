@@ -16,7 +16,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
@@ -68,6 +68,15 @@ class CallInviteRequest(BaseModel):
 
     def resolved_avatar(self) -> str:
         return (self.avatar_url or self.caller_avatar or "").strip()
+
+
+class CallSignalRequest(BaseModel):
+    """WebRTC SDP offer/answer or ICE candidate signal exchanged via SQLite + SSE."""
+
+    sender_id: str = Field(..., min_length=1)
+    target_id: str | None = None
+    signal_type: Literal["offer", "answer", "ice"]
+    payload: dict[str, Any] = Field(default_factory=dict)
 
 
 class CallBroker:
@@ -240,6 +249,71 @@ async def cancel_call(call_id: str, request: Request) -> dict[str, Any]:
 async def end_call(call_id: str, request: Request) -> dict[str, Any]:
     """End a ringing or active call and broadcast ``call.ended``."""
     return _transition_call(request, call_id, "ended", "call.ended")
+
+
+@router.post("/{call_id}/signal")
+async def post_call_signal(
+    call_id: str,
+    req: CallSignalRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Persist a WebRTC SDP/ICE signal and broadcast ``call.signal`` to the peer via SSE."""
+    store = _get_store(request)
+    broker = _get_broker(request)
+
+    call = store.get_call(call_id)
+    if call is None:
+        raise HTTPException(status_code=404, detail=f"call '{call_id}' not found")
+
+    sender_id = req.sender_id.strip()
+    callee_id = str(call.get("callee_id") or "")
+    caller_key = str(call.get("caller_key") or "")
+    target_id = (
+        req.target_id.strip()
+        if req.target_id and req.target_id.strip()
+        else (caller_key if sender_id == callee_id else callee_id)
+    )
+
+    stored = store.add_call_signal(
+        {
+            "signal_id": f"sig_{uuid.uuid4().hex[:12]}",
+            "call_id": call_id,
+            "sender_id": sender_id,
+            "target_id": target_id,
+            "signal_type": req.signal_type,
+            "payload": req.payload,
+            "created_at": datetime.now(UTC).isoformat(),
+        }
+    )
+    event_payload = dict(stored)
+    event_payload["target_id"] = target_id
+
+    delivered = broker.publish(target_id, "call.signal", event_payload) if target_id else 0
+    return {
+        "ok": True,
+        "signal": event_payload,
+        "delivered_subscribers": delivered,
+    }
+
+
+@router.get("/{call_id}/signals")
+async def get_call_signals(
+    call_id: str,
+    request: Request,
+    after_seq: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """Return persisted WebRTC SDP/ICE signals for ``call_id`` in sequence order."""
+    store = _get_store(request)
+    call = store.get_call(call_id)
+    if call is None:
+        raise HTTPException(status_code=404, detail=f"call '{call_id}' not found")
+    signals = store.list_call_signals(call_id, after_seq=after_seq)
+    return {
+        "ok": True,
+        "call_id": call_id,
+        "count": len(signals),
+        "signals": signals,
+    }
 
 
 @router.get("/pending")

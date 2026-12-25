@@ -1,0 +1,249 @@
+"""Persistent voice/text discussion rooms backed by the native W(q, t) world compiler."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import uuid
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from ..ontology_compile import compile_wqt_from_ontology
+from .storage import ExtensionStore, utc_now_iso
+
+router = APIRouter(prefix="/api/v1/rooms", tags=["rooms"])
+
+
+class RoomParticipantIn(BaseModel):
+    key: str = ""
+    name: str = Field(..., min_length=1)
+    role: str = ""
+    org: str = ""
+    category: str = ""
+    bio: str = ""
+    kind: str = "person"
+
+
+class CreateRoomRequest(BaseModel):
+    account_id: str = "me"
+    idea_id: str | None = None
+    topic: str = Field(..., min_length=1)
+    twin_name: str = "Nora"
+    user_name: str = "Founder"
+    participants: list[RoomParticipantIn] = Field(default_factory=list)
+    room_id: str | None = None
+
+
+def _get_store(request: Request) -> ExtensionStore:
+    store: ExtensionStore = request.app.state.ext_store
+    return store
+
+
+def _safe_entity_name(raw: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "_", raw.strip()).strip("_")
+    return (cleaned[:48] if cleaned else fallback) or fallback
+
+
+def build_room_world_model(
+    *,
+    room_id: str,
+    topic: str,
+    twin_name: str,
+    user_name: str,
+    participants: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str]:
+    """Compile room topic, twin, and peers into a real Scenario World Model W(q, t)."""
+    topic_entity = _safe_entity_name(f"Topic_{topic[:28]}", "DiscussionTopic")
+    twin_entity = _safe_entity_name(f"Twin_{twin_name}", "UserTwin")
+    if twin_entity == topic_entity:
+        twin_entity = f"{twin_entity}_Agent"
+
+    entities: list[dict[str, Any]] = [
+        {
+            "name": twin_entity,
+            "properties": {
+                "owner": user_name,
+                "role": "1:1 Personal Twin",
+                "room_id": room_id,
+            },
+        },
+        {
+            "name": topic_entity,
+            "properties": {
+                "topic": topic,
+                "status": "active",
+            },
+        },
+    ]
+    relations: list[dict[str, Any]] = [
+        {
+            "source": twin_entity,
+            "target": topic_entity,
+            "type": "drives_outcome",
+        }
+    ]
+
+    seen_names: set[str] = {twin_entity, topic_entity}
+    for idx, p in enumerate(participants):
+        base = _safe_entity_name(str(p.get("name") or f"Peer{idx + 1}"), f"Peer{idx + 1}")
+        ent_name = base
+        suffix = 2
+        while ent_name in seen_names:
+            ent_name = f"{base}_{suffix}"
+            suffix += 1
+        seen_names.add(ent_name)
+
+        entities.append(
+            {
+                "name": ent_name,
+                "properties": {
+                    "role": str(p.get("role") or "Peer"),
+                    "org": str(p.get("org") or ""),
+                    "kind": str(p.get("kind") or "person"),
+                },
+            }
+        )
+        relations.append(
+            {
+                "source": ent_name,
+                "target": topic_entity,
+                "type": "impacts_topic",
+            }
+        )
+        relations.append(
+            {
+                "source": ent_name,
+                "target": twin_entity,
+                "type": "informs_twin",
+            }
+        )
+
+    compiled = compile_wqt_from_ontology(
+        entities,
+        relations,
+        ontology_id=room_id,
+        ontology_name=f"room-{room_id[:12]}",
+    )
+    canonical = json.dumps(compiled, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    manifest_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return compiled, manifest_hash
+
+
+def summarize_world_model(world_model: dict[str, Any], manifest_hash: str) -> dict[str, Any]:
+    """Extract compact, readable summary fields from a compiled W(q, t) payload."""
+    derived = world_model.get("derived") if isinstance(world_model, dict) else None
+    wqt = world_model.get("wqt") if isinstance(world_model, dict) else None
+    derived_d = derived if isinstance(derived, dict) else {}
+    wqt_d = wqt if isinstance(wqt, dict) else {}
+    raw_manifest = wqt_d.get("manifest")
+    manifest: dict[str, Any] = raw_manifest if isinstance(raw_manifest, dict) else {}
+    return {
+        "scenario_id": wqt_d.get("scenario_id", ""),
+        "query_id": wqt_d.get("query_id", ""),
+        "task_type": wqt_d.get("task_type", ""),
+        "targets": wqt_d.get("targets", []),
+        "entity_count": derived_d.get("entity_count", 0),
+        "relation_count": derived_d.get("relation_count", 0),
+        "entities": derived_d.get("entities", []),
+        "causal_slice": wqt_d.get("causal_slice", []),
+        "omega_version": manifest.get("omega_version", ""),
+        "state_snapshot_hash": manifest.get("state_snapshot_hash", ""),
+        "world_manifest_hash": manifest_hash,
+    }
+
+
+@router.post("")
+def create_room(payload: CreateRoomRequest, request: Request) -> dict[str, Any]:
+    """Create a persistent room and compile its real Scenario World Model W(q, t)."""
+    room_id = (
+        payload.room_id.strip()
+        if payload.room_id and payload.room_id.strip()
+        else f"room_{uuid.uuid4().hex[:12]}"
+    )
+    participants = [p.model_dump() for p in payload.participants]
+    world_model, manifest_hash = build_room_world_model(
+        room_id=room_id,
+        topic=payload.topic.strip(),
+        twin_name=payload.twin_name.strip() or "Nora",
+        user_name=payload.user_name.strip() or "Founder",
+        participants=participants,
+    )
+
+    record: dict[str, Any] = {
+        "room_id": room_id,
+        "account_id": payload.account_id.strip() or "me",
+        "idea_id": payload.idea_id,
+        "topic": payload.topic.strip(),
+        "participants": participants,
+        "world_model": world_model,
+        "world_manifest_hash": manifest_hash,
+        "status": "active",
+        "created_at": utc_now_iso(),
+        "ended_at": None,
+    }
+    store = _get_store(request)
+    stored = store.create_voice_room(record)
+    summary = summarize_world_model(stored["world_model"], stored["world_manifest_hash"])
+    return {
+        "ok": True,
+        "room": stored,
+        "world_model_summary": summary,
+    }
+
+
+@router.get("")
+def list_rooms(
+    request: Request,
+    account_id: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    """List persisted discussion rooms with compiled world-model summaries."""
+    store = _get_store(request)
+    rooms = store.list_voice_rooms(account_id=account_id, limit=limit)
+    enriched: list[dict[str, Any]] = []
+    for room in rooms:
+        item = dict(room)
+        item["world_model_summary"] = summarize_world_model(
+            room["world_model"], room["world_manifest_hash"]
+        )
+        item["message_count"] = store.count_room_messages(room["room_id"])
+        enriched.append(item)
+    return {
+        "ok": True,
+        "count": len(enriched),
+        "rooms": enriched,
+    }
+
+
+@router.get("/{room_id}")
+def get_room(room_id: str, request: Request) -> dict[str, Any]:
+    """Fetch a persisted room, its real W(q, t) compilation summary, and full message log."""
+    store = _get_store(request)
+    room = store.get_voice_room(room_id)
+    if room is None:
+        raise HTTPException(status_code=404, detail=f"room '{room_id}' not found")
+    messages = store.list_room_messages(room_id)
+    summary = summarize_world_model(room["world_model"], room["world_manifest_hash"])
+    return {
+        "ok": True,
+        "room": room,
+        "world_model": room["world_model"],
+        "world_model_summary": summary,
+        "messages": messages,
+    }
+
+
+@router.post("/{room_id}/end")
+def end_room(room_id: str, request: Request) -> dict[str, Any]:
+    """Mark a discussion room ended and persist ``ended_at`` in SQLite."""
+    store = _get_store(request)
+    updated = store.end_voice_room(room_id)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"room '{room_id}' not found")
+    return {
+        "ok": True,
+        "room": updated,
+    }

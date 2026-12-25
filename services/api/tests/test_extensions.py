@@ -13,6 +13,28 @@ from fastapi.testclient import TestClient
 from loka_api import create_app
 
 
+@pytest.fixture(autouse=True)
+def isolated_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every unit test isolated in :memory: SQLite with no ambient provider keys."""
+    monkeypatch.setenv("LOKA_SQLITE_PATH", ":memory:")
+    monkeypatch.setenv("LOKA_ENV", "development")
+    for var in (
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "ELEVENLABS_API_KEY",
+        "RESEND_API_KEY",
+        "SMTP_HOST",
+        "SMTP_USER",
+        "SMTP_PASS",
+        "LOKA_SMTP_HOST",
+        "LOKA_SMTP_USER",
+        "LOKA_SMTP_PASS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.fixture
 def client() -> TestClient:
     return TestClient(create_app())
@@ -473,15 +495,20 @@ def test_auth_send_verify_twin_and_me_flow(
 ) -> None:
     monkeypatch.delenv("LOKA_SMTP_HOST", raising=False)
 
-    # 1. Send code in local dev preview mode
+    # 1. Send code in local dev preview mode (HMAC-SHA256 stored, never plaintext)
     send_resp = client.post("/api/v1/auth/send-code", json={"email": "Alice.Wang@Example.com"})
     assert send_resp.status_code == 200
     send_body = send_resp.json()
     assert send_body["ok"] is True
     assert send_body["email"] == "alice.wang@example.com"
+    assert send_body["delivery_status"] == "dev_mode_no_email_provider"
     assert send_body["delivery_mode"] == "dev_preview"
     dev_code = send_body["dev_code"]
     assert len(dev_code) == 6 and dev_code.isdigit()
+    stored_code = client.app.state.ext_store.get_auth_code("alice.wang@example.com")  # type: ignore[union-attr]
+    assert stored_code is not None
+    assert stored_code["code_hash"] != dev_code
+    assert len(stored_code["code_hash"]) == 64
 
     # 2. Wrong code rejected while active code exists
     wrong_code = "000000" if dev_code != "000000" else "999999"
@@ -491,7 +518,7 @@ def test_auth_send_verify_twin_and_me_flow(
     )
     assert bad_resp.status_code == 400
 
-    # 3. Valid code verifies, clears pending code, and creates user profile
+    # 3. Valid code verifies, marks code used, creates user profile & issues Bearer token
     ver_resp = client.post(
         "/api/v1/auth/verify",
         json={"email": "alice.wang@example.com", "code": dev_code},
@@ -499,14 +526,33 @@ def test_auth_send_verify_twin_and_me_flow(
     assert ver_resp.status_code == 200
     ver_body = ver_resp.json()
     assert ver_body["ok"] is True
+    assert ver_body["token"]
+    assert ver_body["token_type"] == "bearer"
     user = ver_body["user"]
     assert user["user_id"].startswith("usr_")
+    assert user["account_id"] == user["user_id"]
     assert user["email"] == "alice.wang@example.com"
     assert user["name"] == "Alice Wang"
     assert user["twin_name"] == ""
     assert user["onboarded"] is False
     assert user["created_at"]
-    assert client.app.state.ext_store.get_auth_code("alice.wang@example.com") is None  # type: ignore[union-attr]
+    used_code = client.app.state.ext_store.get_auth_code("alice.wang@example.com")  # type: ignore[union-attr]
+    assert used_code is not None and used_code["used"] is True
+
+    # Replay of used OTP is rejected
+    replay_resp = client.post(
+        "/api/v1/auth/verify",
+        json={"email": "alice.wang@example.com", "code": dev_code},
+    )
+    assert replay_resp.status_code == 400
+
+    # Bearer token works on /api/v1/auth/me
+    me_bearer = client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {ver_body['token']}"},
+    )
+    assert me_bearer.status_code == 200
+    assert me_bearer.json()["user"]["account_id"] == user["account_id"]
 
     # 4. Twin name validation (empty & >24 chars rejected)
     bad_empty = client.put(
@@ -664,13 +710,16 @@ def test_invites_queued_relay_dedupe_and_query(
     b1 = r1.json()
     assert b1["ok"] is True
     assert b1["sent_count"] == 2
-    assert b1["delivery_mode"] == "queued_relay"
+    assert b1["delivery_status"] == "queued_provider_unconfigured"
+    assert b1["delivery_mode"] == "queued_provider_unconfigured"
     assert len(b1["invites"]) == 2
 
     first, second = b1["invites"]
     assert first["recipient_email"] == "perbhat.kumar@anchorhead.ai"
     assert first["email_inferred"] is True
-    assert first["delivery_mode"] == "queued_relay"
+    assert first["delivery_status"] == "queued_provider_unconfigured"
+    assert first["status"] == "queued"
+    assert first["accept_token"]
     assert first["subject"]
     assert first["body_preview"]
     assert first["join_url"] == "https://app.loka.chat/rooms/room-ai-sec"
@@ -781,7 +830,8 @@ def test_invites_smtp_success_and_graceful_degradation(
     )
     assert fb_resp.status_code == 200
     fb_body = fb_resp.json()
-    assert fb_body["delivery_mode"] == "queued_relay"
+    assert fb_body["delivery_status"] == "queued_provider_error"
+    assert fb_body["delivery_mode"] == "queued_provider_error"
     assert fb_body["sent_count"] == 1
     assert "SMTP connection refused" in fb_body["invites"][0]["smtp_error"]
 
@@ -1277,3 +1327,552 @@ def test_github_agents_aggregator(
     assert r_refresh.json()["ok"] is True
     assert r_refresh.json()["refreshed"] is False
     assert r_refresh.json()["agents"][0]["stars"] == 396_779
+
+
+# ---------------------------------------------------------------------------
+# 9. Production-grade persistence, real W(q,t) rooms, honest LLM/TTS 503,
+#    Trust Passport ledger, twin permissions, Resend invites & WebRTC signals
+# ---------------------------------------------------------------------------
+
+
+def test_sqlite_wal_restart_persistence_across_create_app(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "loka_studio.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_path))
+
+    app1 = create_app()
+    assert app1.state.ext_store.journal_mode == "wal"
+    c1 = TestClient(app1)
+
+    # Create account + session + twin name
+    code = c1.post("/api/v1/auth/send-code", json={"email": "prod@loka.chat"}).json()["dev_code"]
+    ver = c1.post(
+        "/api/v1/auth/verify",
+        json={"email": "prod@loka.chat", "code": code, "nostr_pubkey": "a" * 64},
+    ).json()
+    token = ver["token"]
+    account_id = ver["user"]["account_id"]
+    c1.put(
+        "/api/v1/auth/twin",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"twin_name": "Athena"},
+    )
+
+    # Save twin permissions
+    perm_resp = c1.put(
+        "/api/v1/twin/permissions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "scopes": {"calendar_readonly": True, "github_readonly": True},
+            "actions": {"auto_find_peers": True},
+        },
+    )
+    assert perm_resp.status_code == 200
+
+    # Create room + commitment
+    room_resp = c1.post(
+        "/api/v1/rooms",
+        json={
+            "account_id": account_id,
+            "topic": "Persistent WAL room compilation",
+            "twin_name": "Athena",
+            "participants": [{"name": "Perbhat Kumar", "role": "Founder/CEO", "org": "Anchorhead"}],
+        },
+    )
+    assert room_resp.status_code == 200
+    room_id = room_resp.json()["room"]["room_id"]
+
+    cmt_resp = c1.post(
+        "/api/v1/passport/commitments",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "counterparty": "Anchorhead Labs",
+            "amount_usd": 2000,
+            "criterion": "Deliver benchmark suite PR",
+            "due_date": "2026-12-31",
+            "predicted_prob": 0.9,
+        },
+    )
+    assert cmt_resp.status_code == 200
+
+    # Simulate process restart with a brand new create_app() against the same SQLite WAL file
+    app2 = create_app()
+    c2 = TestClient(app2)
+
+    me = c2.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+    assert me.json()["user"]["twin_name"] == "Athena"
+    assert me.json()["user"]["nostr_pubkey"] == "a" * 64
+
+    perms = c2.get("/api/v1/twin/permissions", headers={"Authorization": f"Bearer {token}"})
+    assert perms.status_code == 200
+    assert perms.json()["scopes"]["calendar_readonly"] is True
+    assert perms.json()["scopes"]["github_readonly"] is True
+    assert perms.json()["scopes"]["email_readonly"] is False
+    assert perms.json()["actions"]["auto_find_peers"] is True
+    assert perms.json()["actions"]["auto_sign_commitments"] is False
+
+    room_loaded = c2.get(f"/api/v1/rooms/{room_id}")
+    assert room_loaded.status_code == 200
+    assert room_loaded.json()["room"]["topic"] == "Persistent WAL room compilation"
+    assert len(room_loaded.json()["room"]["world_manifest_hash"]) == 64
+
+    passport_loaded = c2.get(
+        "/api/v1/passport/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert passport_loaded.status_code == 200
+    assert passport_loaded.json()["passport"]["total_commitments"] == 1
+    assert passport_loaded.json()["passport"]["open_commitments"] == 1
+
+
+def test_rooms_compile_real_wqt_from_ontology_and_end_lifecycle(client: TestClient) -> None:
+    created = client.post(
+        "/api/v1/rooms",
+        json={
+            "account_id": "me",
+            "idea_id": "idea-99",
+            "topic": "Agent sandbox latency vs isolation",
+            "twin_name": "Nora",
+            "user_name": "Alice",
+            "participants": [
+                {
+                    "key": "anchorhead.ai|Perbhat Kumar",
+                    "name": "Perbhat Kumar",
+                    "org": "Anchorhead",
+                },
+                {"key": "github:agent|openclaw", "name": "OpenClaw", "kind": "agent"},
+            ],
+        },
+    )
+    assert created.status_code == 200
+    body = created.json()
+    assert body["ok"] is True
+    room = body["room"]
+    assert room["status"] == "active"
+    assert len(room["world_manifest_hash"]) == 64
+
+    wqt = room["world_model"]["wqt"]
+    derived = room["world_model"]["derived"]
+    assert derived["entity_count"] >= 4
+    assert derived["relation_count"] >= 5
+    assert wqt["scenario_id"].startswith("scn-")
+    assert wqt["manifest"]["omega_version"]
+    assert wqt["manifest"]["state_snapshot_hash"]
+    assert len(wqt["causal_slice"]) >= 1
+
+    listed = client.get("/api/v1/rooms", params={"account_id": "me"})
+    assert listed.status_code == 200
+    assert listed.json()["count"] == 1
+
+    ended = client.post(f"/api/v1/rooms/{room['room_id']}/end")
+    assert ended.status_code == 200
+    assert ended.json()["room"]["status"] == "ended"
+    assert ended.json()["room"]["ended_at"] is not None
+
+
+def test_llm_gateway_honest_503_when_unconfigured_and_real_byok_turn(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from loka_api.extensions import llm_gateway
+
+    # Point Ollama probe to an unreachable address so test never depends on host Ollama
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:1")
+
+    # 1. /api/v1/system/integrations honestly reports unconfigured live services
+    integ = client.get("/api/v1/system/integrations")
+    assert integ.status_code == 200
+    ib = integ.json()
+    assert ib["database"]["ok"] is True
+    assert ib["database"]["engine"] == "sqlite_wal"
+    assert ib["world_compiler"]["ok"] is True
+    assert ib["llm"]["configured"] is False
+    assert ib["llm"]["active_provider"] is None
+    assert ib["email"]["configured"] is False
+    assert ib["tts"]["configured"] is False
+    assert ib["webrtc_signaling"]["mode"] == "sse_sdp_ice"
+    assert "wss://relay.damus.io" in ib["nostr_relays"]
+
+    # 2. /api/v1/chat/turn returns honest 503 LLM_NOT_CONFIGURED (never canned fake text)
+    r503 = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-no-llm",
+            "speaker_name": "Nora",
+            "topic": "Sandbox boundary",
+            "user_message": "What should we benchmark first?",
+        },
+    )
+    assert r503.status_code == 503
+    assert r503.json()["ok"] is False
+    assert r503.json()["code"] == "LLM_NOT_CONFIGURED"
+
+    # 3. /api/v1/voice/tts returns honest 503 TTS_NOT_CONFIGURED
+    tts503 = client.post("/api/v1/voice/tts", json={"text": "Hello room", "voice": "alloy"})
+    assert tts503.status_code == 503
+    assert tts503.json()["code"] == "TTS_NOT_CONFIGURED"
+
+    # 4. With BYOK key, /api/v1/chat/turn injects W(q,t) + twin_training and persists messages
+    room = client.post(
+        "/api/v1/rooms",
+        json={"account_id": "me", "topic": "Deterministic agent evals", "twin_name": "Nora"},
+    ).json()["room"]
+    client.post(
+        "/api/v1/twin/training",
+        json={
+            "user_id": "me",
+            "room_id": room["room_id"],
+            "topic": "Deterministic agent evals",
+            "entries": [
+                {
+                    "source": "user",
+                    "speaker": "Alice",
+                    "conclusion": "Always gate tool execution on replayable traces.",
+                }
+            ],
+        },
+    )
+
+    captured_requests: list[dict[str, Any]] = []
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Start by replaying 50 production tool traces in isolation."
+                        }
+                    }
+                ]
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, timeout: float = 45.0) -> None:
+            self.timeout = timeout
+
+        async def __aenter__(self) -> FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            json: dict[str, Any] | None = None,
+            params: dict[str, str] | None = None,
+        ) -> FakeResp:
+            captured_requests.append({"url": url, "headers": headers or {}, "json": json or {}})
+            return FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    _ = llm_gateway
+
+    ok_turn = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": room["room_id"],
+            "account_id": "me",
+            "speaker_key": "twin:nora",
+            "speaker_name": "Nora",
+            "speaker_role": "1:1 Personal Twin",
+            "topic": "Deterministic agent evals",
+            "user_message": "Where should we start our eval suite?",
+            "provider": "openai_compatible",
+            "api_key": "sk-ephemeral-byok-secret",
+            "base_url": "https://api.example.test/v1",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert ok_turn.status_code == 200
+    tb = ok_turn.json()
+    assert tb["ok"] is True
+    assert tb["provider"] == "openai_compatible"
+    assert tb["model"] == "gpt-4o-mini"
+    assert "replaying 50 production tool traces" in tb["reply_message"]["content"]
+
+    # System prompt grounded in real W(q,t) + twin_training
+    sys_prompt = captured_requests[0]["json"]["messages"][0]["content"]
+    assert "Compiled Scenario World Model W(q,t)" in sys_prompt
+    assert "Always gate tool execution on replayable traces." in sys_prompt
+
+    # Both turns persisted in SQLite room_messages (and BYOK key is never stored)
+    loaded_room = client.get(f"/api/v1/rooms/{room['room_id']}").json()
+    assert len(loaded_room["messages"]) == 2
+    assert "sk-ephemeral-byok-secret" not in json.dumps(loaded_room)
+
+
+def test_passport_starts_honestly_at_zero_and_tiers_up_and_down(client: TestClient) -> None:
+    # 1. Brand-new user starts strictly at 0 fulfilled, $0 volume, Tier 0, $5,000 base limit
+    initial = client.get("/api/v1/passport/me", params={"account_id": "fresh-user"}).json()
+    p0 = initial["passport"]
+    assert p0["fulfilled_count"] == 0
+    assert p0["verified_volume_usd"] == 0.0
+    assert p0["unique_counterparties"] == 0
+    assert p0["tier"] == 0
+    assert p0["credit_limit_usd"] == 5000.0
+    assert p0["single_tx_cap_usd"] == 0.0
+    assert p0["brier_score"] is None
+
+    # 2. First verified on-time commitment -> Tier 1 ($15,000), single_tx_cap <= 30% volume
+    c1 = client.post(
+        "/api/v1/passport/commitments",
+        json={
+            "account_id": "fresh-user",
+            "counterparty": "Anchorhead",
+            "amount_usd": 10000,
+            "criterion": "Deliver eval harness",
+            "due_date": "2026-12-30",
+            "predicted_prob": 0.9,
+        },
+    ).json()["commitment"]
+    assert c1["prev_hash"] == "0" * 64
+    open_digest = c1["digest_sha256"]
+
+    v1 = client.post(
+        f"/api/v1/passport/commitments/{c1['commitment_id']}/verify",
+        json={"status": "fulfilled_on_time"},
+    ).json()
+    assert v1["commitment"]["digest_sha256"] != open_digest
+    p1 = v1["passport"]
+    assert p1["tier"] == 1
+    assert p1["credit_limit_usd"] == 15000.0
+    assert p1["verified_volume_usd"] == 10000.0
+    assert p1["single_tx_cap_usd"] == 3000.0  # 30% of $10,000
+
+    # 3. 4 more consecutive on-time fulfillments (streak=5) -> Tier 2 ($30,000)
+    prev_digest = v1["commitment"]["digest_sha256"]
+    for i in range(4):
+        ci = client.post(
+            "/api/v1/passport/commitments",
+            json={
+                "account_id": "fresh-user",
+                "counterparty": f"Peer-{i}",
+                "amount_usd": 5000,
+                "criterion": f"Milestone {i}",
+                "due_date": "2026-12-31",
+                "predicted_prob": 0.95,
+            },
+        ).json()["commitment"]
+        assert ci["prev_hash"] == prev_digest
+        vi = client.post(
+            f"/api/v1/passport/commitments/{ci['commitment_id']}/verify",
+            json={"status": "fulfilled_on_time"},
+        ).json()
+        prev_digest = vi["commitment"]["digest_sha256"]
+
+    p5 = client.get("/api/v1/passport/me", params={"account_id": "fresh-user"}).json()["passport"]
+    assert p5["fulfilled_on_time_count"] == 5
+    assert p5["on_time_streak"] == 5
+    assert p5["tier"] == 2
+    assert p5["credit_limit_usd"] == 30000.0
+    assert p5["single_tx_cap_usd"] == 9000.0  # 30% of $30,000
+
+    # 4. 1 default drops 2 tiers (Tier 2 -> Tier 0, $5,000) and resets streak
+    c_def = client.post(
+        "/api/v1/passport/commitments",
+        json={
+            "account_id": "fresh-user",
+            "counterparty": "DefaultPeer",
+            "amount_usd": 2000,
+            "criterion": "Missed delivery",
+            "due_date": "2026-12-31",
+            "predicted_prob": 0.8,
+        },
+    ).json()["commitment"]
+    v_def = client.post(
+        f"/api/v1/passport/commitments/{c_def['commitment_id']}/verify",
+        json={"status": "defaulted"},
+    ).json()["passport"]
+    assert v_def["tier"] == 0
+    assert v_def["credit_limit_usd"] == 5000.0
+    assert v_def["on_time_streak"] == 0
+    assert v_def["defaulted_count"] == 1
+
+
+def test_invite_accept_token_and_resend_live_delivery(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    class FakeResendResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_post(
+        url: str,
+        headers: dict[str, str] | None = None,
+        json: dict[str, Any] | None = None,
+        timeout: float = 10.0,
+    ) -> FakeResendResp:
+        sent_payloads.append({"url": url, "json": json or {}})
+        return FakeResendResp()
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_live_test_key")
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    inv_resp = client.post(
+        "/api/v1/invites/email",
+        json={
+            "room_id": "room-resend",
+            "topic": "Agent security evals",
+            "sender_name": "Alice",
+            "twin_name": "Nora",
+            "recipients": [
+                {
+                    "key": "anchorhead.ai|Perbhat Kumar",
+                    "name": "Perbhat Kumar",
+                    "email": "perbhat@anchorhead.ai",
+                }
+            ],
+        },
+    )
+    assert inv_resp.status_code == 200
+    body = inv_resp.json()
+    assert body["delivery_status"] == "sent_via_resend"
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["url"] == "https://api.resend.com/emails"
+
+    inv = body["invites"][0]
+    bad_tok = client.post(
+        f"/api/v1/invites/{inv['invite_id']}/accept",
+        json={"accept_token": "wrong-token"},
+    )
+    assert bad_tok.status_code == 403
+
+    good_tok = client.post(
+        f"/api/v1/invites/{inv['invite_id']}/accept",
+        json={"accept_token": inv["accept_token"]},
+    )
+    assert good_tok.status_code == 200
+    assert good_tok.json()["invite"]["follow_up_status"] == "joined"
+    assert good_tok.json()["call"]["status"] == "ringing"
+
+
+def test_webrtc_call_signaling_persisted_and_sse_broadcast() -> None:
+    """WebRTC SDP/ICE signals persist to SQLite and push real-time ``call.signal`` over SSE."""
+    import httpx
+
+    app = create_app()
+
+    async def _run_signal_flow() -> tuple[list[tuple[str, dict[str, Any]]], list[dict[str, Any]]]:
+        received: list[tuple[str, dict[str, Any]]] = []
+        connected_evt = asyncio.Event()
+        done_evt = asyncio.Event()
+        disconnect_gate = asyncio.Event()
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/v1/calls/stream/me",
+            "raw_path": b"/api/v1/calls/stream/me",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12347),
+            "server": ("testserver", 80),
+        }
+
+        async def receive() -> dict[str, Any]:
+            await disconnect_gate.wait()
+            return {"type": "http.disconnect"}
+
+        buffer = ""
+
+        async def send(message: dict[str, Any]) -> None:
+            nonlocal buffer
+            if message["type"] == "http.response.body":
+                buffer += message.get("body", b"").decode("utf-8")
+                while "\n\n" in buffer:
+                    frame, buffer = buffer.split("\n\n", 1)
+                    ev_name = ""
+                    ev_data = ""
+                    for line in frame.splitlines():
+                        if line.startswith("event:"):
+                            ev_name = line.split(":", 1)[1].strip()
+                        elif line.startswith("data:"):
+                            ev_data = line.split(":", 1)[1].strip()
+                    if ev_name and ev_data:
+                        received.append((ev_name, json.loads(ev_data)))
+                        if ev_name == "connected":
+                            connected_evt.set()
+                        if len(received) >= 4:
+                            done_evt.set()
+                            disconnect_gate.set()
+
+        sse_task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.wait_for(connected_evt.wait(), timeout=3.0)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            inv = await ac.post(
+                "/api/v1/calls/invite",
+                json={
+                    "caller_key": "peer-webrtc",
+                    "caller_name": "Perbhat Kumar",
+                    "callee_id": "me",
+                    "topic": "WebRTC voice sync",
+                },
+            )
+            call_id = inv.json()["call_id"]
+
+            s1 = await ac.post(
+                f"/api/v1/calls/{call_id}/signal",
+                json={
+                    "sender_id": "peer-webrtc",
+                    "signal_type": "offer",
+                    "payload": {"sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n", "type": "offer"},
+                },
+            )
+            assert s1.status_code == 200
+            assert s1.json()["delivered_subscribers"] == 1
+
+            s2 = await ac.post(
+                f"/api/v1/calls/{call_id}/signal",
+                json={
+                    "sender_id": "peer-webrtc",
+                    "signal_type": "ice",
+                    "payload": {
+                        "candidate": "candidate:1 1 UDP 2122252543 10.0.0.1 54321 typ host"
+                    },
+                },
+            )
+            assert s2.status_code == 200
+
+            listed = await ac.get(f"/api/v1/calls/{call_id}/signals")
+            assert listed.status_code == 200
+            persisted_signals = listed.json()["signals"]
+
+        await asyncio.wait_for(done_evt.wait(), timeout=3.0)
+        await asyncio.wait_for(sse_task, timeout=3.0)
+        return received, persisted_signals
+
+    events, signals = asyncio.run(_run_signal_flow())
+    assert [name for name, _ in events] == [
+        "connected",
+        "call.incoming",
+        "call.signal",
+        "call.signal",
+    ]
+    assert events[2][1]["signal_type"] == "offer"
+    assert events[3][1]["signal_type"] == "ice"
+    assert len(signals) == 2
+    assert [s["seq"] for s in signals] == [1, 2]

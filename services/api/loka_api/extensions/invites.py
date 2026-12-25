@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import smtplib
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,7 @@ from email.message import EmailMessage
 from typing import Any, Literal
 from urllib.parse import quote
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
@@ -102,6 +104,7 @@ class EmailInviteRequest(BaseModel):
 class ConfirmJoinRequest(BaseModel):
     callee_id: str | None = None
     ttl_seconds: int = Field(default=45, ge=5, le=3600)
+    accept_token: str | None = None
 
 
 class InviteAnalyzeRequest(BaseModel):
@@ -784,19 +787,64 @@ def _run_recipient_analysis(
 
 
 def _smtp_credentials() -> tuple[str, int, str, str, str, bool] | None:
-    host = os.environ.get("LOKA_SMTP_HOST", "").strip()
-    user = os.environ.get("LOKA_SMTP_USER", "").strip()
-    password = os.environ.get("LOKA_SMTP_PASS", "").strip()
+    host = (
+        os.environ.get("SMTP_HOST", "").strip()
+        or os.environ.get("LOKA_SMTP_HOST", "").strip()
+    )
+    user = (
+        os.environ.get("SMTP_USER", "").strip()
+        or os.environ.get("LOKA_SMTP_USER", "").strip()
+    )
+    password = (
+        os.environ.get("SMTP_PASS", "").strip()
+        or os.environ.get("LOKA_SMTP_PASS", "").strip()
+    )
     if not (host and user and password):
         return None
-    port = int(os.environ.get("LOKA_SMTP_PORT", "587").strip() or "587")
-    sender = os.environ.get("LOKA_SMTP_FROM", "").strip() or user
+    port = int(
+        (os.environ.get("SMTP_PORT") or os.environ.get("LOKA_SMTP_PORT") or "587").strip() or "587"
+    )
+    sender = (
+        os.environ.get("EMAIL_FROM", "").strip()
+        or os.environ.get("LOKA_SMTP_FROM", "").strip()
+        or user
+    )
     use_tls = os.environ.get("LOKA_SMTP_USE_TLS", "true").strip().lower() not in {
         "0",
         "false",
         "no",
     }
     return host, port, user, password, sender, use_tls
+
+
+def _send_email_resend(
+    *,
+    api_key: str,
+    to_email: str,
+    subject: str,
+    body: str,
+) -> tuple[bool, str | None]:
+    sender = os.environ.get("EMAIL_FROM", "").strip() or "Loka <no-reply@loka.chat>"
+    try:
+        resp = httpx.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "from": sender,
+                "to": [to_email],
+                "subject": subject,
+                "text": body,
+            },
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        return True, None
+    except Exception as exc:
+        safe = str(exc).replace(api_key, "[REDACTED]")
+        return False, safe
 
 
 def _send_email_smtp(
@@ -896,8 +944,9 @@ def analyze_invite_reach(payload: InviteAnalyzeRequest) -> dict[str, Any]:
 
 @router.post("/email")
 def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[str, Any]:
-    """Dispatch enriched peer invites via SMTP when configured, else store relay receipts."""
+    """Dispatch peer invites via Resend/SMTP when configured, else honestly mark unconfigured."""
     store = _get_store(request)
+    resend_key = os.environ.get("RESEND_API_KEY", "").strip()
     creds = _smtp_credentials()
 
     base_url = os.environ.get("LOKA_APP_BASE_URL", "https://app.loka.chat").rstrip("/")
@@ -909,14 +958,16 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
 
     invites: list[dict[str, Any]] = []
     sent_count = 0
-    seen_modes: set[str] = set()
+    seen_statuses: set[str] = set()
 
     for recipient in payload.recipients:
         existing = store.get_email_invite(payload.room_id, recipient.key)
         if existing is not None:
             deduped = dict(existing)
             deduped["deduplicated"] = True
-            seen_modes.add(str(deduped.get("delivery_mode", "queued_relay")))
+            seen_statuses.add(
+                str(deduped.get("delivery_status", "queued_provider_unconfigured"))
+            )
             invites.append(deduped)
             continue
 
@@ -944,12 +995,30 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
         inferred = bool(profile["email_inferred"])
         subject = str(copy_pack["subject"])
         body_preview = str(copy_pack["body"])
+        accept_token = secrets.token_urlsafe(24)
 
-        delivery_mode = "queued_relay"
+        delivery_status = "queued_provider_unconfigured"
+        delivery_mode = "queued_provider_unconfigured"
         status = "queued"
         smtp_error: str | None = None
 
-        if creds is not None and profile["email_available"]:
+        if resend_key and profile["email_available"]:
+            delivered, err = _send_email_resend(
+                api_key=resend_key,
+                to_email=to_email,
+                subject=subject,
+                body=body_preview,
+            )
+            if delivered:
+                delivery_status = "sent_via_resend"
+                delivery_mode = "resend"
+                status = "sent"
+            else:
+                delivery_status = "queued_provider_error"
+                delivery_mode = "queued_provider_error"
+                status = "queued"
+                smtp_error = err
+        elif creds is not None and profile["email_available"]:
             delivered, err = _send_email_smtp(
                 creds=creds,
                 to_email=to_email,
@@ -957,15 +1026,18 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
                 body=body_preview,
             )
             if delivered:
+                delivery_status = "sent_via_smtp"
                 delivery_mode = "smtp"
                 status = "sent"
             else:
-                delivery_mode = "queued_relay"
+                delivery_status = "queued_provider_error"
+                delivery_mode = "queued_provider_error"
                 status = "queued"
                 smtp_error = err
 
         record: dict[str, Any] = {
             "invite_id": f"inv_{uuid.uuid4().hex[:12]}",
+            "accept_token": accept_token,
             "room_id": payload.room_id,
             "recipient_key": recipient.key,
             "recipient_name": str(profile["name"]),
@@ -992,6 +1064,7 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
             "avatar_url": profile["avatar_url"],
             "callee_id": payload.callee_id.strip() or "me",
             "join_url": join_url,
+            "delivery_status": delivery_status,
             "delivery_mode": delivery_mode,
             "status": status,
             "follow_up_status": "outreach_active",
@@ -1007,19 +1080,34 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
         out["deduplicated"] = not created
         if created:
             sent_count += 1
-        seen_modes.add(str(out.get("delivery_mode", "queued_relay")))
+        seen_statuses.add(str(out.get("delivery_status", "queued_provider_unconfigured")))
         invites.append(out)
 
-    if not seen_modes:
-        overall_mode = "smtp" if creds is not None else "queued_relay"
-    elif seen_modes == {"smtp"}:
-        overall_mode = "smtp"
+    if not seen_statuses:
+        overall_status = (
+            "sent_via_resend"
+            if resend_key
+            else ("sent_via_smtp" if creds is not None else "queued_provider_unconfigured")
+        )
+    elif seen_statuses == {"sent_via_resend"}:
+        overall_status = "sent_via_resend"
+    elif seen_statuses == {"sent_via_smtp"}:
+        overall_status = "sent_via_smtp"
+    elif "queued_provider_error" in seen_statuses:
+        overall_status = "queued_provider_error"
     else:
-        overall_mode = "queued_relay"
+        overall_status = "queued_provider_unconfigured"
+
+    overall_mode = (
+        "resend"
+        if overall_status == "sent_via_resend"
+        else ("smtp" if overall_status == "sent_via_smtp" else overall_status)
+    )
 
     return {
         "ok": True,
         "sent_count": sent_count,
+        "delivery_status": overall_status,
         "delivery_mode": overall_mode,
         "invites": invites,
     }
@@ -1041,19 +1129,25 @@ def list_email_invites(
     }
 
 
+@router.post("/{invite_id}/accept")
 @router.post("/{invite_id}/confirm-join")
 async def confirm_invite_join(
     invite_id: str,
     request: Request,
     payload: ConfirmJoinRequest | None = None,
 ) -> dict[str, Any]:
-    """Mark an invited peer as joined and immediately trigger a live ``call.incoming`` ring."""
+    """Accept an invite (validating accept_token when provided) and trigger ``call.incoming``."""
     store = _get_store(request)
     broker = _get_call_broker(request)
 
     existing = store.get_email_invite_by_id(invite_id)
     if existing is None:
         raise HTTPException(status_code=404, detail=f"invite '{invite_id}' not found")
+
+    if payload is not None and payload.accept_token is not None:
+        expected_token = str(existing.get("accept_token", ""))
+        if expected_token and payload.accept_token.strip() != expected_token:
+            raise HTTPException(status_code=403, detail="Invalid invite accept_token")
 
     now = datetime.now(UTC)
     now_iso = now.isoformat()
