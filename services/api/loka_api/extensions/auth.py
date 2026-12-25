@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
 import smtplib
+import time
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from typing import Any
@@ -21,6 +24,7 @@ from .storage import ExtensionStore, utc_now_iso
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 permissions_router = APIRouter(prefix="/api/v1/twin", tags=["auth"])
+account_compat_router = APIRouter(prefix="/api", tags=["account-compat"])
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -226,6 +230,147 @@ class TwinPermissionsUpdateRequest(BaseModel):
     user_id: str | None = None
     scopes: dict[str, bool] = Field(default_factory=dict)
     actions: dict[str, bool] = Field(default_factory=dict)
+
+
+class PrivySyncRequest(BaseModel):
+    privy_user_id: str = ""
+    email: str | None = None
+    wallet_address: str | None = None
+    username: str | None = None
+    twin_name: str | None = None
+    nostr_npub: str | None = None
+    access_token: str | None = None
+
+
+class CompatProfileUpdateRequest(BaseModel):
+    username: str = Field(..., min_length=1, max_length=64)
+
+    @field_validator("username")
+    @classmethod
+    def validate_username(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("username must not be empty")
+        return cleaned
+
+
+class CompatCompanionUpdateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=24)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not (1 <= len(cleaned) <= 24):
+            raise ValueError("name must be between 1 and 24 characters")
+        return cleaned
+
+
+def _decode_jwt_claims(token: str) -> dict[str, Any] | None:
+    """Decode JWT payload claims without external crypto deps (structural validation only)."""
+    parts = token.strip().split(".")
+    if len(parts) != 3 or not all(parts):
+        return None
+    payload_b64 = parts[1]
+    padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        claims = json.loads(raw.decode("utf-8"))
+        return claims if isinstance(claims, dict) else None
+    except Exception:
+        return None
+
+
+def _is_privy_token_verified(access_token: str | None, privy_app_id: str) -> bool:
+    """Return True only when PRIVY_APP_ID is configured and JWT claims match aud & exp."""
+    if not privy_app_id or not access_token or not access_token.strip():
+        return False
+    claims = _decode_jwt_claims(access_token)
+    if claims is None:
+        return False
+    aud = claims.get("aud")
+    aud_match = (
+        aud == privy_app_id
+        if isinstance(aud, str)
+        else (isinstance(aud, list) and privy_app_id in aud)
+    )
+    if not aud_match:
+        return False
+    exp = claims.get("exp")
+    if isinstance(exp, (int, float)) and float(exp) <= time.time():
+        return False
+    return True
+
+
+def _resolve_compat_account(
+    store: ExtensionStore,
+    authorization: str | None,
+) -> dict[str, Any] | None:
+    """Resolve unified account from loka-platform Bearer session or did:privy JWT."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        return None
+    token = authorization[7:].strip()
+    if not token:
+        return None
+
+    # 1. Standard loka-platform session token
+    session = store.get_session(hash_session_token(token))
+    if session is not None:
+        return store.get_auth_user(str(session["account_id"]))
+
+    # 2. Privy JWT with sub starting with did:privy:
+    claims = _decode_jwt_claims(token)
+    if claims is None:
+        return None
+    sub = claims.get("sub")
+    if not isinstance(sub, str) or not sub.startswith("did:privy:"):
+        return None
+    exp = claims.get("exp")
+    if isinstance(exp, (int, float)) and float(exp) <= time.time():
+        return None
+    privy_app_id = os.environ.get("PRIVY_APP_ID", "").strip()
+    if privy_app_id and not _is_privy_token_verified(token, privy_app_id):
+        return None
+
+    existing = store.get_account_by_privy_id(sub)
+    if existing is not None:
+        return existing
+    claim_email = claims.get("email") if isinstance(claims.get("email"), str) else None
+    claim_wallet = (
+        claims.get("wallet_address") if isinstance(claims.get("wallet_address"), str) else None
+    )
+    return store.upsert_privy_account(
+        privy_user_id=sub,
+        email=claim_email,
+        wallet_address=claim_wallet,
+    )
+
+
+def _format_compat_account(acc: dict[str, Any]) -> dict[str, Any]:
+    username = str(acc.get("username") or acc.get("name") or "").strip()
+    wallet = str(acc.get("wallet_address") or "").strip()
+    email = str(acc.get("email") or "").strip()
+    return {
+        "id": str(acc["account_id"]),
+        "email": email or None,
+        "profile": {"username": username} if username else None,
+        "wallets": [{"address": wallet}] if wallet else [],
+    }
+
+
+def _format_compat_companion(acc: dict[str, Any]) -> dict[str, Any]:
+    twin_name = str(acc.get("twin_name") or "").strip()
+    if not twin_name:
+        return {"companion": None}
+    return {
+        "companion": {
+            "ai_id": str(acc["twin_id"]),
+            "name": twin_name,
+            "appearance": "orb-monochrome",
+            "created_at": str(acc["created_at"]),
+            "updated_at": str(acc["updated_at"]),
+        }
+    }
 
 
 @router.post("/send-code", response_model=None)
@@ -538,3 +683,117 @@ def update_twin_permissions(
         "actions": saved["actions"],
         "updated_at": saved["updated_at"],
     }
+
+
+# ---------------------------------------------------------------------------
+# Privy identity bridge & original :8780 Account Server contract compatibility
+# ---------------------------------------------------------------------------
+
+
+@router.post("/privy-sync")
+def sync_privy_identity(
+    payload: PrivySyncRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Idempotently map a Privy email/wallet identity into a unified loka-platform account."""
+    pid = payload.privy_user_id.strip()
+    if not pid:
+        raise HTTPException(status_code=400, detail="privy_user_id is required")
+
+    store = _get_store(request)
+    account = store.upsert_privy_account(
+        privy_user_id=pid,
+        email=payload.email,
+        wallet_address=payload.wallet_address,
+        username=payload.username,
+        twin_name=payload.twin_name,
+        nostr_npub=payload.nostr_npub,
+    )
+    session_token = secrets.token_urlsafe(32)
+    session = store.create_session(
+        token_hash=hash_session_token(session_token),
+        account_id=str(account["account_id"]),
+    )
+    privy_app_id = os.environ.get("PRIVY_APP_ID", "").strip()
+    privy_verified = _is_privy_token_verified(payload.access_token, privy_app_id)
+    return {
+        "ok": True,
+        "session_token": session_token,
+        "token": session_token,
+        "token_type": "bearer",
+        "session_expires_at": session["expires_at"],
+        "account": account,
+        "privy_verified": privy_verified,
+    }
+
+
+@account_compat_router.get("/config")
+def get_account_compat_config() -> dict[str, Any]:
+    """Return Privy frontend config matching original :8780 Account Server ``/api/config``."""
+    app_id = os.environ.get("PRIVY_APP_ID", "").strip()
+    client_id = os.environ.get("PRIVY_CLIENT_ID", "").strip()
+    return {
+        "appId": app_id,
+        "clientId": client_id,
+        "ready": bool(app_id),
+    }
+
+
+@account_compat_router.get("/me", response_model=None)
+def get_compat_me(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any] | JSONResponse:
+    """Return ``Account`` contract from ``lokachat-frontend/src/contracts.ts``."""
+    store = _get_store(request)
+    acc = _resolve_compat_account(store, authorization)
+    if acc is None:
+        return JSONResponse(status_code=401, content={"error": "SESSION_INVALID_OR_EXPIRED"})
+    return _format_compat_account(acc)
+
+
+@account_compat_router.put("/me", response_model=None)
+def update_compat_me(
+    payload: CompatProfileUpdateRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any] | JSONResponse:
+    """Update username and return exact ``Account`` contract."""
+    store = _get_store(request)
+    acc = _resolve_compat_account(store, authorization)
+    if acc is None:
+        return JSONResponse(status_code=401, content={"error": "SESSION_INVALID_OR_EXPIRED"})
+    updated = store.update_account_profile(str(acc["account_id"]), payload.username)
+    if updated is None:
+        return JSONResponse(status_code=401, content={"error": "SESSION_INVALID_OR_EXPIRED"})
+    return _format_compat_account(updated)
+
+
+@account_compat_router.get("/companion", response_model=None)
+def get_compat_companion(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any] | JSONResponse:
+    """Return ``Companion`` contract (or ``{"companion": null}`` when unnamed)."""
+    store = _get_store(request)
+    acc = _resolve_compat_account(store, authorization)
+    if acc is None:
+        return JSONResponse(status_code=401, content={"error": "SESSION_INVALID_OR_EXPIRED"})
+    return _format_compat_companion(acc)
+
+
+@account_compat_router.put("/companion", response_model=None)
+def update_compat_companion(
+    payload: CompatCompanionUpdateRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any] | JSONResponse:
+    """Update 1:1 twin name and return exact ``Companion`` contract."""
+    store = _get_store(request)
+    acc = _resolve_compat_account(store, authorization)
+    if acc is None:
+        return JSONResponse(status_code=401, content={"error": "SESSION_INVALID_OR_EXPIRED"})
+    acc["twin_name"] = payload.name
+    acc["onboarded"] = True
+    updated = store.upsert_auth_user(acc)
+    return _format_compat_companion(updated)

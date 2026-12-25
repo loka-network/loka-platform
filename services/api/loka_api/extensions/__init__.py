@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .agents import router as agents_router
-from .auth import permissions_router
+from .auth import account_compat_router, permissions_router
 from .auth import router as auth_router
 from .calls import CallBroker
 from .calls import router as calls_router
@@ -92,6 +92,7 @@ def register_extensions(app: FastAPI) -> None:
     app.include_router(calls_router)
     app.include_router(auth_router)
     app.include_router(permissions_router)
+    app.include_router(account_compat_router)
     app.include_router(invites_router)
     app.include_router(training_router)
     app.include_router(agents_router)
@@ -133,6 +134,7 @@ __all__ = [
     "DEFAULT_CORS_ORIGINS",
     "ExtensionStore",
     "RoomEventBroker",
+    "account_compat_router",
     "agents_router",
     "auth_router",
     "calls_router",

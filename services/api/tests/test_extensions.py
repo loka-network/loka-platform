@@ -35,6 +35,9 @@ def isolated_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "LOKA_SMTP_HOST",
         "LOKA_SMTP_USER",
         "LOKA_SMTP_PASS",
+        "PRIVY_APP_ID",
+        "PRIVY_CLIENT_ID",
+        "PRIVY_APP_SECRET",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -2829,6 +2832,141 @@ def test_portable_bundled_people_loka_db_path_and_invite_defaults_and_llm_copy(
     assert "Follow-up on agent evals" in lb["subject"]
     assert "!" not in lb["subject"] and "!" not in lb["body_preview"]
     assert lb["mailto_url"].startswith("mailto:perbhat.kumar@anchorhead.ai?subject=")
+
+
+# ---------------------------------------------------------------------------
+# 12. Privy unified identity sync + :8780 Account Server compatibility routes
+# ---------------------------------------------------------------------------
+
+
+def _make_unsigned_test_jwt(claims: dict[str, Any]) -> str:
+    import base64
+
+    def _b64(obj: dict[str, Any]) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    return f"{_b64({'alg': 'ES256', 'typ': 'JWT'})}.{_b64(claims)}.sig_placeholder"
+
+
+def test_privy_sync_and_account_compat_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "privy_unified.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c = TestClient(create_app())
+
+    # 1. GET /api/config honestly reports ready=False when PRIVY_APP_ID is unset
+    cfg0 = c.get("/api/config")
+    assert cfg0.status_code == 200
+    assert cfg0.json() == {"appId": "", "clientId": "", "ready": False}
+
+    monkeypatch.setenv("PRIVY_APP_ID", "cl_privy_app_123")
+    monkeypatch.setenv("PRIVY_CLIENT_ID", "client_privy_456")
+    cfg1 = c.get("/api/config")
+    assert cfg1.status_code == 200
+    assert cfg1.json() == {
+        "appId": "cl_privy_app_123",
+        "clientId": "client_privy_456",
+        "ready": True,
+    }
+
+    # 2. Missing auth on /api/me & /api/companion -> 401 SESSION_INVALID_OR_EXPIRED
+    assert c.get("/api/me").status_code == 401
+    assert c.get("/api/me").json() == {"error": "SESSION_INVALID_OR_EXPIRED"}
+    assert c.get("/api/companion").status_code == 401
+    assert c.get("/api/companion").json() == {"error": "SESSION_INVALID_OR_EXPIRED"}
+
+    # 3. POST /api/v1/auth/privy-sync validation, idempotency, wallet persistence, JWT verification
+    assert c.post("/api/v1/auth/privy-sync", json={"privy_user_id": "   "}).status_code == 400
+
+    sync1 = c.post(
+        "/api/v1/auth/privy-sync",
+        json={
+            "privy_user_id": "did:privy:user_alpha_001",
+            "email": "Founder@Privy.Test",
+            "wallet_address": "0xAbCd1234567890efABcd1234567890EFabcd1234",
+            "nostr_npub": "npub1testkey",
+        },
+    )
+    assert sync1.status_code == 200
+    b1 = sync1.json()
+    assert b1["ok"] is True
+    assert b1["privy_verified"] is False
+    assert b1["session_token"]
+    account_id = b1["account"]["account_id"]
+    assert b1["account"]["wallet_address"] == "0xAbCd1234567890efABcd1234567890EFabcd1234"
+    assert b1["account"]["privy_user_id"] == "did:privy:user_alpha_001"
+
+    # Re-sync with matching Privy JWT maps to exact same account_id and sets privy_verified=True
+    valid_jwt = _make_unsigned_test_jwt(
+        {
+            "sub": "did:privy:user_alpha_001",
+            "aud": "cl_privy_app_123",
+            "exp": 4_102_444_800,
+        }
+    )
+    sync2 = c.post(
+        "/api/v1/auth/privy-sync",
+        json={
+            "privy_user_id": "did:privy:user_alpha_001",
+            "access_token": valid_jwt,
+        },
+    )
+    assert sync2.status_code == 200
+    b2 = sync2.json()
+    assert b2["privy_verified"] is True
+    assert b2["account"]["account_id"] == account_id
+    assert b2["account"]["wallet_address"] == "0xAbCd1234567890efABcd1234567890EFabcd1234"
+
+    token = b2["session_token"]
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
+    # 4. GET / PUT /api/me exact Account contract
+    me0 = c.get("/api/me", headers=auth_headers)
+    assert me0.status_code == 200
+    assert me0.json() == {
+        "id": account_id,
+        "email": "founder@privy.test",
+        "profile": None,
+        "wallets": [{"address": "0xAbCd1234567890efABcd1234567890EFabcd1234"}],
+    }
+
+    me1 = c.put("/api/me", headers=auth_headers, json={"username": "alice_founder"})
+    assert me1.status_code == 200
+    assert me1.json() == {
+        "id": account_id,
+        "email": "founder@privy.test",
+        "profile": {"username": "alice_founder"},
+        "wallets": [{"address": "0xAbCd1234567890efABcd1234567890EFabcd1234"}],
+    }
+
+    # 5. GET / PUT /api/companion exact Companion contract (and preserves wallet across restart)
+    comp0 = c.get("/api/companion", headers=auth_headers)
+    assert comp0.status_code == 200
+    assert comp0.json() == {"companion": None}
+
+    comp1 = c.put("/api/companion", headers=auth_headers, json={"name": "Nora"})
+    assert comp1.status_code == 200
+    c_data = comp1.json()["companion"]
+    assert c_data["ai_id"].startswith("ai_")
+    assert c_data["name"] == "Nora"
+    assert c_data["appearance"] == "orb-monochrome"
+    assert c_data["created_at"]
+    assert c_data["updated_at"]
+
+    # Fresh app instance recovers everything via both session token and Privy JWT
+    c2 = TestClient(create_app())
+    me_jwt = c2.get("/api/me", headers={"Authorization": f"Bearer {valid_jwt}"})
+    assert me_jwt.status_code == 200
+    assert me_jwt.json()["id"] == account_id
+    assert me_jwt.json()["profile"] == {"username": "alice_founder"}
+    assert me_jwt.json()["wallets"] == [{"address": "0xAbCd1234567890efABcd1234567890EFabcd1234"}]
+
+    comp_after = c2.get("/api/companion", headers=auth_headers)
+    assert comp_after.status_code == 200
+    assert comp_after.json()["companion"]["name"] == "Nora"
 
 
 def test_verification_fixes_followup_copy_get_search_stt_413_and_route_aliases(

@@ -99,6 +99,8 @@ class ExtensionStore:
                 twin_name TEXT NOT NULL DEFAULT '',
                 onboarded INTEGER NOT NULL DEFAULT 0,
                 nostr_pubkey TEXT NOT NULL DEFAULT '',
+                privy_user_id TEXT NOT NULL DEFAULT '',
+                wallet_address TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -256,6 +258,18 @@ class ExtensionStore:
         )
 
         # Backfill columns if opening an older SQLite file created before this version
+        account_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(accounts)").fetchall()
+        }
+        if "privy_user_id" not in account_cols:
+            conn.execute("ALTER TABLE accounts ADD COLUMN privy_user_id TEXT NOT NULL DEFAULT ''")
+        if "wallet_address" not in account_cols:
+            conn.execute("ALTER TABLE accounts ADD COLUMN wallet_address TEXT NOT NULL DEFAULT ''")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_accounts_privy_user_id ON accounts(privy_user_id)"
+        )
+
         invite_cols = {
             str(row["name"])
             for row in conn.execute("PRAGMA table_info(email_invites)").fetchall()
@@ -517,14 +531,21 @@ class ExtensionStore:
     @staticmethod
     def _row_to_account(row: sqlite3.Row) -> dict[str, Any]:
         account_id = str(row["account_id"])
+        name = str(row["name"])
+        twin_suffix = account_id[4:] if account_id.startswith("usr_") else account_id
         return {
+            "id": account_id,
             "account_id": account_id,
             "user_id": account_id,
             "email": str(row["email"]),
-            "name": str(row["name"]),
+            "name": name,
+            "username": name,
+            "twin_id": f"ai_{twin_suffix}",
             "twin_name": str(row["twin_name"]),
             "onboarded": bool(row["onboarded"]),
             "nostr_pubkey": str(row["nostr_pubkey"]),
+            "privy_user_id": str(row["privy_user_id"]),
+            "wallet_address": str(row["wallet_address"]),
             "created_at": str(row["created_at"]),
             "updated_at": str(row["updated_at"]),
         }
@@ -606,18 +627,45 @@ class ExtensionStore:
             ).fetchone()
             return self._row_to_account(row) if row is not None else None
 
+    def get_account_by_privy_id(self, privy_user_id: str) -> dict[str, Any] | None:
+        pid = privy_user_id.strip()
+        if not pid:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM accounts WHERE privy_user_id = ?",
+                (pid,),
+            ).fetchone()
+            return self._row_to_account(row) if row is not None else None
+
     def upsert_auth_user(self, user: dict[str, Any]) -> dict[str, Any]:
         account_id = str(user.get("account_id") or user.get("user_id") or "")
         email_norm = str(user.get("email", "")).strip().lower()
         now_iso = utc_now_iso()
-        created_at = str(user.get("created_at") or now_iso)
         with self._lock:
+            existing_row = self._conn.execute(
+                "SELECT * FROM accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            created_at = (
+                str(user.get("created_at") or "")
+                or (str(existing_row["created_at"]) if existing_row is not None else now_iso)
+            )
+            privy_user_id = str(user.get("privy_user_id") or "").strip() or (
+                str(existing_row["privy_user_id"]) if existing_row is not None else ""
+            )
+            wallet_address = str(user.get("wallet_address") or "").strip() or (
+                str(existing_row["wallet_address"]) if existing_row is not None else ""
+            )
+            nostr_pubkey = str(user.get("nostr_pubkey") or "").strip() or (
+                str(existing_row["nostr_pubkey"]) if existing_row is not None else ""
+            )
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO accounts
                     (account_id, email, name, twin_name, onboarded,
-                     nostr_pubkey, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                     nostr_pubkey, privy_user_id, wallet_address, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     account_id,
@@ -625,7 +673,9 @@ class ExtensionStore:
                     str(user.get("name", "")),
                     str(user.get("twin_name", "")),
                     1 if user.get("onboarded") else 0,
-                    str(user.get("nostr_pubkey", "")),
+                    nostr_pubkey,
+                    privy_user_id,
+                    wallet_address,
                     created_at,
                     now_iso,
                 ),
@@ -637,6 +687,106 @@ class ExtensionStore:
             ).fetchone()
             assert row is not None
             return self._row_to_account(row)
+
+    def upsert_privy_account(
+        self,
+        privy_user_id: str,
+        email: str | None = None,
+        wallet_address: str | None = None,
+        username: str | None = None,
+        twin_name: str | None = None,
+        nostr_npub: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently map a Privy identity + embedded wallet to one unified account_id."""
+        import hashlib
+
+        pid = privy_user_id.strip()
+        email_norm = (email or "").strip().lower()
+        wallet_clean = (wallet_address or "").strip()
+        username_clean = (username or "").strip()
+        twin_clean = (twin_name or "").strip()
+        nostr_clean = (nostr_npub or "").strip()
+        now_iso = utc_now_iso()
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM accounts WHERE privy_user_id = ?",
+                (pid,),
+            ).fetchone()
+            if row is None and email_norm:
+                row = self._conn.execute(
+                    "SELECT * FROM accounts WHERE email = ?",
+                    (email_norm,),
+                ).fetchone()
+
+            if row is not None:
+                acc = self._row_to_account(row)
+                account_id = acc["account_id"]
+                final_email = email_norm or acc["email"]
+                final_name = username_clean or acc["name"]
+                final_twin = twin_clean or acc["twin_name"]
+                final_onboarded = bool(acc["onboarded"] or final_twin)
+                final_nostr = nostr_clean or acc["nostr_pubkey"]
+                final_wallet = wallet_clean or acc["wallet_address"]
+                created_at = acc["created_at"]
+            else:
+                seed = email_norm or pid
+                account_id = f"usr_{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:12]}"
+                final_email = email_norm
+                final_name = username_clean
+                final_twin = twin_clean
+                final_onboarded = bool(final_twin)
+                final_nostr = nostr_clean
+                final_wallet = wallet_clean
+                created_at = now_iso
+
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO accounts
+                    (account_id, email, name, twin_name, onboarded,
+                     nostr_pubkey, privy_user_id, wallet_address, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    account_id,
+                    final_email,
+                    final_name,
+                    final_twin,
+                    1 if final_onboarded else 0,
+                    final_nostr,
+                    pid,
+                    final_wallet,
+                    created_at,
+                    now_iso,
+                ),
+            )
+            self._conn.commit()
+            saved = self._conn.execute(
+                "SELECT * FROM accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            assert saved is not None
+            return self._row_to_account(saved)
+
+    def update_account_profile(
+        self,
+        account_id: str,
+        username: str,
+    ) -> dict[str, Any] | None:
+        now_iso = utc_now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE accounts SET name = ?, updated_at = ? WHERE account_id = ?",
+                (username.strip(), now_iso, account_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            return self._row_to_account(row) if row is not None else None
 
     def create_session(
         self,
