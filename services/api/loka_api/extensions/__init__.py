@@ -37,22 +37,31 @@ DEFAULT_CORS_ORIGINS: list[str] = [
 
 
 def load_dotenv_file(env_path: Path | None = None) -> None:
-    """Populate unset ``os.environ`` keys from ``<repo_root>/.env`` when present."""
-    path = env_path or (Path(__file__).resolve().parents[4] / ".env")
-    if not path.is_file():
-        return
-    try:
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip().strip('"').strip("'")
-            if key and val and key not in os.environ:
-                os.environ[key] = val
-    except OSError:
-        return
+    """Populate unset ``os.environ`` keys from ``.env`` in CWD or repo root when present."""
+    candidates: list[Path] = []
+    if env_path is not None:
+        candidates.append(env_path)
+    else:
+        candidates.append(Path.cwd() / ".env")
+        parents = Path(__file__).resolve().parents
+        if len(parents) > 4:
+            candidates.append(parents[4] / ".env")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            for raw_line in path.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key and val and key not in os.environ:
+                    os.environ[key] = val
+        except OSError:
+            continue
+        break
 
 
 def resolve_cors_origins() -> list[str]:
@@ -91,24 +100,32 @@ def register_extensions(app: FastAPI) -> None:
     app.include_router(voice_router)
     app.include_router(passport_router)
 
-    corpus_dir = Path(
-        os.environ.get(
-            "LOKA_CORPUS_DIR",
-            "/Users/apple/.gemini/antigravity/scratch/lokachat-twin-demo",
-        )
+    package_data_dir = Path(__file__).resolve().parent.parent / "data"
+    env_corpus = os.environ.get("LOKA_CORPUS_DIR", "").strip()
+    portrait_candidates: list[Path] = []
+    if env_corpus:
+        portrait_candidates.append(Path(env_corpus) / "portraits")
+    portrait_candidates.append(package_data_dir / "portraits")
+    portrait_candidates.append(
+        Path("/Users/apple/.gemini/antigravity/scratch/lokachat-twin-demo/portraits")
     )
-    portraits_dir = corpus_dir / "portraits"
-    if portraits_dir.is_dir():
-        app.mount("/portraits", StaticFiles(directory=str(portraits_dir)), name="portraits")
+    for portraits_dir in portrait_candidates:
+        if portraits_dir.is_dir():
+            app.mount("/portraits", StaticFiles(directory=str(portraits_dir)), name="portraits")
+            break
 
-    legends_dir = Path(
-        os.environ.get(
-            "LOKA_LEGENDS_DIR",
-            "/Users/apple/.gemini/antigravity/scratch/lokachat-frontend/public/legends",
-        )
+    env_legends = os.environ.get("LOKA_LEGENDS_DIR", "").strip()
+    legends_candidates: list[Path] = []
+    if env_legends:
+        legends_candidates.append(Path(env_legends))
+    legends_candidates.append(package_data_dir / "legends")
+    legends_candidates.append(
+        Path("/Users/apple/.gemini/antigravity/scratch/lokachat-frontend/public/legends")
     )
-    if legends_dir.is_dir():
-        app.mount("/legends", StaticFiles(directory=str(legends_dir)), name="legends")
+    for legends_dir in legends_candidates:
+        if legends_dir.is_dir():
+            app.mount("/legends", StaticFiles(directory=str(legends_dir)), name="legends")
+            break
 
 
 __all__ = [

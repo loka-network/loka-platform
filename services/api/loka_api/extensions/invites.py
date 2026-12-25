@@ -9,6 +9,7 @@ via SMTP or verifiable queued relay receipts.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import secrets
@@ -28,6 +29,8 @@ from .people import PersonRecord, get_people_corpus
 from .storage import ExtensionStore, utc_now_iso
 
 router = APIRouter(prefix="/api/v1/invites", tags=["invites"])
+
+DEFAULT_APP_BASE_URL = "https://yinghe-cmyk.github.io/lokachat-twin-demo/studio"
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]+)+$")
@@ -98,6 +101,10 @@ class EmailInviteRequest(BaseModel):
     twin_name: str = Field(..., min_length=1)
     join_url: str | None = None
     callee_id: str = "me"
+    attempt_number: int = Field(default=1, ge=1, le=20)
+    llm_api_key: str | None = None
+    llm_provider: str | None = None
+    llm_model: str | None = None
     recipients: list[InviteRecipientIn] = Field(default_factory=list)
 
 
@@ -124,6 +131,10 @@ class InviteAnalyzeRequest(BaseModel):
     sender_name: str = "Founder"
     twin_name: str = "Nora"
     room_id: str | None = None
+    attempt_number: int = Field(default=1, ge=1, le=20)
+    llm_api_key: str | None = None
+    llm_provider: str | None = None
+    llm_model: str | None = None
 
 
 def _get_store(request: Request) -> ExtensionStore:
@@ -714,11 +725,8 @@ def _build_peer_copy(
         linkedin_dm = f"{_truncate_words(linkedin_dm, 280 - len(join_url) - 2)} {join_url}"[:280]
 
     email = str(profile["email"])
-    mailto_url = (
-        f"mailto:{email}?subject={quote(subject)}&body={quote(body)}"
-        if email and profile["email_available"]
-        else ""
-    )
+    mailto_target = email if (email and profile["email_available"]) else ""
+    mailto_url = f"mailto:{mailto_target}?subject={quote(subject)}&body={quote(body)}"
 
     return {
         "subject": subject,
@@ -729,7 +737,236 @@ def _build_peer_copy(
         "x_url": str(profile["twitter_url"]),
         "linkedin_url": str(profile["linkedin_url"]),
         "mailto_url": mailto_url,
+        "copy_source": "template",
     }
+
+
+def _resolve_outreach_llm(
+    *,
+    llm_api_key: str | None = None,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
+) -> tuple[str, str, str, str] | None:
+    """Resolve optional ``(provider, api_key, base_url, model)`` for live outreach copywriting."""
+    req_key = (llm_api_key or "").strip()
+    req_provider = (llm_provider or "").strip().lower()
+    req_model = (llm_model or "").strip()
+
+    if req_key:
+        provider = req_provider
+        if not provider:
+            if req_key.startswith("sk-ant-"):
+                provider = "anthropic"
+            elif req_key.startswith("AIza"):
+                provider = "gemini"
+            elif req_key.startswith("sk-or-"):
+                provider = "openrouter"
+            else:
+                provider = "openai"
+        if provider == "anthropic":
+            return (
+                "anthropic",
+                req_key,
+                "https://api.anthropic.com/v1",
+                req_model
+                or os.environ.get("ANTHROPIC_MODEL", "").strip()
+                or "claude-3-5-sonnet-latest",
+            )
+        if provider == "gemini":
+            return (
+                "gemini",
+                req_key,
+                "https://generativelanguage.googleapis.com/v1beta",
+                req_model or os.environ.get("GEMINI_MODEL", "").strip() or "gemini-2.5-flash",
+            )
+        if provider == "openrouter":
+            return (
+                "openrouter",
+                req_key,
+                "https://openrouter.ai/api/v1",
+                req_model or "openai/gpt-4o-mini",
+            )
+        if provider == "deepseek":
+            return (
+                "deepseek",
+                req_key,
+                "https://api.deepseek.com/v1",
+                req_model or "deepseek-chat",
+            )
+        base = (
+            os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/")
+            or "https://api.openai.com/v1"
+        )
+        return (
+            "openai",
+            req_key,
+            base,
+            req_model or os.environ.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini",
+        )
+
+    env_openai = os.environ.get("OPENAI_API_KEY", "").strip()
+    if env_openai:
+        base = (
+            os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/")
+            or "https://api.openai.com/v1"
+        )
+        return (
+            "openai",
+            env_openai,
+            base,
+            req_model or os.environ.get("OPENAI_MODEL", "").strip() or "gpt-4o-mini",
+        )
+    env_openrouter = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if env_openrouter:
+        return (
+            "openrouter",
+            env_openrouter,
+            "https://openrouter.ai/api/v1",
+            req_model or "openai/gpt-4o-mini",
+        )
+    env_anthropic = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if env_anthropic:
+        return (
+            "anthropic",
+            env_anthropic,
+            "https://api.anthropic.com/v1",
+            req_model
+            or os.environ.get("ANTHROPIC_MODEL", "").strip()
+            or "claude-3-5-sonnet-latest",
+        )
+    env_gemini = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_gemini:
+        return (
+            "gemini",
+            env_gemini,
+            "https://generativelanguage.googleapis.com/v1beta",
+            req_model or os.environ.get("GEMINI_MODEL", "").strip() or "gemini-2.5-flash",
+        )
+    env_deepseek = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if env_deepseek:
+        return (
+            "deepseek",
+            env_deepseek,
+            "https://api.deepseek.com/v1",
+            req_model or "deepseek-chat",
+        )
+    return None
+
+
+def _craft_copy_with_llm(
+    *,
+    profile: dict[str, Any],
+    track: TrackType,
+    topic: str,
+    sender_name: str,
+    twin_name: str,
+    join_url: str,
+    attempt_number: int,
+    llm_api_key: str | None,
+    llm_provider: str | None,
+    llm_model: str | None,
+) -> tuple[str, str, str] | None:
+    """Optionally craft personalized peer outreach subject & body via live LLM; None on fallback."""
+    target = _resolve_outreach_llm(
+        llm_api_key=llm_api_key,
+        llm_provider=llm_provider,
+        llm_model=llm_model,
+    )
+    if target is None:
+        return None
+    provider, api_key, base_url, model = target
+
+    cadence_note = (
+        "Attempt 1 (initial outreach): crisp peer proof, room bottleneck, and zero-pitch CTA."
+        if attempt_number == 1
+        else (
+            f"Attempt {attempt_number} (concise follow-up): acknowledge prior note briefly, "
+            "surface one sharp unresolved angle, zero guilt or fluff."
+        )
+    )
+    prompt = (
+        "You write Silicon Valley peer-to-peer closed-room invitations.\n"
+        "STRICT RULES: zero exclamation marks, zero marketing fluff, subject <= 52 chars, "
+        "body 65-85 words in 3 short paragraphs, MUST include the exact join_url.\n"
+        f"{cadence_note}\n"
+        f"Recipient: {profile['name']} ({profile['role']} at {profile['org']})\n"
+        f"Bio: {profile['bio'] or profile['company_description']}\n"
+        f"Sender: {sender_name} (twin: {twin_name}), Track: {track}\n"
+        f"Topic: {topic}\n"
+        f"Join URL: {join_url}\n"
+        'Return ONLY valid JSON: {"subject": "...", "body": "..."}'
+    )
+
+    try:
+        if provider in {"openai", "openrouter", "deepseek"}:
+            resp = httpx.post(
+                f"{base_url}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "temperature": 0.5,
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            raw_text = str(resp.json()["choices"][0]["message"]["content"]).strip()
+        elif provider == "anthropic":
+            resp = httpx.post(
+                f"{base_url}/messages",
+                headers={
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "max_tokens": 400,
+                    "messages": [{"role": "user", "content": prompt}],
+                },
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            blocks = resp.json().get("content") or []
+            raw_text = "\n".join(
+                str(b.get("text", ""))
+                for b in blocks
+                if isinstance(b, dict) and b.get("type") == "text"
+            ).strip()
+        elif provider == "gemini":
+            resp = httpx.post(
+                f"{base_url}/models/{model}:generateContent",
+                params={"key": api_key},
+                headers={"Content-Type": "application/json"},
+                json={"contents": [{"role": "user", "parts": [{"text": prompt}]}]},
+                timeout=10.0,
+            )
+            resp.raise_for_status()
+            parts = resp.json()["candidates"][0]["content"]["parts"]
+            raw_text = "\n".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+        else:
+            return None
+
+        match = re.search(r"\{.*\}", raw_text, re.DOTALL)
+        if not match:
+            return None
+        parsed = json.loads(match.group(0))
+        if not isinstance(parsed, dict):
+            return None
+        subj = _clean_inline(str(parsed.get("subject") or ""))
+        body = _strip_exclamations(str(parsed.get("body") or "")).strip()
+        if not subj or not body:
+            return None
+        if len(subj) > 52:
+            subj = _truncate_words(subj, 52)
+        if join_url not in body:
+            body = f"{body}\n\n{join_url}"
+        return subj, body, provider
+    except Exception:
+        return None
 
 
 def _run_recipient_analysis(
@@ -749,6 +986,10 @@ def _run_recipient_analysis(
     sender_name: str,
     twin_name: str,
     join_url: str,
+    attempt_number: int = 1,
+    llm_api_key: str | None = None,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
 ) -> dict[str, Any]:
     profile, corpus_size = _enrich_profile(
         key=key,
@@ -775,6 +1016,30 @@ def _run_recipient_analysis(
         join_url=join_url,
         corpus_size=corpus_size,
     )
+    llm_crafted = _craft_copy_with_llm(
+        profile=profile,
+        track=track,
+        topic=topic,
+        sender_name=sender_name,
+        twin_name=twin_name,
+        join_url=join_url,
+        attempt_number=attempt_number,
+        llm_api_key=llm_api_key,
+        llm_provider=llm_provider,
+        llm_model=llm_model,
+    )
+    if llm_crafted is not None:
+        llm_subj, llm_body, used_provider = llm_crafted
+        email_addr = str(profile["email"])
+        mailto_target = email_addr if (email_addr and profile["email_available"]) else ""
+        copy_pack["subject"] = llm_subj
+        copy_pack["body"] = llm_body
+        copy_pack["word_count"] = _word_count(llm_body)
+        copy_pack["mailto_url"] = (
+            f"mailto:{mailto_target}?subject={quote(llm_subj)}&body={quote(llm_body)}"
+        )
+        copy_pack["copy_source"] = "llm"
+        copy_pack["llm_provider"] = used_provider
     return {
         "profile": profile,
         "persona": persona,
@@ -880,7 +1145,9 @@ def _send_email_smtp(
 @router.post("/analyze")
 def analyze_invite_reach(payload: InviteAnalyzeRequest) -> dict[str, Any]:
     """Run 3-channel reach intelligence and generate peer invite copy across Email, X, LinkedIn."""
-    base_url = os.environ.get("LOKA_APP_BASE_URL", "https://app.loka.chat").rstrip("/")
+    base_url = (os.environ.get("LOKA_APP_BASE_URL", "").strip() or DEFAULT_APP_BASE_URL).rstrip(
+        "/"
+    )
     room_slug = (payload.room_id or "live").strip()
     join_url = (
         payload.join_url.strip()
@@ -904,6 +1171,10 @@ def analyze_invite_reach(payload: InviteAnalyzeRequest) -> dict[str, Any]:
         sender_name=payload.sender_name,
         twin_name=payload.twin_name,
         join_url=join_url,
+        attempt_number=payload.attempt_number,
+        llm_api_key=payload.llm_api_key,
+        llm_provider=payload.llm_provider,
+        llm_model=payload.llm_model,
     )
     profile = result["profile"]
     copy_pack = result["copy"]
@@ -949,7 +1220,9 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
     resend_key = os.environ.get("RESEND_API_KEY", "").strip()
     creds = _smtp_credentials()
 
-    base_url = os.environ.get("LOKA_APP_BASE_URL", "https://app.loka.chat").rstrip("/")
+    base_url = (os.environ.get("LOKA_APP_BASE_URL", "").strip() or DEFAULT_APP_BASE_URL).rstrip(
+        "/"
+    )
     join_url = (
         payload.join_url.strip()
         if payload.join_url and payload.join_url.strip()
@@ -987,6 +1260,10 @@ def send_email_invites(payload: EmailInviteRequest, request: Request) -> dict[st
             sender_name=payload.sender_name,
             twin_name=payload.twin_name,
             join_url=join_url,
+            attempt_number=payload.attempt_number,
+            llm_api_key=payload.llm_api_key,
+            llm_provider=payload.llm_provider,
+            llm_model=payload.llm_model,
         )
         profile = analysis["profile"]
         copy_pack = analysis["copy"]

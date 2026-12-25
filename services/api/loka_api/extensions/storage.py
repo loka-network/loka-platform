@@ -24,9 +24,8 @@ def utc_now_iso() -> str:
 
 
 def default_sqlite_path() -> str:
-    """Resolve the default persistent SQLite database path under ``<repo_root>/data``."""
-    repo_root = Path(__file__).resolve().parents[4]
-    return str(repo_root / "data" / "loka_studio.db")
+    """Resolve the portable default SQLite database path under ``Path.cwd() / data``."""
+    return str(Path.cwd() / "data" / "loka_studio.db")
 
 
 def _extract_event_room_ids(event: dict[str, Any]) -> set[str]:
@@ -57,7 +56,10 @@ class ExtensionStore:
 
     def __init__(self, sqlite_path: str | None = None) -> None:
         self._lock = threading.RLock()
-        env_path = os.environ.get("LOKA_SQLITE_PATH", "").strip()
+        env_path = (
+            os.environ.get("LOKA_SQLITE_PATH", "").strip()
+            or os.environ.get("LOKA_DB_PATH", "").strip()
+        )
         resolved = sqlite_path if sqlite_path is not None else (env_path or default_sqlite_path())
         self.sqlite_path: str = resolved
         self.journal_mode: str = "memory"

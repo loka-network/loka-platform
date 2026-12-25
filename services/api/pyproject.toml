@@ -11,6 +11,7 @@ dependencies = [
     "loka-compiler",
     "fastapi>=0.110",
     "uvicorn>=0.29",
+    "httpx>=0.27",
 ]
 
 [project.optional-dependencies]
@@ -22,6 +23,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["loka_api*"]
+
+[tool.setuptools.package-data]
+loka_api = ["data/*.json", "data/legends/*"]
 
 [tool.mypy]
 strict = true

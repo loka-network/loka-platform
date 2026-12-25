@@ -19,8 +19,12 @@ def isolated_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LOKA_SQLITE_PATH", ":memory:")
     monkeypatch.setenv("LOKA_ENV", "development")
     for var in (
+        "LOKA_DB_PATH",
+        "LOKA_APP_BASE_URL",
         "OPENAI_API_KEY",
         "OPENAI_BASE_URL",
+        "OPENROUTER_API_KEY",
+        "DEEPSEEK_API_KEY",
         "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY",
         "ELEVENLABS_API_KEY",
@@ -136,7 +140,11 @@ def test_people_fallback_29_when_corpus_missing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    from loka_api.extensions import people as people_mod
+
     monkeypatch.setenv("LOKA_CORPUS_DIR", str(tmp_path / "does-not-exist"))
+    monkeypatch.setattr(people_mod, "BUNDLED_PEOPLE_INDEX", tmp_path / "no-bundled.json")
+    monkeypatch.setattr(people_mod, "DEFAULT_CORPUS_DIR", tmp_path / "no-default-dir")
     c = TestClient(create_app())
     resp = c.get("/api/v1/people", params={"limit": 50})
     assert resp.status_code == 200
@@ -2720,3 +2728,104 @@ def test_audit_p0_p1_fixes_schema_aliases_stream_404_skill_resolver_and_legends(
         leg_resp = c_leg.get("/legends/karpathy.jpg")
         assert leg_resp.status_code == 200
         assert leg_resp.content.startswith(b"\xff\xd8\xff")
+
+
+def test_portable_bundled_people_loka_db_path_and_invite_defaults_and_llm_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from loka_api.extensions import people as people_mod
+    from loka_api.extensions.storage import ExtensionStore
+
+    # 1. Portable bundled people-index.json loads >= 2,170 founders even when LOKA_CORPUS_DIR empty
+    empty_dir = tmp_path / "empty_corpus"
+    empty_dir.mkdir()
+    monkeypatch.setenv("LOKA_CORPUS_DIR", str(empty_dir))
+    monkeypatch.setattr(people_mod, "DEFAULT_CORPUS_DIR", tmp_path / "no-local-dev-dir")
+    c = TestClient(create_app())
+    resp = c.get("/api/v1/people", params={"limit": 5})
+    assert resp.status_code == 200
+    assert resp.json()["total_corpus"] >= 2170
+
+    # Bundled /legends portrait serves HTTP 200 without LOKA_LEGENDS_DIR
+    monkeypatch.delenv("LOKA_LEGENDS_DIR", raising=False)
+    leg_resp = c.get("/legends/karpathy.jpg")
+    assert leg_resp.status_code == 200
+
+    # 2. LOKA_DB_PATH env var is respected by ExtensionStore when LOKA_SQLITE_PATH is unset
+    db_via_alias = tmp_path / "alias_dir" / "studio_alias.db"
+    monkeypatch.delenv("LOKA_SQLITE_PATH", raising=False)
+    monkeypatch.setenv("LOKA_DB_PATH", str(db_via_alias))
+    store = ExtensionStore()
+    try:
+        assert store.sqlite_path == str(db_via_alias)
+        assert store.journal_mode == "wal"
+        assert db_via_alias.is_file()
+    finally:
+        store.close()
+    monkeypatch.setenv("LOKA_SQLITE_PATH", ":memory:")
+
+    # 3. invites.py default join_url uses yinghe-cmyk.github.io/lokachat-twin-demo/studio
+    #    and always produces a valid URL-encoded mailto_url (even without direct email)
+    an_no_email = c.post(
+        "/api/v1/invites/analyze",
+        json={
+            "name": "Samir Rao",
+            "role": "VP Sales & Enterprise GTM",
+            "twitter_url": "https://x.com/samirrao",
+            "topic": "Enterprise security review",
+            "room_id": "room-portable",
+            "sender_name": "Alice",
+        },
+    )
+    assert an_no_email.status_code == 200
+    ab = an_no_email.json()
+    assert ab["join_url"] == (
+        "https://yinghe-cmyk.github.io/lokachat-twin-demo/studio/rooms/room-portable"
+    )
+    assert ab["mailto_url"].startswith("mailto:?subject=")
+    assert "&body=" in ab["mailto_url"]
+    assert ab["copy"]["copy_source"] == "template"
+
+    # 4. Optional live LLM outreach copywriting evolves with attempt_number and falls back cleanly
+    class FakeLLMResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            llm_body = (
+                "Perbhat, circling back briefly on our Anchorhead thread.\n\n"
+                "One unresolved benchmark edge case came up in the room.\n\n"
+                "Drop one sharp note here: "
+                "https://yinghe-cmyk.github.io/lokachat-twin-demo/studio/rooms/room-llm"
+            )
+            payload_json = json.dumps(
+                {
+                    "subject": "Follow-up on agent evals — Anchorhead take?",
+                    "body": llm_body,
+                }
+            )
+            return {"choices": [{"message": {"content": payload_json}}]}
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: FakeLLMResp())
+    an_llm = c.post(
+        "/api/v1/invites/analyze",
+        json={
+            "key": "anchorhead.ai|Perbhat Kumar",
+            "name": "Perbhat Kumar",
+            "topic": "Deterministic agent evals",
+            "room_id": "room-llm",
+            "attempt_number": 2,
+            "llm_api_key": "sk-outreach-byok",
+        },
+    )
+    assert an_llm.status_code == 200
+    lb = an_llm.json()
+    assert lb["copy"]["copy_source"] == "llm"
+    assert lb["copy"]["llm_provider"] == "openai"
+    assert "Follow-up on agent evals" in lb["subject"]
+    assert "!" not in lb["subject"] and "!" not in lb["body_preview"]
+    assert lb["mailto_url"].startswith("mailto:perbhat.kumar@anchorhead.ai?subject=")
