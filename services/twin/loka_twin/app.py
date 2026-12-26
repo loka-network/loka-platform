@@ -4551,7 +4551,7 @@ def _ensure_scout_twin(owner_id: str) -> str:
         return str(twins[0]["twin_id"])
     tid = f"twin_{uuid.uuid4().hex[:12]}"
     now = _now()
-    ident = identity.generate()
+    ident = identity.derive(identity.new_private_key())
     _store.create_twin({
         "twin_id": tid,
         "display_name": "My Twin",
