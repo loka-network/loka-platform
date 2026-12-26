@@ -4819,7 +4819,11 @@ class OpenEventBody(BaseModel):
 
 
 def _open_grant_or_401(request: Request, required_scope: str) -> dict[str, Any]:
-    raw = auth.bearer(request.headers.get("authorization"))
+    # Nginx moves the caller's Authorization header to X-Loka-User-Authorization when proxying /api/twin/
+    raw = auth.bearer(
+        request.headers.get("x-loka-user-authorization")
+        or request.headers.get("authorization")
+    )
     try:
         return _open_oauth.verify_access_token(raw, required_scope=required_scope)
     except PermissionError as exc:
