@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 router = APIRouter(prefix="/api/v1/people", tags=["people"])
 
 DEFAULT_CORPUS_DIR = Path("/Users/apple/.gemini/antigravity/scratch/lokachat-twin-demo")
+BUNDLED_PEOPLE_INDEX = Path(__file__).resolve().parent.parent / "data" / "people-index.json"
 
 STOP_WORDS: frozenset[str] = frozenset(
     (
@@ -897,10 +898,74 @@ def _build_fallback_records() -> list[PersonRecord]:
     ]
 
 
+def _load_people_index_file(index_path: Path) -> list[PersonRecord]:
+    """Load portable ``people-index.json`` (list of founder dicts) into ``PersonRecord`` list."""
+    if not index_path.is_file():
+        return []
+    try:
+        raw = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+
+    rows: list[Any]
+    if isinstance(raw, list):
+        rows = raw
+    elif isinstance(raw, dict) and isinstance(raw.get("people"), list):
+        rows = raw["people"]
+    else:
+        return []
+
+    records: list[PersonRecord] = []
+    seen_keys: set[str] = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        domain = str(item.get("domain") or "").strip().lower()
+        key = str(item.get("key") or f"{domain}|{name}").strip()
+        if not key or key in seen_keys:
+            continue
+        org = str(item.get("org") or (domain.split(".")[0].title() if domain else "Independent"))
+        records.append(
+            _make_record(
+                key=key,
+                name=name,
+                role=str(item.get("role") or "Founder"),
+                org=org,
+                avatar_url=str(item.get("avatar_url") or ""),
+                bio=str(item.get("bio") or item.get("company_description") or ""),
+                domain=domain,
+                category=str(item.get("category") or ""),
+                company_description=str(item.get("company_description") or ""),
+                url=str(item.get("url") or (f"https://{domain}" if domain else "")),
+                linkedin_url=str(item.get("linkedin_url") or ""),
+                twitter_url=str(item.get("twitter_url") or ""),
+                location=str(item.get("location") or ""),
+            )
+        )
+        seen_keys.add(key)
+
+    if not records:
+        return []
+
+    for fb in _build_fallback_records():
+        if fb.key not in seen_keys:
+            records.append(fb)
+            seen_keys.add(fb.key)
+
+    return records
+
+
 def _load_corpus_from_dir(corpus_dir: Path) -> list[PersonRecord]:
     directory_path = corpus_dir / "directory.json"
     profiles_path = corpus_dir / "profiles.json"
     exchange_path = corpus_dir / "scout-exchange-sources.json"
+    index_path = corpus_dir / "people-index.json"
+
+    if not directory_path.is_file() and not profiles_path.is_file() and index_path.is_file():
+        return _load_people_index_file(index_path)
 
     project_map: dict[str, dict[str, Any]] = {}
     projects_list: list[dict[str, Any]] = []
@@ -1054,7 +1119,7 @@ def _load_corpus_from_dir(corpus_dir: Path) -> list[PersonRecord]:
             seen_keys.add(key)
 
     if not records:
-        return _build_fallback_records()
+        return []
 
     # Ensure fallback curated founders are always represented if missing
     for fb in _build_fallback_records():
@@ -1066,25 +1131,42 @@ def _load_corpus_from_dir(corpus_dir: Path) -> list[PersonRecord]:
 
 
 class PeopleCorpusCache:
-    """Thread-safe lazy cache keyed by configured corpus directory."""
+    """Thread-safe lazy cache loading founder corpus in portable cloud-ready priority order."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[list[PersonRecord], dict[str, PersonRecord]]] = {}
 
     def get(self) -> tuple[list[PersonRecord], dict[str, PersonRecord]]:
-        env_dir = os.environ.get("LOKA_CORPUS_DIR")
-        corpus_dir = Path(env_dir) if env_dir is not None else DEFAULT_CORPUS_DIR
-        cache_key = str(corpus_dir.resolve()) if corpus_dir.exists() else f"missing:{corpus_dir}"
+        env_dir = (os.environ.get("LOKA_CORPUS_DIR") or "").strip()
+        bundled_exists = BUNDLED_PEOPLE_INDEX.is_file()
+        cache_key = f"env={env_dir}|bundled={BUNDLED_PEOPLE_INDEX}:{bundled_exists}"
         with self._lock:
             cached = self._cache.get(cache_key)
             if cached is not None:
                 return cached
-            records = (
-                _load_corpus_from_dir(corpus_dir)
-                if corpus_dir.exists()
-                else _build_fallback_records()
-            )
+
+            records: list[PersonRecord] = []
+            # 1. Explicit LOKA_CORPUS_DIR env var (directory.json + profiles.json OR people-index)
+            if env_dir:
+                env_path = Path(env_dir)
+                if env_path.is_dir():
+                    records = _load_corpus_from_dir(env_path)
+                elif env_path.is_file():
+                    records = _load_people_index_file(env_path)
+
+            # 2. Bundled package data (portable across Docker / cloud containers)
+            if not records and bundled_exists:
+                records = _load_people_index_file(BUNDLED_PEOPLE_INDEX)
+
+            # 3. Local dev corpus directory fallback (only when present on disk)
+            if not records and DEFAULT_CORPUS_DIR.is_dir():
+                records = _load_corpus_from_dir(DEFAULT_CORPUS_DIR)
+
+            # 4. Built-in 29 curated founders fallback
+            if not records:
+                records = _build_fallback_records()
+
             by_key = {r.key: r for r in records}
             self._cache[cache_key] = (records, by_key)
             return records, by_key
@@ -1339,6 +1421,23 @@ def list_people(
         "count": len(sliced),
         "people": [r.to_public_dict() for r in sliced],
     }
+
+
+@router.get("/search")
+def search_people_get(
+    q: str = Query(default="", description="Search query"),
+    query: str = Query(default="", description="Alias for q"),
+    limit: int = Query(default=12, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    """GET wrapper for multi-dimensional explainable people search."""
+    return search_people(
+        PeopleSearchRequest(
+            query=q or query,
+            limit=limit,
+            offset=offset,
+        )
+    )
 
 
 @router.post("/search")

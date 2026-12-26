@@ -6,7 +6,7 @@
 .github/
 .venv/
 venv/
-__pycache__/
+**/__pycache__/
 *.py[cod]
 *.egg-info/
 .mypy_cache/
@@ -17,6 +17,9 @@ htmlcov/
 .DS_Store
 .vscode/
 .idea/
+.env
+node_modules/
+/data/*.db*
 
 # Build-time only, never read at runtime: the published source tables (~44MB) and the full
 # per-entity set derived from them (~31MB). The image serves examples/supply_sample; point

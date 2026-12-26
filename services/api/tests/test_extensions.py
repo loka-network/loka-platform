@@ -13,6 +13,35 @@ from fastapi.testclient import TestClient
 from loka_api import create_app
 
 
+@pytest.fixture(autouse=True)
+def isolated_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every unit test isolated in :memory: SQLite with no ambient provider keys."""
+    monkeypatch.setenv("LOKA_SQLITE_PATH", ":memory:")
+    monkeypatch.setenv("LOKA_ENV", "development")
+    for var in (
+        "LOKA_DB_PATH",
+        "LOKA_APP_BASE_URL",
+        "OPENAI_API_KEY",
+        "OPENAI_BASE_URL",
+        "OPENROUTER_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "ELEVENLABS_API_KEY",
+        "RESEND_API_KEY",
+        "SMTP_HOST",
+        "SMTP_USER",
+        "SMTP_PASS",
+        "LOKA_SMTP_HOST",
+        "LOKA_SMTP_USER",
+        "LOKA_SMTP_PASS",
+        "PRIVY_APP_ID",
+        "PRIVY_CLIENT_ID",
+        "PRIVY_APP_SECRET",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
 @pytest.fixture
 def client() -> TestClient:
     return TestClient(create_app())
@@ -114,7 +143,11 @@ def test_people_fallback_29_when_corpus_missing(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    from loka_api.extensions import people as people_mod
+
     monkeypatch.setenv("LOKA_CORPUS_DIR", str(tmp_path / "does-not-exist"))
+    monkeypatch.setattr(people_mod, "BUNDLED_PEOPLE_INDEX", tmp_path / "no-bundled.json")
+    monkeypatch.setattr(people_mod, "DEFAULT_CORPUS_DIR", tmp_path / "no-default-dir")
     c = TestClient(create_app())
     resp = c.get("/api/v1/people", params={"limit": 50})
     assert resp.status_code == 200
@@ -473,15 +506,20 @@ def test_auth_send_verify_twin_and_me_flow(
 ) -> None:
     monkeypatch.delenv("LOKA_SMTP_HOST", raising=False)
 
-    # 1. Send code in local dev preview mode
+    # 1. Send code in local dev preview mode (HMAC-SHA256 stored, never plaintext)
     send_resp = client.post("/api/v1/auth/send-code", json={"email": "Alice.Wang@Example.com"})
     assert send_resp.status_code == 200
     send_body = send_resp.json()
     assert send_body["ok"] is True
     assert send_body["email"] == "alice.wang@example.com"
+    assert send_body["delivery_status"] == "dev_mode_no_email_provider"
     assert send_body["delivery_mode"] == "dev_preview"
     dev_code = send_body["dev_code"]
     assert len(dev_code) == 6 and dev_code.isdigit()
+    stored_code = client.app.state.ext_store.get_auth_code("alice.wang@example.com")  # type: ignore[union-attr]
+    assert stored_code is not None
+    assert stored_code["code_hash"] != dev_code
+    assert len(stored_code["code_hash"]) == 64
 
     # 2. Wrong code rejected while active code exists
     wrong_code = "000000" if dev_code != "000000" else "999999"
@@ -491,7 +529,7 @@ def test_auth_send_verify_twin_and_me_flow(
     )
     assert bad_resp.status_code == 400
 
-    # 3. Valid code verifies, clears pending code, and creates user profile
+    # 3. Valid code verifies, marks code used, creates user profile & issues Bearer token
     ver_resp = client.post(
         "/api/v1/auth/verify",
         json={"email": "alice.wang@example.com", "code": dev_code},
@@ -499,14 +537,33 @@ def test_auth_send_verify_twin_and_me_flow(
     assert ver_resp.status_code == 200
     ver_body = ver_resp.json()
     assert ver_body["ok"] is True
+    assert ver_body["token"]
+    assert ver_body["token_type"] == "bearer"
     user = ver_body["user"]
     assert user["user_id"].startswith("usr_")
+    assert user["account_id"] == user["user_id"]
     assert user["email"] == "alice.wang@example.com"
     assert user["name"] == "Alice Wang"
     assert user["twin_name"] == ""
     assert user["onboarded"] is False
     assert user["created_at"]
-    assert client.app.state.ext_store.get_auth_code("alice.wang@example.com") is None  # type: ignore[union-attr]
+    used_code = client.app.state.ext_store.get_auth_code("alice.wang@example.com")  # type: ignore[union-attr]
+    assert used_code is not None and used_code["used"] is True
+
+    # Replay of used OTP is rejected
+    replay_resp = client.post(
+        "/api/v1/auth/verify",
+        json={"email": "alice.wang@example.com", "code": dev_code},
+    )
+    assert replay_resp.status_code == 400
+
+    # Bearer token works on /api/v1/auth/me
+    me_bearer = client.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {ver_body['token']}"},
+    )
+    assert me_bearer.status_code == 200
+    assert me_bearer.json()["user"]["account_id"] == user["account_id"]
 
     # 4. Twin name validation (empty & >24 chars rejected)
     bad_empty = client.put(
@@ -664,13 +721,16 @@ def test_invites_queued_relay_dedupe_and_query(
     b1 = r1.json()
     assert b1["ok"] is True
     assert b1["sent_count"] == 2
-    assert b1["delivery_mode"] == "queued_relay"
+    assert b1["delivery_status"] == "queued_provider_unconfigured"
+    assert b1["delivery_mode"] == "queued_provider_unconfigured"
     assert len(b1["invites"]) == 2
 
     first, second = b1["invites"]
     assert first["recipient_email"] == "perbhat.kumar@anchorhead.ai"
     assert first["email_inferred"] is True
-    assert first["delivery_mode"] == "queued_relay"
+    assert first["delivery_status"] == "queued_provider_unconfigured"
+    assert first["status"] == "queued"
+    assert first["accept_token"]
     assert first["subject"]
     assert first["body_preview"]
     assert first["join_url"] == "https://app.loka.chat/rooms/room-ai-sec"
@@ -781,7 +841,8 @@ def test_invites_smtp_success_and_graceful_degradation(
     )
     assert fb_resp.status_code == 200
     fb_body = fb_resp.json()
-    assert fb_body["delivery_mode"] == "queued_relay"
+    assert fb_body["delivery_status"] == "queued_provider_error"
+    assert fb_body["delivery_mode"] == "queued_provider_error"
     assert fb_body["sent_count"] == 1
     assert "SMTP connection refused" in fb_body["invites"][0]["smtp_error"]
 
@@ -1201,18 +1262,56 @@ def test_github_agents_aggregator(
     import urllib.error
     import urllib.request
 
-    # 1. Full snapshot return & schema contract
-    all_resp = client.get("/api/v1/agents/github")
+    # 1. Full snapshot return & schema contract (both /api/v1/agents and /api/v1/agents/github)
+    all_resp = client.get("/api/v1/agents")
     assert all_resp.status_code == 200
     body = all_resp.json()
     assert body["ok"] is True
-    assert body["total"] == 31
-    assert body["count"] == 31
+    assert body["total"] == 46
+    assert body["count"] == 46
     assert body["counts_by_category"] == {
-        "legend": 6,
-        "titan": 10,
-        "github_agent": 15,
+        "legend": 9,
+        "titan": 11,
+        "github_agent": 26,
     }
+    gh_alias = client.get("/api/v1/agents/github")
+    assert gh_alias.status_code == 200
+    assert gh_alias.json()["total"] == 46
+
+    ids = [a["id"] for a in body["agents"]]
+    keys = [a["key"] for a in body["agents"]]
+    assert len(ids) == len(set(ids))
+    assert len(keys) == len(set(keys))
+    for expected_id in (
+        "andrej-karpathy",
+        "charles-darwin",
+        "daniel-kahneman",
+        "sigmund-freud",
+        "mrbeast",
+        "nuwa-skill-distiller",
+        "agency-ai-engineer",
+        "agency-backend-architect",
+        "agency-investment-researcher",
+        "agency-statistician",
+        "agency-ux-architect",
+        "agency-product-manager",
+        "agency-research-synthesist",
+        "agency-security-architect",
+        "agency-clinical-evidence",
+        "agency-nexus-strategy",
+    ):
+        assert expected_id in ids
+
+    by_id = {a["id"]: a for a in body["agents"]}
+    assert by_id["andrej-karpathy"]["github_repo"] == "alchaincyf/karpathy-skill"
+    assert by_id["andrej-karpathy"]["upstream_skill_url"].endswith(
+        "/karpathy-skill/master/SKILL.md"
+    )
+    assert by_id["charles-darwin"]["stars"] == 7_449
+    assert by_id["nuwa-skill-distiller"]["stars"] == 41_242
+    assert by_id["agency-ai-engineer"]["upstream_skill_url"].endswith(
+        "engineering/engineering-ai-engineer.md"
+    )
 
     required_fields = (
         "key",
@@ -1239,7 +1338,7 @@ def test_github_agents_aggregator(
         assert isinstance(agent["tags"], list) and len(agent["tags"]) >= 1
 
     # 2. Category filtering
-    for cat, expected in (("legend", 6), ("titan", 10), ("github_agent", 15)):
+    for cat, expected in (("legend", 9), ("titan", 11), ("github_agent", 26)):
         r_cat = client.get("/api/v1/agents/github", params={"category": cat})
         assert r_cat.status_code == 200
         c_body = r_cat.json()
@@ -1277,3 +1376,1724 @@ def test_github_agents_aggregator(
     assert r_refresh.json()["ok"] is True
     assert r_refresh.json()["refreshed"] is False
     assert r_refresh.json()["agents"][0]["stars"] == 396_779
+
+
+# ---------------------------------------------------------------------------
+# 9. Production-grade persistence, real W(q,t) rooms, honest LLM/TTS 503,
+#    Trust Passport ledger, twin permissions, Resend invites & WebRTC signals
+# ---------------------------------------------------------------------------
+
+
+def test_sqlite_wal_restart_persistence_across_create_app(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "loka_studio.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_path))
+
+    app1 = create_app()
+    assert app1.state.ext_store.journal_mode == "wal"
+    c1 = TestClient(app1)
+
+    # Create account + session + twin name
+    code = c1.post("/api/v1/auth/send-code", json={"email": "prod@loka.chat"}).json()["dev_code"]
+    ver = c1.post(
+        "/api/v1/auth/verify",
+        json={"email": "prod@loka.chat", "code": code, "nostr_pubkey": "a" * 64},
+    ).json()
+    token = ver["token"]
+    account_id = ver["user"]["account_id"]
+    c1.put(
+        "/api/v1/auth/twin",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"twin_name": "Athena"},
+    )
+
+    # Save twin permissions
+    perm_resp = c1.put(
+        "/api/v1/twin/permissions",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "scopes": {"calendar_readonly": True, "github_readonly": True},
+            "actions": {"auto_find_peers": True},
+        },
+    )
+    assert perm_resp.status_code == 200
+
+    # Create room + commitment
+    room_resp = c1.post(
+        "/api/v1/rooms",
+        json={
+            "account_id": account_id,
+            "topic": "Persistent WAL room compilation",
+            "twin_name": "Athena",
+            "participants": [{"name": "Perbhat Kumar", "role": "Founder/CEO", "org": "Anchorhead"}],
+        },
+    )
+    assert room_resp.status_code == 200
+    room_id = room_resp.json()["room"]["room_id"]
+
+    cmt_resp = c1.post(
+        "/api/v1/passport/commitments",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "counterparty": "Anchorhead Labs",
+            "amount_usd": 2000,
+            "criterion": "Deliver benchmark suite PR",
+            "due_date": "2026-12-31",
+            "predicted_prob": 0.9,
+        },
+    )
+    assert cmt_resp.status_code == 200
+
+    # Simulate process restart with a brand new create_app() against the same SQLite WAL file
+    app2 = create_app()
+    c2 = TestClient(app2)
+
+    me = c2.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert me.status_code == 200
+    assert me.json()["user"]["twin_name"] == "Athena"
+    assert me.json()["user"]["nostr_pubkey"] == "a" * 64
+
+    perms = c2.get("/api/v1/twin/permissions", headers={"Authorization": f"Bearer {token}"})
+    assert perms.status_code == 200
+    assert perms.json()["scopes"]["calendar_readonly"] is True
+    assert perms.json()["scopes"]["github_readonly"] is True
+    assert perms.json()["scopes"]["email_readonly"] is False
+    assert perms.json()["actions"]["auto_find_peers"] is True
+    assert perms.json()["actions"]["auto_sign_commitments"] is False
+
+    room_loaded = c2.get(f"/api/v1/rooms/{room_id}")
+    assert room_loaded.status_code == 200
+    assert room_loaded.json()["room"]["topic"] == "Persistent WAL room compilation"
+    assert len(room_loaded.json()["room"]["world_manifest_hash"]) == 64
+
+    passport_loaded = c2.get(
+        "/api/v1/passport/me",
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert passport_loaded.status_code == 200
+    assert passport_loaded.json()["passport"]["total_commitments"] == 1
+    assert passport_loaded.json()["passport"]["open_commitments"] == 1
+
+
+def test_rooms_compile_real_wqt_from_ontology_and_end_lifecycle(client: TestClient) -> None:
+    created = client.post(
+        "/api/v1/rooms",
+        json={
+            "account_id": "me",
+            "idea_id": "idea-99",
+            "topic": "Agent sandbox latency vs isolation",
+            "twin_name": "Nora",
+            "user_name": "Alice",
+            "participants": [
+                {
+                    "key": "anchorhead.ai|Perbhat Kumar",
+                    "name": "Perbhat Kumar",
+                    "org": "Anchorhead",
+                },
+                {"key": "github:agent|openclaw", "name": "OpenClaw", "kind": "agent"},
+            ],
+        },
+    )
+    assert created.status_code == 200
+    body = created.json()
+    assert body["ok"] is True
+    room = body["room"]
+    assert room["status"] == "active"
+    assert len(room["world_manifest_hash"]) == 64
+
+    wqt = room["world_model"]["wqt"]
+    derived = room["world_model"]["derived"]
+    assert derived["entity_count"] >= 4
+    assert derived["relation_count"] >= 5
+    assert wqt["scenario_id"].startswith("scn-")
+    assert wqt["manifest"]["omega_version"]
+    assert wqt["manifest"]["state_snapshot_hash"]
+    assert len(wqt["causal_slice"]) >= 1
+
+    listed = client.get("/api/v1/rooms", params={"account_id": "me"})
+    assert listed.status_code == 200
+    assert listed.json()["count"] == 1
+
+    ended = client.post(f"/api/v1/rooms/{room['room_id']}/end")
+    assert ended.status_code == 200
+    assert ended.json()["room"]["status"] == "ended"
+    assert ended.json()["room"]["ended_at"] is not None
+
+
+def test_llm_gateway_honest_503_when_unconfigured_and_real_byok_turn(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from loka_api.extensions import llm_gateway
+
+    # Point Ollama probe to an unreachable address so test never depends on host Ollama
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:1")
+
+    # 1. /api/v1/system/integrations honestly reports unconfigured live services
+    integ = client.get("/api/v1/system/integrations")
+    assert integ.status_code == 200
+    ib = integ.json()
+    assert ib["database"]["ok"] is True
+    assert ib["database"]["engine"] == "sqlite_wal"
+    assert ib["world_compiler"]["ok"] is True
+    assert ib["llm"]["configured"] is False
+    assert ib["llm"]["active_provider"] is None
+    assert ib["email"]["configured"] is False
+    assert ib["tts"]["configured"] is False
+    assert ib["webrtc_signaling"]["mode"] == "sse_sdp_ice"
+    assert "wss://relay.damus.io" in ib["nostr_relays"]
+
+    # 2. /api/v1/chat/turn returns honest 503 LLM_NOT_CONFIGURED (never canned fake text)
+    r503 = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-no-llm",
+            "speaker_name": "Nora",
+            "topic": "Sandbox boundary",
+            "user_message": "What should we benchmark first?",
+        },
+    )
+    assert r503.status_code == 503
+    assert r503.json()["ok"] is False
+    assert r503.json()["code"] == "LLM_NOT_CONFIGURED"
+
+    # 3. /api/v1/voice/tts returns honest 503 TTS_NOT_CONFIGURED
+    tts503 = client.post("/api/v1/voice/tts", json={"text": "Hello room", "voice": "alloy"})
+    assert tts503.status_code == 503
+    assert tts503.json()["code"] == "TTS_NOT_CONFIGURED"
+
+    # 4. With BYOK key, /api/v1/chat/turn injects W(q,t) + twin_training and persists messages
+    room = client.post(
+        "/api/v1/rooms",
+        json={"account_id": "me", "topic": "Deterministic agent evals", "twin_name": "Nora"},
+    ).json()["room"]
+    client.post(
+        "/api/v1/twin/training",
+        json={
+            "user_id": "me",
+            "room_id": room["room_id"],
+            "topic": "Deterministic agent evals",
+            "entries": [
+                {
+                    "source": "user",
+                    "speaker": "Alice",
+                    "conclusion": "Always gate tool execution on replayable traces.",
+                }
+            ],
+        },
+    )
+
+    captured_requests: list[dict[str, Any]] = []
+
+    class FakeResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "Start by replaying 50 production tool traces in isolation."
+                        }
+                    }
+                ]
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, timeout: float = 45.0) -> None:
+            self.timeout = timeout
+
+        async def __aenter__(self) -> FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            json: dict[str, Any] | None = None,
+            params: dict[str, str] | None = None,
+        ) -> FakeResp:
+            captured_requests.append({"url": url, "headers": headers or {}, "json": json or {}})
+            return FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    _ = llm_gateway
+
+    ok_turn = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": room["room_id"],
+            "account_id": "me",
+            "speaker_key": "twin:nora",
+            "speaker_name": "Nora",
+            "speaker_role": "1:1 Personal Twin",
+            "topic": "Deterministic agent evals",
+            "user_message": "Where should we start our eval suite?",
+            "provider": "openai_compatible",
+            "api_key": "sk-ephemeral-byok-secret",
+            "base_url": "https://api.example.test/v1",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert ok_turn.status_code == 200
+    tb = ok_turn.json()
+    assert tb["ok"] is True
+    assert tb["provider"] == "openai_compatible"
+    assert tb["model"] == "gpt-4o-mini"
+    assert "replaying 50 production tool traces" in tb["reply_message"]["content"]
+
+    # System prompt grounded in real W(q,t) + twin_training
+    sys_prompt = captured_requests[0]["json"]["messages"][0]["content"]
+    assert "Compiled Scenario World Model W(q,t)" in sys_prompt
+    assert "Always gate tool execution on replayable traces." in sys_prompt
+
+    # Both turns persisted in SQLite room_messages (and BYOK key is never stored)
+    loaded_room = client.get(f"/api/v1/rooms/{room['room_id']}").json()
+    assert len(loaded_room["messages"]) == 2
+    assert "sk-ephemeral-byok-secret" not in json.dumps(loaded_room)
+
+
+def test_passport_starts_honestly_at_zero_and_tiers_up_and_down(client: TestClient) -> None:
+    # 1. Brand-new user starts strictly at 0 fulfilled, $0 volume, Tier 0, $5,000 base limit
+    initial = client.get("/api/v1/passport/me", params={"account_id": "fresh-user"}).json()
+    p0 = initial["passport"]
+    assert p0["fulfilled_count"] == 0
+    assert p0["verified_volume_usd"] == 0.0
+    assert p0["unique_counterparties"] == 0
+    assert p0["tier"] == 0
+    assert p0["credit_limit_usd"] == 5000.0
+    assert p0["single_tx_cap_usd"] == 0.0
+    assert p0["brier_score"] is None
+
+    # 2. First verified on-time commitment -> Tier 1 ($15,000), single_tx_cap <= 30% volume
+    c1 = client.post(
+        "/api/v1/passport/commitments",
+        json={
+            "account_id": "fresh-user",
+            "counterparty": "Anchorhead",
+            "amount_usd": 10000,
+            "criterion": "Deliver eval harness",
+            "due_date": "2026-12-30",
+            "predicted_prob": 0.9,
+        },
+    ).json()["commitment"]
+    assert c1["prev_hash"] == "0" * 64
+    open_digest = c1["digest_sha256"]
+
+    v1 = client.post(
+        f"/api/v1/passport/commitments/{c1['commitment_id']}/verify",
+        json={"status": "fulfilled_on_time"},
+    ).json()
+    assert v1["commitment"]["digest_sha256"] != open_digest
+    p1 = v1["passport"]
+    assert p1["tier"] == 1
+    assert p1["credit_limit_usd"] == 15000.0
+    assert p1["verified_volume_usd"] == 10000.0
+    assert p1["single_tx_cap_usd"] == 3000.0  # 30% of $10,000
+
+    # 3. 4 more consecutive on-time fulfillments (streak=5) -> Tier 2 ($30,000)
+    prev_digest = v1["commitment"]["digest_sha256"]
+    for i in range(4):
+        ci = client.post(
+            "/api/v1/passport/commitments",
+            json={
+                "account_id": "fresh-user",
+                "counterparty": f"Peer-{i}",
+                "amount_usd": 5000,
+                "criterion": f"Milestone {i}",
+                "due_date": "2026-12-31",
+                "predicted_prob": 0.95,
+            },
+        ).json()["commitment"]
+        assert ci["prev_hash"] == prev_digest
+        vi = client.post(
+            f"/api/v1/passport/commitments/{ci['commitment_id']}/verify",
+            json={"status": "fulfilled_on_time"},
+        ).json()
+        prev_digest = vi["commitment"]["digest_sha256"]
+
+    p5 = client.get("/api/v1/passport/me", params={"account_id": "fresh-user"}).json()["passport"]
+    assert p5["fulfilled_on_time_count"] == 5
+    assert p5["on_time_streak"] == 5
+    assert p5["tier"] == 2
+    assert p5["credit_limit_usd"] == 30000.0
+    assert p5["single_tx_cap_usd"] == 9000.0  # 30% of $30,000
+
+    # 4. 1 default drops 2 tiers (Tier 2 -> Tier 0, $5,000) and resets streak
+    c_def = client.post(
+        "/api/v1/passport/commitments",
+        json={
+            "account_id": "fresh-user",
+            "counterparty": "DefaultPeer",
+            "amount_usd": 2000,
+            "criterion": "Missed delivery",
+            "due_date": "2026-12-31",
+            "predicted_prob": 0.8,
+        },
+    ).json()["commitment"]
+    v_def = client.post(
+        f"/api/v1/passport/commitments/{c_def['commitment_id']}/verify",
+        json={"status": "defaulted"},
+    ).json()["passport"]
+    assert v_def["tier"] == 0
+    assert v_def["credit_limit_usd"] == 5000.0
+    assert v_def["on_time_streak"] == 0
+    assert v_def["defaulted_count"] == 1
+
+
+def test_invite_accept_token_and_resend_live_delivery(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    sent_payloads: list[dict[str, Any]] = []
+
+    class FakeResendResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_post(
+        url: str,
+        headers: dict[str, str] | None = None,
+        json: dict[str, Any] | None = None,
+        timeout: float = 10.0,
+    ) -> FakeResendResp:
+        sent_payloads.append({"url": url, "json": json or {}})
+        return FakeResendResp()
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_live_test_key")
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    inv_resp = client.post(
+        "/api/v1/invites/email",
+        json={
+            "room_id": "room-resend",
+            "topic": "Agent security evals",
+            "sender_name": "Alice",
+            "twin_name": "Nora",
+            "recipients": [
+                {
+                    "key": "anchorhead.ai|Perbhat Kumar",
+                    "name": "Perbhat Kumar",
+                    "email": "perbhat@anchorhead.ai",
+                }
+            ],
+        },
+    )
+    assert inv_resp.status_code == 200
+    body = inv_resp.json()
+    assert body["delivery_status"] == "sent_via_resend"
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["url"] == "https://api.resend.com/emails"
+
+    inv = body["invites"][0]
+    bad_tok = client.post(
+        f"/api/v1/invites/{inv['invite_id']}/accept",
+        json={"accept_token": "wrong-token"},
+    )
+    assert bad_tok.status_code == 403
+
+    good_tok = client.post(
+        f"/api/v1/invites/{inv['invite_id']}/accept",
+        json={"accept_token": inv["accept_token"]},
+    )
+    assert good_tok.status_code == 200
+    assert good_tok.json()["invite"]["follow_up_status"] == "joined"
+    assert good_tok.json()["call"]["status"] == "ringing"
+
+
+def test_webrtc_call_signaling_persisted_and_sse_broadcast() -> None:
+    """WebRTC SDP/ICE signals persist to SQLite and push real-time ``call.signal`` over SSE."""
+    import httpx
+
+    app = create_app()
+
+    async def _run_signal_flow() -> tuple[list[tuple[str, dict[str, Any]]], list[dict[str, Any]]]:
+        received: list[tuple[str, dict[str, Any]]] = []
+        connected_evt = asyncio.Event()
+        done_evt = asyncio.Event()
+        disconnect_gate = asyncio.Event()
+
+        scope: dict[str, Any] = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/v1/calls/stream/me",
+            "raw_path": b"/api/v1/calls/stream/me",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12347),
+            "server": ("testserver", 80),
+        }
+
+        async def receive() -> dict[str, Any]:
+            await disconnect_gate.wait()
+            return {"type": "http.disconnect"}
+
+        buffer = ""
+
+        async def send(message: dict[str, Any]) -> None:
+            nonlocal buffer
+            if message["type"] == "http.response.body":
+                buffer += message.get("body", b"").decode("utf-8")
+                while "\n\n" in buffer:
+                    frame, buffer = buffer.split("\n\n", 1)
+                    ev_name = ""
+                    ev_data = ""
+                    for line in frame.splitlines():
+                        if line.startswith("event:"):
+                            ev_name = line.split(":", 1)[1].strip()
+                        elif line.startswith("data:"):
+                            ev_data = line.split(":", 1)[1].strip()
+                    if ev_name and ev_data:
+                        received.append((ev_name, json.loads(ev_data)))
+                        if ev_name == "connected":
+                            connected_evt.set()
+                        if len(received) >= 4:
+                            done_evt.set()
+                            disconnect_gate.set()
+
+        sse_task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.wait_for(connected_evt.wait(), timeout=3.0)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            inv = await ac.post(
+                "/api/v1/calls/invite",
+                json={
+                    "caller_key": "peer-webrtc",
+                    "caller_name": "Perbhat Kumar",
+                    "callee_id": "me",
+                    "topic": "WebRTC voice sync",
+                },
+            )
+            call_id = inv.json()["call_id"]
+
+            s1 = await ac.post(
+                f"/api/v1/calls/{call_id}/signal",
+                json={
+                    "sender_id": "peer-webrtc",
+                    "signal_type": "offer",
+                    "payload": {"sdp": "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n", "type": "offer"},
+                },
+            )
+            assert s1.status_code == 200
+            assert s1.json()["delivered_subscribers"] == 1
+
+            s2 = await ac.post(
+                f"/api/v1/calls/{call_id}/signal",
+                json={
+                    "sender_id": "peer-webrtc",
+                    "signal_type": "ice",
+                    "payload": {
+                        "candidate": "candidate:1 1 UDP 2122252543 10.0.0.1 54321 typ host"
+                    },
+                },
+            )
+            assert s2.status_code == 200
+
+            listed = await ac.get(f"/api/v1/calls/{call_id}/signals")
+            assert listed.status_code == 200
+            persisted_signals = listed.json()["signals"]
+
+        await asyncio.wait_for(done_evt.wait(), timeout=3.0)
+        await asyncio.wait_for(sse_task, timeout=3.0)
+        return received, persisted_signals
+
+    events, signals = asyncio.run(_run_signal_flow())
+    assert [name for name, _ in events] == [
+        "connected",
+        "call.incoming",
+        "call.signal",
+        "call.signal",
+    ]
+    assert events[2][1]["signal_type"] == "offer"
+    assert events[3][1]["signal_type"] == "ice"
+    assert len(signals) == 2
+    assert [s["seq"] for s in signals] == [1, 2]
+
+
+# ---------------------------------------------------------------------------
+# 10. Real upstream SKILL.md/AGENT.md, HF weights, SSRF guard & external agents
+# ---------------------------------------------------------------------------
+
+
+def test_external_agents_crud_and_ssrf_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from loka_api.extensions import agents as agents_mod
+
+    db_file = tmp_path / "external_agents.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    agents_mod._UPSTREAM_SOURCE_CACHE.clear()
+
+    c = TestClient(create_app())
+
+    # 1. Verify real upstream SKILL.md / AGENT.md and HuggingFace weights metadata in catalog
+    catalog = c.get("/api/v1/agents/github").json()["agents"]
+    by_id = {a["id"]: a for a in catalog}
+
+    assert by_id["steve-jobs"]["runtime_type"] == "github_skill"
+    assert (
+        by_id["steve-jobs"]["upstream_skill_url"]
+        == "https://raw.githubusercontent.com/alchaincyf/steve-jobs-skill/main/SKILL.md"
+    )
+    assert (
+        by_id["elon-musk"]["upstream_skill_url"]
+        == "https://raw.githubusercontent.com/alchaincyf/elon-musk-skill/main/SKILL.md"
+    )
+    assert by_id["elon-musk"]["hf_model_id"] == "mradermacher/Llama3-ElonMusk-v1-GGUF"
+    assert by_id["charlie-munger"]["upstream_skill_url"].endswith("/munger-skill/main/SKILL.md")
+    assert by_id["warren-buffett"]["upstream_skill_url"].endswith("/agent/AGENT.md")
+    assert (
+        by_id["warren-buffett"]["hf_model_id"]
+        == "shivaprasadks/Llama-3.2-3B-Buffett-Reasoning-v1-GGUF"
+    )
+    assert by_id["richard-feynman"]["hf_model_id"] == "prithivMLmods/Feynman-Grpo-Exp-GGUF"
+    assert by_id["paul-graham"]["hf_model_id"] == (
+        "dhruvsangani/Meta-Llma-3.2-3B-Instruct-Paul-Graham-GGUF"
+    )
+    assert by_id["naval-ravikant"]["upstream_skill_url"].endswith("expert-naval/SKILL.md")
+    assert by_id["agency-agents"]["upstream_skill_url"].endswith(
+        "engineering-frontend-developer.md"
+    )
+    assert by_id["albert-einstein"]["runtime_type"] == "hf_weights"
+    assert by_id["albert-einstein"]["hf_model_id"] == "Weyaxi/Einstein-v6.1-Llama3-8B"
+    assert (
+        by_id["albert-einstein"]["hf_url"]
+        == "https://huggingface.co/Weyaxi/Einstein-v6.1-Llama3-8B"
+    )
+    assert by_id["donald-trump"]["hf_model_id"] == "BumBelDumBel/TRUMP"
+
+    # 2. SSRF guard strictly blocks non-allowlisted hosts & non-HTTPS schemes
+    for bad_url in (
+        "http://127.0.0.1:8080/internal",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://evil.example.com/SKILL.md",
+        "http://raw.githubusercontent.com/alchaincyf/steve-jobs-skill/main/SKILL.md",
+    ):
+        bad_resp = c.get("/api/v1/agents/source", params={"url": bad_url})
+        assert bad_resp.status_code == 400
+
+    # 3. Allowlisted upstream SKILL.md and ElizaOS character.json fetch & parse
+    skill_md = (
+        "---\nname: steve-jobs\n---\n# Steve Jobs Product Discipline\n"
+        "Say no to 1,000 good ideas so the one great product ships cleanly."
+    )
+    eliza_json = json.dumps(
+        {
+            "name": "ElizaOracle",
+            "system": "Speak with crisp quantitative rigor.",
+            "bio": ["Autonomous crypto & AI researcher"],
+            "style": {"chat": ["Concise", "Evidence-backed"]},
+        }
+    )
+
+    class FakeSourceResp:
+        def __init__(self, body: str) -> None:
+            self.status_code = 200
+            self.headers: dict[str, str] = {}
+            self.content = body.encode("utf-8")
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class FakeSourceClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeSourceClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> FakeSourceResp:
+            if url.endswith(".json"):
+                return FakeSourceResp(eliza_json)
+            return FakeSourceResp(skill_md)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeSourceClient)
+
+    src_md = c.get(
+        "/api/v1/agents/source",
+        params={
+            "url": "https://raw.githubusercontent.com/alchaincyf/steve-jobs-skill/main/SKILL.md"
+        },
+    )
+    assert src_md.status_code == 200
+    sb = src_md.json()
+    assert sb["ok"] is True
+    assert sb["format"] == "skill_markdown"
+    assert sb["chars"] == len(skill_md)
+    assert "Steve Jobs Product Discipline" in sb["parsed_system_prompt"]
+    assert "---" not in sb["parsed_system_prompt"]
+
+    src_json = c.get(
+        "/api/v1/agents/source",
+        params={"url": "https://raw.githubusercontent.com/elizaOS/eliza/main/character.json"},
+    )
+    assert src_json.status_code == 200
+    assert src_json.json()["format"] == "eliza_character_json"
+    assert "Character Name: ElizaOracle" in src_json.json()["parsed_system_prompt"]
+
+    # 4. Custom external agent CRUD (endpoint, github_skill, hf_model) + secret redaction + SQLite
+    r_ep = c.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "My OpenClaw Daemon",
+            "mode": "endpoint",
+            "endpoint_url": "https://agent.example.test/v1",
+            "endpoint_protocol": "openai_compatible",
+            "secret_key": "sk-top-secret-never-return",
+            "model": "openclaw-pro",
+        },
+    )
+    assert r_ep.status_code == 200
+    ep_agent = r_ep.json()["agent"]
+    assert ep_agent["has_secret"] is True
+    assert "secret_key" not in ep_agent
+    assert "sk-top-secret-never-return" not in json.dumps(ep_agent)
+
+    r_sk = c.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "Custom Munger Skill",
+            "mode": "github_skill",
+            "upstream_skill_url": (
+                "https://raw.githubusercontent.com/alchaincyf/munger-skill/main/SKILL.md"
+            ),
+        },
+    )
+    assert r_sk.status_code == 200
+
+    # SSRF rejected on github_skill registration too
+    r_bad_sk = c.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "Evil Skill",
+            "mode": "github_skill",
+            "upstream_skill_url": "https://evil.example.com/SKILL.md",
+        },
+    )
+    assert r_bad_sk.status_code == 400
+
+    r_hf = c.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "Einstein HF Weights",
+            "mode": "hf_model",
+            "hf_model_id": "Weyaxi/Einstein-v6.1-Llama3-8B",
+        },
+    )
+    assert r_hf.status_code == 200
+
+    # Reload via fresh create_app() to verify SQLite persistence & secret redaction
+    c2 = TestClient(create_app())
+    listed = c2.get("/api/v1/agents/custom", params={"account_id": "me"})
+    assert listed.status_code == 200
+    assert listed.json()["count"] == 3
+    assert "sk-top-secret-never-return" not in json.dumps(listed.json())
+
+    del_resp = c2.delete(f"/api/v1/agents/custom/{ep_agent['agent_id']}")
+    assert del_resp.status_code == 200
+    assert c2.get("/api/v1/agents/custom", params={"account_id": "me"}).json()["count"] == 2
+    assert c2.delete("/api/v1/agents/custom/ext_missing").status_code == 404
+
+
+def test_chat_turn_external_agent_endpoint_and_skill_loading(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from loka_api.extensions import agents as agents_mod
+
+    agents_mod._UPSTREAM_SOURCE_CACHE.clear()
+    captured: list[dict[str, Any]] = []
+
+    authentic_jobs_skill = (
+        "# Authentic Steve Jobs Upstream Skill\n"
+        "Focus means saying no to the hundred other good ideas that exist. "
+        "Start with the customer experience and work backwards to the technology."
+    )
+
+    class MockHTTPResp:
+        def __init__(self, *, json_data: Any = None, raw_text: str = "") -> None:
+            self.status_code = 200
+            self.headers: dict[str, str] = {}
+            self._json = json_data
+            self.content = raw_text.encode("utf-8")
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._json
+
+    class MockAsyncClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> MockAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> MockHTTPResp:
+            captured.append({"method": "GET", "url": url})
+            return MockHTTPResp(raw_text=authentic_jobs_skill)
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            json: dict[str, Any] | None = None,
+            params: dict[str, str] | None = None,
+        ) -> MockHTTPResp:
+            captured.append({"method": "POST", "url": url, "headers": headers or {}, "json": json})
+            if url.endswith("/message"):
+                return MockHTTPResp(json_data=[{"text": "ElizaOS live daemon reply: ship it."}])
+            if "router.huggingface.co" in url:
+                return MockHTTPResp(
+                    json_data={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": (
+                                        "HF Einstein model: test the boundary condition first."
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                )
+            if "agent.live.test" in url:
+                return MockHTTPResp(
+                    json_data={
+                        "model": "openclaw-daemon-v2",
+                        "choices": [
+                            {"message": {"content": "Live external OpenClaw agent response."}}
+                        ],
+                    }
+                )
+            return MockHTTPResp(
+                json_data={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "Cut three menus and make the voice room start in one click."
+                                )
+                            }
+                        }
+                    ]
+                }
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockAsyncClient)
+
+    # A. Direct forwarding to a registered external OpenAI-compatible agent endpoint
+    reg_ep = client.post(
+        "/api/v1/agents/custom",
+        json={
+            "account_id": "me",
+            "name": "Live OpenClaw Agent",
+            "mode": "endpoint",
+            "endpoint_url": "https://agent.live.test/v1",
+            "endpoint_protocol": "openai_compatible",
+            "secret_key": "ext-secret-123",
+            "model": "openclaw-daemon-v2",
+        },
+    ).json()["agent"]
+
+    turn_ext = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-ext-agent",
+            "account_id": "me",
+            "speaker_key": reg_ep["key"],
+            "speaker_name": "Live OpenClaw Agent",
+            "user_message": "Run the repo audit.",
+        },
+    )
+    assert turn_ext.status_code == 200
+    eb = turn_ext.json()
+    assert eb["ok"] is True
+    assert eb["provider"] == "external_agent"
+    assert eb["model"] == "openclaw-daemon-v2"
+    assert eb["reply_message"]["content"] == "Live external OpenClaw agent response."
+    assert any(
+        c["method"] == "POST"
+        and c["url"] == "https://agent.live.test/v1/chat/completions"
+        and c["headers"].get("Authorization") == "Bearer ext-secret-123"
+        for c in captured
+    )
+
+    # A2. Direct forwarding to an ElizaOS /message external endpoint
+    turn_eliza = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-ext-agent",
+            "account_id": "me",
+            "speaker_name": "Eliza Bot",
+            "user_message": "Status check?",
+            "external_endpoint_url": "https://eliza.live.test/agents/alpha/message",
+            "external_endpoint_protocol": "elizaos",
+        },
+    )
+    assert turn_eliza.status_code == 200
+    assert turn_eliza.json()["provider"] == "external_agent"
+    assert "ElizaOS live daemon reply" in turn_eliza.json()["reply_message"]["content"]
+
+    # B. Built-in Steve Jobs agent auto-fetches upstream SKILL.md as authentic System Prompt
+    turn_skill = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-jobs-skill",
+            "account_id": "me",
+            "speaker_key": "github:titan|steve-jobs",
+            "speaker_name": "Steve Jobs",
+            "topic": "Onboarding simplicity",
+            "user_message": "Should we add 5 configuration tabs on first launch?",
+            "provider": "openai",
+            "api_key": "sk-test-byok",
+            "model": "gpt-4o-mini",
+        },
+    )
+    assert turn_skill.status_code == 200
+    sb = turn_skill.json()
+    assert sb["ok"] is True
+    assert (
+        sb["agent_source_url"]
+        == "https://raw.githubusercontent.com/alchaincyf/steve-jobs-skill/main/SKILL.md"
+    )
+    assert sb["agent_source_chars"] == len(authentic_jobs_skill)
+    openai_post = next(
+        c for c in captured if c["method"] == "POST" and "api.openai.com" in c["url"]
+    )
+    sys_msg = openai_post["json"]["messages"][0]["content"]
+    assert "Authentic Steve Jobs Upstream Skill" in sys_msg
+    assert "Start with the customer experience" in sys_msg
+
+    # C. HuggingFace Router provider invokes real HF fine-tuned model ID
+    turn_hf = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": "room-hf-einstein",
+            "account_id": "me",
+            "speaker_key": "github:legend|albert-einstein",
+            "speaker_name": "Albert Einstein",
+            "user_message": "Explain invariance simply.",
+            "provider": "huggingface",
+            "api_key": "hf_test_token",
+        },
+    )
+    assert turn_hf.status_code == 200
+    hb = turn_hf.json()
+    assert hb["provider"] == "huggingface"
+    assert hb["model"] == "Weyaxi/Einstein-v6.1-Llama3-8B"
+    assert "HF Einstein model" in hb["reply_message"]["content"]
+
+
+# ---------------------------------------------------------------------------
+# 11. Real-time room SSE messaging + Whisper STT + OpenAI Realtime Voice
+# ---------------------------------------------------------------------------
+
+
+def test_room_messages_persistence_and_sse_realtime_broadcast() -> None:
+    """POST /api/v1/rooms/{room_id}/messages persists to SQLite and streams over SSE."""
+    import httpx
+
+    app = create_app()
+
+    async def _run_room_sse() -> tuple[dict[str, Any], list[tuple[str, dict[str, Any]]], list[Any]]:
+        received: list[tuple[str, dict[str, Any]]] = []
+        connected_evt = asyncio.Event()
+        done_evt = asyncio.Event()
+        disconnect_gate = asyncio.Event()
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            # Unknown room returns 404
+            missing = await ac.post(
+                "/api/v1/rooms/room_nonexistent/messages",
+                json={"speaker_name": "Alice", "speaker_role": "human", "text": "Hello"},
+            )
+            assert missing.status_code == 404
+
+            created = await ac.post(
+                "/api/v1/rooms",
+                json={
+                    "account_id": "me",
+                    "topic": "Live multi-human room SSE",
+                    "twin_name": "Nora",
+                },
+            )
+            assert created.status_code == 200
+            room_id = created.json()["room"]["room_id"]
+
+            scope: dict[str, Any] = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": f"/api/v1/rooms/{room_id}/stream",
+                "raw_path": f"/api/v1/rooms/{room_id}/stream".encode(),
+                "query_string": b"",
+                "headers": [],
+                "client": ("127.0.0.1", 12348),
+                "server": ("testserver", 80),
+            }
+
+            async def receive() -> dict[str, Any]:
+                await disconnect_gate.wait()
+                return {"type": "http.disconnect"}
+
+            buffer = ""
+
+            async def send(message: dict[str, Any]) -> None:
+                nonlocal buffer
+                if message["type"] == "http.response.body":
+                    buffer += message.get("body", b"").decode("utf-8")
+                    while "\n\n" in buffer:
+                        frame, buffer = buffer.split("\n\n", 1)
+                        ev_name = ""
+                        ev_data = ""
+                        for line in frame.splitlines():
+                            if line.startswith("event:"):
+                                ev_name = line.split(":", 1)[1].strip()
+                            elif line.startswith("data:"):
+                                ev_data = line.split(":", 1)[1].strip()
+                        if ev_name and ev_data:
+                            received.append((ev_name, json.loads(ev_data)))
+                            if ev_name == "connected":
+                                connected_evt.set()
+                            if len(received) >= 2:
+                                done_evt.set()
+                                disconnect_gate.set()
+
+            sse_task = asyncio.create_task(app(scope, receive, send))
+            await asyncio.wait_for(connected_evt.wait(), timeout=3.0)
+
+            posted = await ac.post(
+                f"/api/v1/rooms/{room_id}/messages",
+                json={
+                    "speaker_name": "Alice",
+                    "speaker_role": "human",
+                    "text": "Let's test causal graph convergence live.",
+                    "participant_id": "usr_alice",
+                    "nostr_event_id": "evt_123",
+                },
+            )
+            assert posted.status_code == 200
+            posted_body = posted.json()
+
+            room_get = await ac.get(f"/api/v1/rooms/{room_id}")
+            assert room_get.status_code == 200
+            persisted_msgs = room_get.json()["messages"]
+
+            await asyncio.wait_for(done_evt.wait(), timeout=3.0)
+            await asyncio.wait_for(sse_task, timeout=3.0)
+            assert app.state.room_broker.subscriber_count(room_id) == 0
+            return posted_body, received, persisted_msgs
+
+    posted_body, events, persisted_msgs = asyncio.run(_run_room_sse())
+    assert posted_body["ok"] is True
+    assert posted_body["delivered_subscribers"] == 1
+    assert [name for name, _ in events] == ["connected", "room.message"]
+    assert events[1][1]["sender_name"] == "Alice"
+    assert events[1][1]["content"] == "Let's test causal graph convergence live."
+    assert len(persisted_msgs) == 1
+    assert persisted_msgs[0]["nostr_event_id"] == "evt_123"
+
+
+def test_voice_stt_and_realtime_session_honest_503_and_mocked_live_proxy(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:1")
+
+    # 1. Integrations truthfully reports stt_ready=False & realtime_voice_ready=False without key
+    integ0 = client.get("/api/v1/system/integrations").json()
+    assert integ0["stt_ready"] is False
+    assert integ0["realtime_voice_ready"] is False
+
+    # 2. Honest 503 when unconfigured
+    stt_503 = client.post(
+        "/api/v1/voice/stt",
+        files={"file": ("clip.webm", b"fake-audio-bytes", "audio/webm")},
+        data={"language": "en", "model": "whisper-1"},
+    )
+    assert stt_503.status_code == 503
+    assert stt_503.json()["code"] == "STT_NOT_CONFIGURED"
+
+    rt_503 = client.post(
+        "/api/v1/voice/realtime-session",
+        json={"voice": "alloy", "instructions": "Be concise."},
+    )
+    assert rt_503.status_code == 503
+    assert rt_503.json()["code"] == "REALTIME_NOT_CONFIGURED"
+
+    # 3. With key configured + mocked httpx.AsyncClient, both proxy cleanly
+    captured_calls: list[dict[str, Any]] = []
+
+    class FakeVoiceResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self.status_code = 200
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class FakeVoiceClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> FakeVoiceClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            data: dict[str, str] | None = None,
+            files: dict[str, Any] | None = None,
+            json: dict[str, Any] | None = None,
+        ) -> FakeVoiceResp:
+            captured_calls.append(
+                {
+                    "url": url,
+                    "headers": headers or {},
+                    "data": data,
+                    "files": files,
+                    "json": json,
+                }
+            )
+            if "transcriptions" in url:
+                return FakeVoiceResp({"text": "Ship the real world model room today."})
+            return FakeVoiceResp(
+                {
+                    "id": "sess_live_001",
+                    "model": "gpt-4o-realtime-preview-2024-12-17",
+                    "voice": "verse",
+                    "client_secret": {"value": "ek_ephemeral_token_123", "expires_at": 1999999999},
+                }
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeVoiceClient)
+
+    stt_ok = client.post(
+        "/api/v1/voice/stt",
+        headers={"X-OpenAI-API-Key": "sk-byok-whisper-key"},
+        files={"file": ("voice.wav", b"RIFF0000WAVEfmt ", "audio/wav")},
+        data={"language": "zh", "model": "whisper-1"},
+    )
+    assert stt_ok.status_code == 200
+    assert stt_ok.json() == {
+        "ok": True,
+        "text": "Ship the real world model room today.",
+        "model": "whisper-1",
+        "provider": "openai_whisper",
+    }
+    assert captured_calls[0]["url"] == "https://api.openai.com/v1/audio/transcriptions"
+    assert captured_calls[0]["headers"]["Authorization"] == "Bearer sk-byok-whisper-key"
+    assert captured_calls[0]["data"] == {"model": "whisper-1", "language": "zh"}
+    assert captured_calls[0]["files"]["file"][0] == "voice.wav"
+    assert captured_calls[0]["files"]["file"][1] == b"RIFF0000WAVEfmt "
+
+    rt_ok = client.post(
+        "/api/v1/voice/realtime-session",
+        json={
+            "voice": "verse",
+            "instructions": "Speak like a crisp peer founder.",
+            "api_key": "sk-byok-realtime-key",
+        },
+    )
+    assert rt_ok.status_code == 200
+    assert rt_ok.json()["id"] == "sess_live_001"
+    assert rt_ok.json()["client_secret"]["value"] == "ek_ephemeral_token_123"
+    assert captured_calls[1]["url"] == "https://api.openai.com/v1/realtime/sessions"
+    assert captured_calls[1]["json"]["voice"] == "verse"
+
+    # 4. Integrations truthfully reports stt_ready=True & realtime_voice_ready=True when env set
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-env-live-key")
+    integ1 = client.get("/api/v1/system/integrations").json()
+    assert integ1["stt_ready"] is True
+    assert integ1["realtime_voice_ready"] is True
+
+    # 5. P2 hardening: OPENAI_BASE_URL respected, .m4a MIME inferred, >25MB rejected with 413
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example.test/v1")
+    stt_m4a = client.post(
+        "/api/v1/voice/stt",
+        headers={"X-OpenAI-API-Key": "sk-byok-whisper-key"},
+        files={"file": ("memo.m4a", b"m4a-bytes", "text/plain")},
+    )
+    assert stt_m4a.status_code == 200
+    assert captured_calls[-1]["url"] == "https://proxy.example.test/v1/audio/transcriptions"
+    assert captured_calls[-1]["files"]["file"][2] == "audio/m4a"
+
+    rt_proxy = client.post(
+        "/api/v1/voice/realtime-session",
+        json={"api_key": "sk-byok-realtime-key"},
+    )
+    assert rt_proxy.status_code == 200
+    assert captured_calls[-1]["url"] == "https://proxy.example.test/v1/realtime/sessions"
+
+    oversize = client.post(
+        "/api/v1/voice/stt",
+        headers={
+            "X-OpenAI-API-Key": "sk-byok-whisper-key",
+            "Content-Length": str(26 * 1024 * 1024),
+        },
+        content=b"",
+    )
+    assert oversize.status_code == 413
+
+
+def test_audit_p0_p1_fixes_schema_aliases_stream_404_skill_resolver_and_legends(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from loka_api.extensions import agents as agents_mod
+
+    # 1. [P1-4] GET /api/v1/rooms/nonexistent/stream returns 404
+    missing_stream = client.get("/api/v1/rooms/nonexistent/stream")
+    assert missing_stream.status_code == 404
+
+    # 2. [P0-3] POST /api/v1/rooms/{id}/messages accepts BOTH {speaker_name, text}
+    #    AND {sender_name, content, role, sender_key}
+    room_id = client.post(
+        "/api/v1/rooms",
+        json={"account_id": "me", "topic": "Schema dual compatibility", "twin_name": "Nora"},
+    ).json()["room"]["room_id"]
+
+    r_legacy = client.post(
+        f"/api/v1/rooms/{room_id}/messages",
+        json={"speaker_name": "Alice", "speaker_role": "human", "text": "Hello from convention A"},
+    )
+    assert r_legacy.status_code == 200
+    m_a = r_legacy.json()["message"]
+    assert m_a["id"] == m_a["message_id"]
+    assert m_a["sender_name"] == "Alice"
+    assert m_a["content"] == "Hello from convention A"
+
+    r_canonical = client.post(
+        f"/api/v1/rooms/{room_id}/messages",
+        json={
+            "sender_name": "Bob",
+            "sender_key": "usr_bob",
+            "role": "user",
+            "content": "Hello from convention B",
+            "nostr_event_id": "evt_bob",
+        },
+    )
+    assert r_canonical.status_code == 200
+    m_b = r_canonical.json()["message"]
+    assert m_b["id"] == m_b["message_id"]
+    assert m_b["sender_key"] == "usr_bob"
+    assert m_b["sender_name"] == "Bob"
+    assert m_b["role"] == "user"
+    assert m_b["content"] == "Hello from convention B"
+    assert m_b["nostr_event_id"] == "evt_bob"
+
+    # Missing both speaker/sender or text/content -> 422
+    r_bad = client.post(f"/api/v1/rooms/{room_id}/messages", json={"role": "user"})
+    assert r_bad.status_code == 422
+
+    # 3. [P1-2] resolve_builtin_agent matches legend:feynman, karpathy, titan:jobs, etc.
+    feynman = agents_mod.resolve_builtin_agent("legend:feynman")
+    assert feynman is not None
+    assert feynman.id == "richard-feynman"
+    assert feynman.upstream_skill_url.endswith("expert-feynman/SKILL.md")
+
+    karpathy = agents_mod.resolve_builtin_agent("karpathy")
+    assert karpathy is not None
+    assert karpathy.id == "andrej-karpathy"
+    assert karpathy.upstream_skill_url.endswith("karpathy-skill/master/SKILL.md")
+
+    jobs = agents_mod.resolve_builtin_agent("titan:jobs")
+    assert jobs is not None and jobs.id == "steve-jobs"
+
+    # 4. [P0-4] persist_user_message=False skips duplicate user message persistence & returns IDs
+    agents_mod._UPSTREAM_SOURCE_CACHE.clear()
+
+    class MockTurnResp:
+        def __init__(self, *, text_body: str = "", json_body: Any = None) -> None:
+            self.status_code = 200
+            self.headers: dict[str, str] = {}
+            self.content = text_body.encode("utf-8")
+            self._json = json_body
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._json
+
+    class MockTurnClient:
+        def __init__(self, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> MockTurnClient:
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+        async def get(self, url: str, headers: dict[str, str] | None = None) -> MockTurnResp:
+            return MockTurnResp(text_body="# Feynman Skill\nExplain it without jargon.")
+
+        async def post(
+            self,
+            url: str,
+            headers: dict[str, str] | None = None,
+            json: dict[str, Any] | None = None,
+            params: dict[str, str] | None = None,
+        ) -> MockTurnResp:
+            return MockTurnResp(
+                json_body={"choices": [{"message": {"content": "Check the first principles."}}]}
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockTurnClient)
+
+    before_count = len(client.get(f"/api/v1/rooms/{room_id}").json()["messages"])
+    relay_turn = client.post(
+        "/api/v1/chat/turn",
+        json={
+            "room_id": room_id,
+            "account_id": "me",
+            "speaker_key": "legend:feynman",
+            "speaker_name": "Richard Feynman",
+            "user_message": "[Internal Relay Prompt] Respond to the previous agent.",
+            "persist_user_message": False,
+            "provider": "openai",
+            "api_key": "sk-relay-byok",
+        },
+    )
+    assert relay_turn.status_code == 200
+    rb = relay_turn.json()
+    assert rb["user_message"] is None
+    assert rb["user_message_id"] is None
+    assert rb["assistant_message_id"] == rb["reply_message"]["message_id"]
+    assert rb["message_id"] == rb["assistant_message_id"]
+    assert rb["agent_source_url"].endswith("expert-feynman/SKILL.md")
+
+    after_msgs = client.get(f"/api/v1/rooms/{room_id}").json()["messages"]
+    assert len(after_msgs) == before_count + 1
+    assert after_msgs[-1]["role"] == "assistant"
+    assert after_msgs[-1]["content"] == "Check the first principles."
+
+    # 5. [P1-1] /legends static mount returns HTTP 200
+    default_legends = Path(
+        "/Users/apple/.gemini/antigravity/scratch/lokachat-frontend/public/legends"
+    )
+    if (default_legends / "karpathy.jpg").is_file():
+        leg_resp = client.get("/legends/karpathy.jpg")
+        assert leg_resp.status_code == 200
+    else:
+        fake_legends = tmp_path / "legends"
+        fake_legends.mkdir()
+        (fake_legends / "karpathy.jpg").write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
+        monkeypatch.setenv("LOKA_LEGENDS_DIR", str(fake_legends))
+        c_leg = TestClient(create_app())
+        leg_resp = c_leg.get("/legends/karpathy.jpg")
+        assert leg_resp.status_code == 200
+        assert leg_resp.content.startswith(b"\xff\xd8\xff")
+
+
+def test_portable_bundled_people_loka_db_path_and_invite_defaults_and_llm_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from loka_api.extensions import people as people_mod
+    from loka_api.extensions.storage import ExtensionStore
+
+    # 1. Portable bundled people-index.json loads >= 2,170 founders even when LOKA_CORPUS_DIR empty
+    empty_dir = tmp_path / "empty_corpus"
+    empty_dir.mkdir()
+    monkeypatch.setenv("LOKA_CORPUS_DIR", str(empty_dir))
+    monkeypatch.setattr(people_mod, "DEFAULT_CORPUS_DIR", tmp_path / "no-local-dev-dir")
+    c = TestClient(create_app())
+    resp = c.get("/api/v1/people", params={"limit": 5})
+    assert resp.status_code == 200
+    assert resp.json()["total_corpus"] >= 2170
+
+    # Bundled /legends portrait serves HTTP 200 without LOKA_LEGENDS_DIR
+    monkeypatch.delenv("LOKA_LEGENDS_DIR", raising=False)
+    leg_resp = c.get("/legends/karpathy.jpg")
+    assert leg_resp.status_code == 200
+
+    # 2. LOKA_DB_PATH env var is respected by ExtensionStore when LOKA_SQLITE_PATH is unset
+    db_via_alias = tmp_path / "alias_dir" / "studio_alias.db"
+    monkeypatch.delenv("LOKA_SQLITE_PATH", raising=False)
+    monkeypatch.setenv("LOKA_DB_PATH", str(db_via_alias))
+    store = ExtensionStore()
+    try:
+        assert store.sqlite_path == str(db_via_alias)
+        assert store.journal_mode == "wal"
+        assert db_via_alias.is_file()
+    finally:
+        store.close()
+    monkeypatch.setenv("LOKA_SQLITE_PATH", ":memory:")
+
+    # 3. invites.py default join_url uses yinghe-cmyk.github.io/lokachat-twin-demo/studio
+    #    and always produces a valid URL-encoded mailto_url (even without direct email)
+    an_no_email = c.post(
+        "/api/v1/invites/analyze",
+        json={
+            "name": "Samir Rao",
+            "role": "VP Sales & Enterprise GTM",
+            "twitter_url": "https://x.com/samirrao",
+            "topic": "Enterprise security review",
+            "room_id": "room-portable",
+            "sender_name": "Alice",
+        },
+    )
+    assert an_no_email.status_code == 200
+    ab = an_no_email.json()
+    assert ab["join_url"] == (
+        "https://yinghe-cmyk.github.io/lokachat-twin-demo/studio/?room=room-portable"
+    )
+    assert ab["mailto_url"].startswith("mailto:?subject=")
+    assert "&body=" in ab["mailto_url"]
+    assert ab["copy"]["copy_source"] == "template"
+
+    # 4. Optional live LLM outreach copywriting evolves with attempt_number and falls back cleanly
+    class FakeLLMResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            llm_body = (
+                "Perbhat, circling back briefly on our Anchorhead thread.\n\n"
+                "One unresolved benchmark edge case came up in the room.\n\n"
+                "Drop one sharp note here: "
+                "https://yinghe-cmyk.github.io/lokachat-twin-demo/studio/rooms/room-llm"
+            )
+            payload_json = json.dumps(
+                {
+                    "subject": "Follow-up on agent evals — Anchorhead take?",
+                    "body": llm_body,
+                }
+            )
+            return {"choices": [{"message": {"content": payload_json}}]}
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: FakeLLMResp())
+    an_llm = c.post(
+        "/api/v1/invites/analyze",
+        json={
+            "key": "anchorhead.ai|Perbhat Kumar",
+            "name": "Perbhat Kumar",
+            "topic": "Deterministic agent evals",
+            "room_id": "room-llm",
+            "attempt_number": 2,
+            "llm_api_key": "sk-outreach-byok",
+        },
+    )
+    assert an_llm.status_code == 200
+    lb = an_llm.json()
+    assert lb["copy"]["copy_source"] == "llm"
+    assert lb["copy"]["llm_provider"] == "openai"
+    assert "Follow-up on agent evals" in lb["subject"]
+    assert "!" not in lb["subject"] and "!" not in lb["body_preview"]
+    assert lb["mailto_url"].startswith("mailto:perbhat.kumar@anchorhead.ai?subject=")
+
+
+# ---------------------------------------------------------------------------
+# 12. Privy unified identity sync + :8780 Account Server compatibility routes
+# ---------------------------------------------------------------------------
+
+
+def _make_unsigned_test_jwt(claims: dict[str, Any]) -> str:
+    import base64
+
+    def _b64(obj: dict[str, Any]) -> str:
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    return f"{_b64({'alg': 'ES256', 'typ': 'JWT'})}.{_b64(claims)}.sig_placeholder"
+
+
+def test_privy_sync_and_account_compat_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "privy_unified.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c = TestClient(create_app())
+
+    # 1. GET /api/config honestly reports ready=False when PRIVY_APP_ID is unset
+    cfg0 = c.get("/api/config")
+    assert cfg0.status_code == 200
+    assert cfg0.json() == {"appId": "", "clientId": "", "ready": False}
+
+    monkeypatch.setenv("PRIVY_APP_ID", "cl_privy_app_123")
+    monkeypatch.setenv("PRIVY_CLIENT_ID", "client_privy_456")
+    cfg1 = c.get("/api/config")
+    assert cfg1.status_code == 200
+    assert cfg1.json() == {
+        "appId": "cl_privy_app_123",
+        "clientId": "client_privy_456",
+        "ready": True,
+    }
+
+    # 2. Missing auth on /api/me & /api/companion -> 401 SESSION_INVALID_OR_EXPIRED
+    assert c.get("/api/me").status_code == 401
+    assert c.get("/api/me").json() == {"error": "SESSION_INVALID_OR_EXPIRED"}
+    assert c.get("/api/companion").status_code == 401
+    assert c.get("/api/companion").json() == {"error": "SESSION_INVALID_OR_EXPIRED"}
+
+    # 3. POST /api/v1/auth/privy-sync validation, idempotency, wallet persistence, JWT verification
+    assert c.post("/api/v1/auth/privy-sync", json={"privy_user_id": "   "}).status_code == 400
+
+    sync1 = c.post(
+        "/api/v1/auth/privy-sync",
+        json={
+            "privy_user_id": "did:privy:user_alpha_001",
+            "email": "Founder@Privy.Test",
+            "wallet_address": "0xAbCd1234567890efABcd1234567890EFabcd1234",
+            "nostr_npub": "npub1testkey",
+        },
+    )
+    assert sync1.status_code == 200
+    b1 = sync1.json()
+    assert b1["ok"] is True
+    assert b1["privy_verified"] is False
+    assert b1["session_token"]
+    account_id = b1["account"]["account_id"]
+    assert b1["account"]["wallet_address"] == "0xAbCd1234567890efABcd1234567890EFabcd1234"
+    assert b1["account"]["privy_user_id"] == "did:privy:user_alpha_001"
+
+    # Re-sync with matching Privy JWT maps to exact same account_id and sets privy_verified=True
+    valid_jwt = _make_unsigned_test_jwt(
+        {
+            "sub": "did:privy:user_alpha_001",
+            "aud": "cl_privy_app_123",
+            "exp": 4_102_444_800,
+        }
+    )
+    sync2 = c.post(
+        "/api/v1/auth/privy-sync",
+        json={
+            "privy_user_id": "did:privy:user_alpha_001",
+            "access_token": valid_jwt,
+        },
+    )
+    assert sync2.status_code == 200
+    b2 = sync2.json()
+    assert b2["privy_verified"] is True
+    assert b2["account"]["account_id"] == account_id
+    assert b2["account"]["wallet_address"] == "0xAbCd1234567890efABcd1234567890EFabcd1234"
+
+    token = b2["session_token"]
+    auth_headers = {"Authorization": f"Bearer {token}"}
+
+    # 4. GET / PUT /api/me exact Account contract
+    me0 = c.get("/api/me", headers=auth_headers)
+    assert me0.status_code == 200
+    assert me0.json() == {
+        "id": account_id,
+        "email": "founder@privy.test",
+        "profile": None,
+        "wallets": [{"address": "0xAbCd1234567890efABcd1234567890EFabcd1234"}],
+    }
+
+    me1 = c.put("/api/me", headers=auth_headers, json={"username": "alice_founder"})
+    assert me1.status_code == 200
+    assert me1.json() == {
+        "id": account_id,
+        "email": "founder@privy.test",
+        "profile": {"username": "alice_founder"},
+        "wallets": [{"address": "0xAbCd1234567890efABcd1234567890EFabcd1234"}],
+    }
+
+    # 5. GET / PUT /api/companion exact Companion contract (and preserves wallet across restart)
+    comp0 = c.get("/api/companion", headers=auth_headers)
+    assert comp0.status_code == 200
+    assert comp0.json() == {"companion": None}
+
+    comp1 = c.put("/api/companion", headers=auth_headers, json={"name": "Nora"})
+    assert comp1.status_code == 200
+    c_data = comp1.json()["companion"]
+    assert c_data["ai_id"].startswith("ai_")
+    assert c_data["name"] == "Nora"
+    assert c_data["appearance"] == "orb-monochrome"
+    assert c_data["created_at"]
+    assert c_data["updated_at"]
+
+    # Fresh app instance recovers everything via both session token and Privy JWT
+    c2 = TestClient(create_app())
+    me_jwt = c2.get("/api/me", headers={"Authorization": f"Bearer {valid_jwt}"})
+    assert me_jwt.status_code == 200
+    assert me_jwt.json()["id"] == account_id
+    assert me_jwt.json()["profile"] == {"username": "alice_founder"}
+    assert me_jwt.json()["wallets"] == [{"address": "0xAbCd1234567890efABcd1234567890EFabcd1234"}]
+
+    comp_after = c2.get("/api/companion", headers=auth_headers)
+    assert comp_after.status_code == 200
+    assert comp_after.json()["companion"]["name"] == "Nora"
+
+
+def test_verification_fixes_followup_copy_get_search_stt_413_and_route_aliases(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for real-world verification fixes across 6 subsystems."""
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:1")
+
+    # 1. GET /api/v1/people/search?q=...&limit=5 works identically to POST
+    r_search = client.get(
+        "/api/v1/people/search",
+        params={"q": "AI agent security founder", "limit": 5},
+    )
+    assert r_search.status_code == 200
+    sbody = r_search.json()
+    assert sbody["total_corpus"] >= 2174
+    assert len(sbody["candidates"]) == 5
+    assert "match_pct" in sbody["candidates"][0]
+    assert sbody["candidates"][0]["reasons"]
+
+    # 2. Invites: studio ?room= default join_url, copy_source, GET /api/v1/invites,
+    #    and attempt_number=2 follow-up copy evolution + SQLite persistence
+    inv1_resp = client.post(
+        "/api/v1/invites/email",
+        json={
+            "room_id": "room-followup-verify",
+            "topic": "Agent sandbox verification",
+            "sender_name": "Alice",
+            "twin_name": "Nora",
+            "recipients": [
+                {
+                    "key": "anchorhead.ai|Perbhat Kumar",
+                    "name": "Perbhat Kumar",
+                }
+            ],
+        },
+    )
+    assert inv1_resp.status_code == 200
+    inv1 = inv1_resp.json()["invites"][0]
+    assert inv1["join_url"] == (
+        "https://yinghe-cmyk.github.io/lokachat-twin-demo/studio/?room=room-followup-verify"
+    )
+    assert inv1["copy_source"] == "template"
+    assert inv1["attempt_number"] == 1
+    assert inv1["delivery_status"] == "queued_provider_unconfigured"
+
+    list_root = client.get("/api/v1/invites", params={"room_id": "room-followup-verify"})
+    assert list_root.status_code == 200
+    assert list_root.json()["count"] == 1
+
+    # Explicit follow-up attempt_number=2 evolves copy & persists
+    inv2_resp = client.post(
+        "/api/v1/invites/email",
+        json={
+            "room_id": "room-followup-verify",
+            "topic": "Agent sandbox verification",
+            "sender_name": "Alice",
+            "twin_name": "Nora",
+            "attempt_number": 2,
+            "recipients": [
+                {
+                    "key": "anchorhead.ai|Perbhat Kumar",
+                    "name": "Perbhat Kumar",
+                }
+            ],
+        },
+    )
+    assert inv2_resp.status_code == 200
+    assert inv2_resp.json()["sent_count"] == 1
+    inv2 = inv2_resp.json()["invites"][0]
+    assert inv2["deduplicated"] is False
+    assert inv2["attempt_number"] == 2
+    assert inv2["subject"] != inv1["subject"]
+    assert inv2["body_preview"] != inv1["body_preview"]
+    assert "!" not in inv2["subject"] and "!" not in inv2["body_preview"]
+
+    persisted = client.get("/api/v1/invites", params={"room_id": "room-followup-verify"}).json()
+    assert persisted["invites"][0]["attempt_number"] == 2
+
+    # 3. Voice STT rejects >25MB with 413 even when OPENAI_API_KEY is unconfigured
+    oversize_no_key = client.post(
+        "/api/v1/voice/stt",
+        headers={"Content-Length": str(26 * 1024 * 1024)},
+        content=b"",
+    )
+    assert oversize_no_key.status_code == 413
+
+    # 4. System integrations exposes consistent top-level readiness booleans
+    integ = client.get("/api/v1/system/integrations").json()
+    for flag in ("llm_ready", "tts_ready", "stt_ready", "realtime_voice_ready", "email_ready"):
+        assert flag in integ and integ[flag] is False
+
+    # 5. Route aliases: GET /api/v1/passport, POST /api/v1/calls, and Nostr ["r", room_id] tag
+    p_alias = client.get("/api/v1/passport", params={"account_id": "alias-user"})
+    assert p_alias.status_code == 200
+    assert p_alias.json()["passport"]["tier"] == 0
+
+    c_alias = client.post(
+        "/api/v1/calls",
+        json={"caller_name": "Peer", "callee_id": "alias-user", "topic": "Alias check"},
+    )
+    assert c_alias.status_code == 200
+    assert c_alias.json()["status"] == "ringing"
+
+    ev_pubkey = "b" * 64
+    ev_ts = 1766700000
+    ev_tags = [["r", "room-nostr-r-tag"]]
+    ev_content = "opaque-ciphertext"
+    ev_id = hashlib.sha256(
+        json.dumps([0, ev_pubkey, ev_ts, 4, ev_tags, ev_content], separators=(",", ":")).encode()
+    ).hexdigest()
+    assert (
+        client.post(
+            "/api/v1/nostr/events",
+            json={
+                "id": ev_id,
+                "pubkey": ev_pubkey,
+                "created_at": ev_ts,
+                "kind": 4,
+                "tags": ev_tags,
+                "content": ev_content,
+            },
+        ).status_code
+        == 200
+    )
+    r_nostr = client.get("/api/v1/nostr/events", params={"room_id": "room-nostr-r-tag"})
+    assert r_nostr.status_code == 200
+    assert r_nostr.json()["count"] == 1
+
