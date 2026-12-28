@@ -101,6 +101,8 @@ class ExtensionStore:
                 nostr_pubkey TEXT NOT NULL DEFAULT '',
                 privy_user_id TEXT NOT NULL DEFAULT '',
                 wallet_address TEXT NOT NULL DEFAULT '',
+                phone TEXT NOT NULL DEFAULT '',
+                phone_verified_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -113,6 +115,19 @@ class ExtensionStore:
                 used INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS sms_otps (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                phone TEXT NOT NULL,
+                email TEXT NOT NULL DEFAULT '',
+                code_hash TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                consumed INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_sms_otps_phone_created
+                ON sms_otps (phone, created_at DESC);
 
             CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
@@ -286,6 +301,12 @@ class ExtensionStore:
             conn.execute("ALTER TABLE accounts ADD COLUMN privy_user_id TEXT NOT NULL DEFAULT ''")
         if "wallet_address" not in account_cols:
             conn.execute("ALTER TABLE accounts ADD COLUMN wallet_address TEXT NOT NULL DEFAULT ''")
+        if "phone" not in account_cols:
+            conn.execute("ALTER TABLE accounts ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
+        if "phone_verified_at" not in account_cols:
+            conn.execute(
+                "ALTER TABLE accounts ADD COLUMN phone_verified_at TEXT NOT NULL DEFAULT ''"
+            )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_accounts_privy_user_id ON accounts(privy_user_id)"
         )
@@ -567,11 +588,18 @@ class ExtensionStore:
         account_id = str(row["account_id"])
         name = str(row["name"])
         twin_suffix = account_id[4:] if account_id.startswith("usr_") else account_id
+        phone = str(row["phone"]) if "phone" in row.keys() else ""
+        phone_verified_at = (
+            str(row["phone_verified_at"]) if "phone_verified_at" in row.keys() else ""
+        )
         return {
             "id": account_id,
             "account_id": account_id,
             "user_id": account_id,
             "email": str(row["email"]),
+            "phone": phone,
+            "phone_verified_at": phone_verified_at,
+            "phone_verified": bool(phone_verified_at.strip()),
             "name": name,
             "username": name,
             "twin_id": f"ai_{twin_suffix}",
@@ -694,12 +722,19 @@ class ExtensionStore:
             nostr_pubkey = str(user.get("nostr_pubkey") or "").strip() or (
                 str(existing_row["nostr_pubkey"]) if existing_row is not None else ""
             )
+            phone = str(user.get("phone") or "").strip() or (
+                str(existing_row["phone"]) if existing_row is not None else ""
+            )
+            phone_verified_at = str(user.get("phone_verified_at") or "").strip() or (
+                str(existing_row["phone_verified_at"]) if existing_row is not None else ""
+            )
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO accounts
                     (account_id, email, name, twin_name, onboarded,
-                     nostr_pubkey, privy_user_id, wallet_address, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     nostr_pubkey, privy_user_id, wallet_address,
+                     phone, phone_verified_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     account_id,
@@ -710,6 +745,8 @@ class ExtensionStore:
                     nostr_pubkey,
                     privy_user_id,
                     wallet_address,
+                    phone,
+                    phone_verified_at,
                     created_at,
                     now_iso,
                 ),
@@ -762,6 +799,8 @@ class ExtensionStore:
                 final_onboarded = bool(acc["onboarded"] or final_twin)
                 final_nostr = nostr_clean or acc["nostr_pubkey"]
                 final_wallet = wallet_clean or acc["wallet_address"]
+                final_phone = acc["phone"]
+                final_phone_verified_at = acc["phone_verified_at"]
                 created_at = acc["created_at"]
             else:
                 seed = email_norm or pid
@@ -772,14 +811,17 @@ class ExtensionStore:
                 final_onboarded = bool(final_twin)
                 final_nostr = nostr_clean
                 final_wallet = wallet_clean
+                final_phone = ""
+                final_phone_verified_at = ""
                 created_at = now_iso
 
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO accounts
                     (account_id, email, name, twin_name, onboarded,
-                     nostr_pubkey, privy_user_id, wallet_address, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     nostr_pubkey, privy_user_id, wallet_address,
+                     phone, phone_verified_at, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     account_id,
@@ -790,6 +832,8 @@ class ExtensionStore:
                     final_nostr,
                     pid,
                     final_wallet,
+                    final_phone,
+                    final_phone_verified_at,
                     created_at,
                     now_iso,
                 ),
@@ -821,6 +865,93 @@ class ExtensionStore:
                 (account_id,),
             ).fetchone()
             return self._row_to_account(row) if row is not None else None
+
+    def update_account_phone(
+        self,
+        account_id: str,
+        phone: str,
+        verified_at: str,
+    ) -> dict[str, Any] | None:
+        now_iso = utc_now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE accounts
+                SET phone = ?, phone_verified_at = ?, updated_at = ?
+                WHERE account_id = ?
+                """,
+                (phone.strip(), verified_at.strip(), now_iso, account_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM accounts WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            return self._row_to_account(row) if row is not None else None
+
+    def save_sms_otp(
+        self,
+        phone: str,
+        email: str,
+        code_hash: str,
+        expires_at: int,
+        created_at: int,
+    ) -> None:
+        """Persist a hashed SMS OTP record for ``phone``."""
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO sms_otps
+                    (phone, email, code_hash, expires_at, created_at, attempts, consumed)
+                VALUES (?, ?, ?, ?, ?, 0, 0)
+                """,
+                (phone.strip(), email.strip().lower(), code_hash, expires_at, created_at),
+            )
+            self._conn.commit()
+
+    def get_latest_sms_otp(self, phone: str) -> dict[str, Any] | None:
+        """Fetch the most recent SMS OTP row for ``phone``."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT id, phone, email, code_hash, expires_at, created_at, attempts, consumed
+                FROM sms_otps
+                WHERE phone = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (phone.strip(),),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "id": int(row["id"]),
+                "phone": str(row["phone"]),
+                "email": str(row["email"]),
+                "code_hash": str(row["code_hash"]),
+                "expires_at": int(row["expires_at"]),
+                "created_at": int(row["created_at"]),
+                "attempts": int(row["attempts"]),
+                "consumed": bool(row["consumed"]),
+            }
+
+    def increment_sms_otp_attempts(self, otp_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sms_otps SET attempts = attempts + 1 WHERE id = ?",
+                (otp_id,),
+            )
+            self._conn.commit()
+
+    def consume_sms_otp(self, otp_id: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sms_otps SET consumed = 1 WHERE id = ?",
+                (otp_id,),
+            )
+            self._conn.commit()
 
     def create_session(
         self,

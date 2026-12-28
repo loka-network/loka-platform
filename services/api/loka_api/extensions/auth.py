@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .storage import ExtensionStore, utc_now_iso
 
@@ -51,6 +51,31 @@ def _normalize_email(raw: str) -> str:
     return email
 
 
+def _normalize_phone(raw: str, country_code: str = "") -> str:
+    """Normalize a phone number + optional country code into strict E.164 (``+<7..15 digits>``)."""
+    cleaned = raw.strip()
+    if not cleaned or re.search(r"[A-Za-z]", cleaned):
+        raise ValueError("Invalid phone number")
+    cc_raw = country_code.strip()
+    if cc_raw and re.search(r"[A-Za-z]", cc_raw):
+        raise ValueError("Invalid phone number")
+
+    compact = re.sub(r"[\s().-]+", "", cleaned)
+    if compact.startswith("00"):
+        compact = f"+{compact[2:]}"
+
+    if compact.startswith("+"):
+        digits = compact[1:]
+    else:
+        cc_digits = re.sub(r"\D+", "", cc_raw)
+        local_digits = re.sub(r"\D+", "", compact)
+        digits = f"{cc_digits}{local_digits}" if cc_digits else local_digits
+
+    if not digits.isdigit() or not (7 <= len(digits) <= 15) or digits.startswith("0"):
+        raise ValueError("Invalid phone number")
+    return f"+{digits}"
+
+
 def _derive_display_name(email: str) -> str:
     local = email.split("@", 1)[0]
     parts = [p for p in re.split(r"[._\-+]+", local) if p]
@@ -72,6 +97,12 @@ def _auth_hmac_secret() -> bytes:
 def hash_otp(email: str, code: str) -> str:
     """Compute HMAC-SHA256 digest of ``email:code`` so plaintext OTP is never stored."""
     msg = f"{email.strip().lower()}:{code.strip()}".encode()
+    return hmac.new(_auth_hmac_secret(), msg, hashlib.sha256).hexdigest()
+
+
+def hash_sms_otp(phone: str, code: str) -> str:
+    """Compute HMAC-SHA256 digest of ``sms:phone:code`` so plaintext SMS OTP is never stored."""
+    msg = f"sms:{phone.strip()}:{code.strip()}".encode()
     return hmac.new(_auth_hmac_secret(), msg, hashlib.sha256).hexdigest()
 
 
@@ -182,6 +213,95 @@ def _send_code_via_smtp(email: str, code: str) -> tuple[bool, str | None]:
         return False, str(exc)
 
 
+def _sms_body(code: str) -> str:
+    return f"[LokaChat] Your verification code is {code}. Valid for 10 minutes."
+
+
+def _send_sms_via_twilio(phone: str, code: str) -> tuple[bool, str | None]:
+    sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+    token = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+    from_num = os.environ.get("TWILIO_FROM_NUMBER", "").strip()
+    svc_sid = os.environ.get("TWILIO_MESSAGING_SERVICE_SID", "").strip()
+    if not (sid and token and (from_num or svc_sid)):
+        return False, None
+    form: dict[str, str] = {"To": phone, "Body": _sms_body(code)}
+    if from_num:
+        form["From"] = from_num
+    else:
+        form["MessagingServiceSid"] = svc_sid
+    try:
+        resp = httpx.post(
+            f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
+            auth=(sid, token),
+            data=form,
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        return True, None
+    except Exception as exc:
+        safe = str(exc).replace(token, "[REDACTED]")
+        return False, safe
+
+
+def _send_sms_via_vonage(phone: str, code: str) -> tuple[bool, str | None]:
+    api_key = os.environ.get("VONAGE_API_KEY", "").strip()
+    api_secret = os.environ.get("VONAGE_API_SECRET", "").strip()
+    if not (api_key and api_secret):
+        return False, None
+    sender = os.environ.get("VONAGE_FROM", "").strip() or "LokaChat"
+    try:
+        resp = httpx.post(
+            "https://rest.nexmo.com/sms/json",
+            json={
+                "api_key": api_key,
+                "api_secret": api_secret,
+                "from": sender,
+                "to": phone.lstrip("+"),
+                "text": _sms_body(code),
+            },
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        messages = data.get("messages") if isinstance(data, dict) else None
+        if isinstance(messages, list) and messages:
+            first = messages[0]
+            if isinstance(first, dict) and str(first.get("status", "")) != "0":
+                err_txt = str(first.get("error-text") or f"vonage status {first.get('status')}")
+                return False, err_txt
+        return True, None
+    except Exception as exc:
+        safe = str(exc).replace(api_secret, "[REDACTED]")
+        return False, safe
+
+
+def _send_sms_via_webhook(phone: str, email: str, code: str) -> tuple[bool, str | None]:
+    webhook_url = os.environ.get("SMS_WEBHOOK_URL", "").strip()
+    if not webhook_url:
+        return False, None
+    token = os.environ.get("SMS_WEBHOOK_TOKEN", "").strip()
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        resp = httpx.post(
+            webhook_url,
+            headers=headers,
+            json={
+                "phone": phone,
+                "email": email,
+                "code": code,
+                "message": _sms_body(code),
+            },
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        return True, None
+    except Exception as exc:
+        safe = str(exc).replace(token, "[REDACTED]") if token else str(exc)
+        return False, safe
+
+
 class SendCodeRequest(BaseModel):
     email: str = Field(..., min_length=3)
 
@@ -200,6 +320,40 @@ class VerifyCodeRequest(BaseModel):
     @classmethod
     def validate_email(cls, value: str) -> str:
         return _normalize_email(value)
+
+
+class SendSmsCodeRequest(BaseModel):
+    email: str = Field(..., min_length=3)
+    phone: str = Field(..., min_length=4)
+    country_code: str = ""
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        return _normalize_email(value)
+
+    @model_validator(mode="after")
+    def validate_phone(self) -> SendSmsCodeRequest:
+        self.phone = _normalize_phone(self.phone, self.country_code)
+        return self
+
+
+class VerifySmsCodeRequest(BaseModel):
+    email: str = Field(..., min_length=3)
+    phone: str = Field(..., min_length=4)
+    country_code: str = ""
+    code: str = Field(..., min_length=1)
+    nostr_pubkey: str = ""
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str) -> str:
+        return _normalize_email(value)
+
+    @model_validator(mode="after")
+    def validate_phone(self) -> VerifySmsCodeRequest:
+        self.phone = _normalize_phone(self.phone, self.country_code)
+        return self
 
 
 class TwinUpdateRequest(BaseModel):
@@ -526,6 +680,215 @@ def verify_auth_code(payload: VerifyCodeRequest, request: Request) -> dict[str, 
         "token_type": "bearer",
         "session_expires_at": session["expires_at"],
         "user": user,
+    }
+
+
+@router.post("/send-sms-code", response_model=None)
+def send_sms_code(
+    payload: SendSmsCodeRequest,
+    request: Request,
+) -> dict[str, Any] | JSONResponse:
+    """Generate a 6-digit SMS OTP, store HMAC hash in SQLite, and dispatch via live SMS gateway."""
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    now_ts = int(time.time())
+    expires_ts = now_ts + 600
+
+    store = _get_store(request)
+    store.save_sms_otp(
+        phone=payload.phone,
+        email=payload.email,
+        code_hash=hash_sms_otp(payload.phone, code),
+        expires_at=expires_ts,
+        created_at=now_ts,
+    )
+
+    # 1. Twilio SMS API
+    twilio_configured = bool(
+        os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+        and os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+        and (
+            os.environ.get("TWILIO_FROM_NUMBER", "").strip()
+            or os.environ.get("TWILIO_MESSAGING_SERVICE_SID", "").strip()
+        )
+    )
+    if twilio_configured:
+        sent, err = _send_sms_via_twilio(payload.phone, code)
+        if sent:
+            return {
+                "ok": True,
+                "email": payload.email,
+                "phone": payload.phone,
+                "delivery_status": "sent",
+                "provider": "twilio",
+                "expires_in": 600,
+                "message": f"6-digit SMS code sent to {payload.phone}.",
+                "dev_code": None,
+            }
+        return JSONResponse(
+            status_code=502,
+            content={
+                "ok": False,
+                "delivery_status": "provider_error",
+                "provider": "twilio",
+                "error": err or "Twilio SMS delivery failed",
+            },
+        )
+
+    # 2. Vonage SMS API
+    vonage_configured = bool(
+        os.environ.get("VONAGE_API_KEY", "").strip()
+        and os.environ.get("VONAGE_API_SECRET", "").strip()
+    )
+    if vonage_configured:
+        sent, err = _send_sms_via_vonage(payload.phone, code)
+        if sent:
+            return {
+                "ok": True,
+                "email": payload.email,
+                "phone": payload.phone,
+                "delivery_status": "sent",
+                "provider": "vonage",
+                "expires_in": 600,
+                "message": f"6-digit SMS code sent to {payload.phone}.",
+                "dev_code": None,
+            }
+        return JSONResponse(
+            status_code=502,
+            content={
+                "ok": False,
+                "delivery_status": "provider_error",
+                "provider": "vonage",
+                "error": err or "Vonage SMS delivery failed",
+            },
+        )
+
+    # 3. Custom SMS Webhook Gateway
+    webhook_configured = bool(os.environ.get("SMS_WEBHOOK_URL", "").strip())
+    if webhook_configured:
+        sent, err = _send_sms_via_webhook(payload.phone, payload.email, code)
+        if sent:
+            return {
+                "ok": True,
+                "email": payload.email,
+                "phone": payload.phone,
+                "delivery_status": "sent",
+                "provider": "webhook",
+                "expires_in": 600,
+                "message": f"6-digit SMS code sent to {payload.phone}.",
+                "dev_code": None,
+            }
+        return JSONResponse(
+            status_code=502,
+            content={
+                "ok": False,
+                "delivery_status": "provider_error",
+                "provider": "webhook",
+                "error": err or "Custom SMS webhook delivery failed",
+            },
+        )
+
+    # 4. No SMS gateway configured: strict 503 OR honest dev_fallback
+    strict_sms = os.environ.get("LOKA_STRICT_SMS", "").strip().lower() in {"1", "true", "yes"}
+    disallow_dev = os.environ.get("LOKA_ALLOW_DEV_OTP", "").strip().lower() in {
+        "0",
+        "false",
+        "no",
+    }
+    if strict_sms or disallow_dev:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "ok": False,
+                "delivery_status": "sms_provider_not_configured",
+                "message": (
+                    "SMS gateway not configured on server. Set "
+                    "TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_FROM_NUMBER, "
+                    "VONAGE_API_KEY/SECRET, or SMS_WEBHOOK_URL."
+                ),
+            },
+        )
+
+    return {
+        "ok": True,
+        "email": payload.email,
+        "phone": payload.phone,
+        "delivery_status": "dev_fallback",
+        "provider": "local_dev",
+        "expires_in": 600,
+        "dev_code": code,
+        "message": (
+            "SMS gateway not configured on this server (set TWILIO_* or SMS_WEBHOOK_URL "
+            f"for live carrier SMS). Dev verification code: {code}"
+        ),
+    }
+
+
+@router.post("/verify-sms-code")
+def verify_sms_code(payload: VerifySmsCodeRequest, request: Request) -> dict[str, Any]:
+    """Verify SMS OTP hash, persist verified email + phone on account, and issue Bearer session."""
+    code = payload.code.strip()
+    if len(code) != 6 or not code.isdigit():
+        raise HTTPException(status_code=400, detail="Verification code must be 6 digits")
+
+    store = _get_store(request)
+    otp = store.get_latest_sms_otp(payload.phone)
+    if otp is None:
+        raise HTTPException(status_code=400, detail="No active SMS verification code for phone")
+    if otp["consumed"]:
+        raise HTTPException(status_code=400, detail="SMS verification code already used")
+    if int(otp["expires_at"]) <= int(time.time()):
+        raise HTTPException(status_code=400, detail="SMS verification code expired")
+    if int(otp["attempts"]) >= 5:
+        raise HTTPException(
+            status_code=400,
+            detail="Too many failed SMS verification attempts; request a new code",
+        )
+
+    expected_hash = str(otp["code_hash"])
+    supplied_hash = hash_sms_otp(payload.phone, code)
+    if not hmac.compare_digest(expected_hash, supplied_hash):
+        store.increment_sms_otp_attempts(int(otp["id"]))
+        raise HTTPException(status_code=400, detail="Invalid SMS verification code")
+
+    store.consume_sms_otp(int(otp["id"]))
+    verified_at = utc_now_iso()
+
+    existing = store.get_auth_user_by_email(payload.email)
+    if existing is not None:
+        existing["phone"] = payload.phone
+        existing["phone_verified_at"] = verified_at
+        if payload.nostr_pubkey.strip() and not existing.get("nostr_pubkey"):
+            existing["nostr_pubkey"] = payload.nostr_pubkey.strip()
+        account = store.upsert_auth_user(existing)
+    else:
+        account_id = _stable_account_id(payload.email)
+        account = store.upsert_auth_user(
+            {
+                "account_id": account_id,
+                "email": payload.email,
+                "phone": payload.phone,
+                "phone_verified_at": verified_at,
+                "name": _derive_display_name(payload.email),
+                "twin_name": "",
+                "onboarded": False,
+                "nostr_pubkey": payload.nostr_pubkey.strip(),
+                "created_at": verified_at,
+            }
+        )
+
+    session_token = secrets.token_urlsafe(32)
+    session = store.create_session(
+        token_hash=hash_session_token(session_token),
+        account_id=str(account["account_id"]),
+    )
+    return {
+        "ok": True,
+        "account": account,
+        "user": account,
+        "session_token": session_token,
+        "token": session_token,
+        "token_type": "bearer",
+        "session_expires_at": session["expires_at"],
     }
 
 

@@ -43,6 +43,17 @@ def isolated_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "PRIVY_APP_ID",
         "PRIVY_CLIENT_ID",
         "PRIVY_APP_SECRET",
+        "TWILIO_ACCOUNT_SID",
+        "TWILIO_AUTH_TOKEN",
+        "TWILIO_FROM_NUMBER",
+        "TWILIO_MESSAGING_SERVICE_SID",
+        "VONAGE_API_KEY",
+        "VONAGE_API_SECRET",
+        "VONAGE_FROM",
+        "SMS_WEBHOOK_URL",
+        "SMS_WEBHOOK_TOKEN",
+        "LOKA_STRICT_SMS",
+        "LOKA_ALLOW_DEV_OTP",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -4162,6 +4173,156 @@ def test_matchmaker_double_opt_in_decisions_and_3_stage_pipeline(
     assert p1["matched_connected"][0]["decision_status"] == "connected"
     assert p1["matched_connected"][0]["approved_channel"] == "x"
     assert [s["session_id"] for s in p1["passed"]] == [sid_b]
+
+
+def test_auth_sms_otp_send_verify_twilio_strict_and_replay_protection(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    db_file = tmp_path / "sms_auth.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c1 = TestClient(create_app())
+
+    # 1. Invalid email or invalid phone rejected with 422
+    bad_email = c1.post(
+        "/api/v1/auth/send-sms-code",
+        json={"email": "not-an-email", "phone": "+1 415-555-1234"},
+    )
+    assert bad_email.status_code == 422
+
+    bad_phone = c1.post(
+        "/api/v1/auth/send-sms-code",
+        json={"email": "founder@loka.chat", "phone": "abc-123"},
+    )
+    assert bad_phone.status_code == 422
+
+    # 2. Local dev_fallback when no SMS gateway configured (supports country_code + local digits)
+    dev_send = c1.post(
+        "/api/v1/auth/send-sms-code",
+        json={
+            "email": "Founder.SMS@Loka.Chat",
+            "phone": "138-0013-8000",
+            "country_code": "+86",
+        },
+    )
+    assert dev_send.status_code == 200
+    sb = dev_send.json()
+    assert sb["ok"] is True
+    assert sb["email"] == "founder.sms@loka.chat"
+    assert sb["phone"] == "+8613800138000"
+    assert sb["delivery_status"] == "dev_fallback"
+    assert sb["provider"] == "local_dev"
+    assert sb["expires_in"] == 600
+    dev_code = sb["dev_code"]
+    assert isinstance(dev_code, str) and len(dev_code) == 6 and dev_code.isdigit()
+
+    # 3. Wrong code returns 400 and increments attempt counter in SQLite
+    wrong_code = "000000" if dev_code != "000000" else "999999"
+    bad_verify = c1.post(
+        "/api/v1/auth/verify-sms-code",
+        json={
+            "email": "founder.sms@loka.chat",
+            "phone": "13800138000",
+            "country_code": "+86",
+            "code": wrong_code,
+        },
+    )
+    assert bad_verify.status_code == 400
+    latest_otp = c1.app.state.ext_store.get_latest_sms_otp("+8613800138000")  # type: ignore[union-attr]
+    assert latest_otp is not None
+    assert latest_otp["attempts"] == 1
+    assert latest_otp["consumed"] is False
+
+    # 4. Correct code verifies, consumes OTP, persists email+phone+phone_verified, issues Bearer
+    ok_verify = c1.post(
+        "/api/v1/auth/verify-sms-code",
+        json={
+            "email": "founder.sms@loka.chat",
+            "phone": "+86 138 0013 8000",
+            "code": dev_code,
+            "nostr_pubkey": "npub1smsverified",
+        },
+    )
+    assert ok_verify.status_code == 200
+    vb = ok_verify.json()
+    assert vb["ok"] is True
+    assert vb["session_token"]
+    acc = vb["account"]
+    assert acc["email"] == "founder.sms@loka.chat"
+    assert acc["phone"] == "+8613800138000"
+    assert acc["phone_verified"] is True
+    assert acc["phone_verified_at"]
+    assert acc["nostr_pubkey"] == "npub1smsverified"
+
+    # Replay of consumed SMS OTP is strictly blocked
+    replay = c1.post(
+        "/api/v1/auth/verify-sms-code",
+        json={
+            "email": "founder.sms@loka.chat",
+            "phone": "+8613800138000",
+            "code": dev_code,
+        },
+    )
+    assert replay.status_code == 400
+
+    # Reload fresh app on SQLite and confirm Bearer session returns persisted phone_verified
+    c2 = TestClient(create_app())
+    me = c2.get(
+        "/api/v1/auth/me",
+        headers={"Authorization": f"Bearer {vb['session_token']}"},
+    )
+    assert me.status_code == 200
+    assert me.json()["user"]["phone"] == "+8613800138000"
+    assert me.json()["user"]["phone_verified"] is True
+
+    # 5. LOKA_STRICT_SMS=1 returns honest HTTP 503 when no SMS gateway is configured
+    monkeypatch.setenv("LOKA_STRICT_SMS", "1")
+    strict_resp = c2.post(
+        "/api/v1/auth/send-sms-code",
+        json={"email": "strict@loka.chat", "phone": "+1 415-555-9999"},
+    )
+    assert strict_resp.status_code == 503
+    assert strict_resp.json()["delivery_status"] == "sms_provider_not_configured"
+    monkeypatch.delenv("LOKA_STRICT_SMS", raising=False)
+
+    # 6. Mocked Twilio SMS delivery hides dev_code (None) and sends real form payload
+    twilio_calls: list[dict[str, Any]] = []
+
+    class FakeTwilioResp:
+        status_code = 201
+
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_twilio_post(url: str, *args: Any, **kwargs: Any) -> FakeTwilioResp:
+        twilio_calls.append({"url": url, "auth": kwargs.get("auth"), "data": kwargs.get("data")})
+        return FakeTwilioResp()
+
+    monkeypatch.setenv("TWILIO_ACCOUNT_SID", "AC_TEST_SID")
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "twilio-secret-token")
+    monkeypatch.setenv("TWILIO_FROM_NUMBER", "+14155550000")
+    monkeypatch.setattr(httpx, "post", fake_twilio_post)
+
+    tw_send = c2.post(
+        "/api/v1/auth/send-sms-code",
+        json={"email": "carrier@loka.chat", "phone": "+1 (415) 555-1234"},
+    )
+    assert tw_send.status_code == 200
+    twb = tw_send.json()
+    assert twb["ok"] is True
+    assert twb["delivery_status"] == "sent"
+    assert twb["provider"] == "twilio"
+    assert twb["dev_code"] is None
+    assert len(twilio_calls) == 1
+    assert twilio_calls[0]["url"] == (
+        "https://api.twilio.com/2010-04-01/Accounts/AC_TEST_SID/Messages.json"
+    )
+    assert twilio_calls[0]["data"]["To"] == "+14155551234"
+    assert twilio_calls[0]["data"]["From"] == "+14155550000"
+    assert "[LokaChat]" in twilio_calls[0]["data"]["Body"]
+
 
 
 
