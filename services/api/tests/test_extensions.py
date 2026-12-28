@@ -4019,5 +4019,151 @@ def test_people_hunt_100x_swarm_fanout_repo_owners_and_report(
         assert row["url"].startswith("https://")
 
 
+def test_matchmaker_double_opt_in_decisions_and_3_stage_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    db_file = tmp_path / "pipeline_opt_in.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c1 = TestClient(create_app())
+
+    class FakeLLMResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "mutual_fit_score": 86,
+                                    "verdict": "strong_match",
+                                    "synergy_summary": "High alignment on agentic voice workflows.",
+                                    "recommended_channel": "x",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: FakeLLMResp())
+
+    my_twin = {"name": "Nora", "owner_name": "Alice"}
+    batch = c1.post(
+        "/api/v1/matchmaker/batch-prechat",
+        headers={"X-OpenAI-API-Key": "sk-pipeline-test"},
+        json={
+            "intent": "Find voice agent founders",
+            "my_twin": my_twin,
+            "candidates": [
+                {
+                    "key": "cand1.ai|Alpha",
+                    "name": "Alpha",
+                    "org": "AlphaAI",
+                    "twitter_url": "https://x.com/alpha_ai",
+                },
+                {
+                    "key": "cand2.ai|Beta",
+                    "name": "Beta",
+                    "org": "BetaAI",
+                    "linkedin_url": "https://www.linkedin.com/in/beta-ai",
+                },
+                {
+                    "key": "cand3.ai|Gamma",
+                    "name": "Gamma",
+                    "org": "GammaAI",
+                    "email": "gamma@cand3.ai",
+                },
+            ],
+            "rounds": 2,
+        },
+    )
+    assert batch.status_code == 200
+    orderbook = batch.json()["orderbook"]
+    assert len(orderbook) == 3
+    assert all(entry["decision_status"] == "pending_review" for entry in orderbook)
+
+    sid_a = orderbook[0]["session_id"]
+    sid_b = orderbook[1]["session_id"]
+    sid_c = orderbook[2]["session_id"]
+
+    # Initial 3-stage pipeline: all 3 awaiting_decision
+    p0 = c1.get("/api/v1/matchmaker/pipeline").json()
+    assert p0["ok"] is True
+    assert p0["counts"] == {
+        "awaiting_decision": 3,
+        "matched_connected": 0,
+        "passed": 0,
+        "total": 3,
+    }
+
+    # 1. Approve sid_a via alias "approve" -> "approved", then move to "connected" w/ outreach_sent
+    d1 = c1.post(
+        f"/api/v1/matchmaker/sessions/{sid_a}/decision",
+        json={"decision": "approve", "channel": "x", "note": "Great eval overlap"},
+    )
+    assert d1.status_code == 200
+    s1 = d1.json()["session"]
+    assert s1["decision_status"] == "approved"
+    assert s1["approved_channel"] == "x"
+    assert s1["decision_note"] == "Great eval overlap"
+    assert s1["outreach_sent_at"] == ""
+
+    d2 = c1.post(
+        f"/api/v1/matchmaker/sessions/{sid_a}/decision",
+        json={"decision": "connect", "outreach_sent": True},
+    )
+    assert d2.status_code == 200
+    s2 = d2.json()["session"]
+    assert s2["decision_status"] == "connected"
+    assert s2["approved_channel"] == "x"  # preserved from prior approval
+    assert s2["outreach_sent_at"] != ""
+
+    # 2. Pass sid_b via alias "pass" -> "passed"
+    d3 = c1.post(
+        f"/api/v1/matchmaker/sessions/{sid_b}/decision",
+        json={"decision": "pass", "note": "Wrong stage"},
+    )
+    assert d3.status_code == 200
+    assert d3.json()["session"]["decision_status"] == "passed"
+
+    # 3. Unknown session -> 404; invalid decision -> 400
+    missing = c1.post(
+        "/api/v1/matchmaker/sessions/pre_nonexistent/decision",
+        json={"decision": "approved"},
+    )
+    assert missing.status_code == 404
+
+    bad_dec = c1.post(
+        f"/api/v1/matchmaker/sessions/{sid_c}/decision",
+        json={"decision": "unknown_status"},
+    )
+    assert bad_dec.status_code == 400
+
+    # 4. Reload fresh app on same SQLite DB and verify 3-stage pipeline persistence
+    c2 = TestClient(create_app())
+    p1 = c2.get("/api/v1/matchmaker/pipeline", params={"limit": 50}).json()
+    assert p1["ok"] is True
+    assert p1["counts"] == {
+        "awaiting_decision": 1,
+        "matched_connected": 1,
+        "passed": 1,
+        "total": 3,
+    }
+    assert [s["session_id"] for s in p1["awaiting_decision"]] == [sid_c]
+    assert [s["session_id"] for s in p1["matched_connected"]] == [sid_a]
+    assert p1["matched_connected"][0]["decision_status"] == "connected"
+    assert p1["matched_connected"][0]["approved_channel"] == "x"
+    assert [s["session_id"] for s in p1["passed"]] == [sid_b]
+
+
+
 
 

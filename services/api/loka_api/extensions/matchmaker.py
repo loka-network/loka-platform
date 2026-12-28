@@ -14,7 +14,7 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any, Literal
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -136,6 +136,28 @@ class BatchPrechatRequest(BaseModel):
     candidates: list[MatchCandidateProfile] = Field(..., min_length=1, max_length=8)
     rounds: int = Field(default=4, ge=2, le=6)
     room_url: str = ""
+
+
+class PrechatDecisionRequest(BaseModel):
+    """Double Opt-In decision update for a Twin-to-Twin pre-qualification session."""
+
+    decision: str = Field(..., min_length=1)
+    channel: str = ""
+    note: str = ""
+    outreach_sent: bool = False
+
+
+_DECISION_ALIASES: dict[str, str] = {
+    "approve": "approved",
+    "approved": "approved",
+    "pass": "passed",
+    "passed": "passed",
+    "connect": "connected",
+    "connected": "connected",
+    "pending": "pending_review",
+    "pending_review": "pending_review",
+}
+_VALID_DECISION_CHANNELS: frozenset[str] = frozenset({"", "email", "x", "linkedin", "reddit"})
 
 
 def _get_store(request: Request) -> ExtensionStore:
@@ -490,7 +512,12 @@ def _run_live_prechat(
         "candidate": candidate.model_dump(),
         "turns": turns,
         "assessment": assessment,
+        "decision_status": "pending_review",
+        "approved_channel": "",
+        "decision_note": "",
+        "outreach_sent_at": "",
         "created_at": created_at,
+        "updated_at": created_at,
     }
     store.save_prechat_session(result)
     return result
@@ -634,4 +661,86 @@ def list_prechat_sessions(
         "ok": True,
         "count": len(sessions),
         "sessions": sessions,
+    }
+
+
+@router.post("/sessions/{session_id}/decision")
+def update_prechat_session_decision(
+    session_id: str,
+    payload: PrechatDecisionRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Persist a Double Opt-In user decision (approved / passed / connected / pending_review)."""
+    raw_dec = payload.decision.strip().lower().replace("-", "_").replace(" ", "_")
+    normalized_decision = _DECISION_ALIASES.get(raw_dec)
+    if normalized_decision is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid decision '{payload.decision}'. "
+                "Expected approved, passed, connected, or pending_review."
+            ),
+        )
+
+    raw_ch = payload.channel.strip().lower()
+    if raw_ch == "twitter":
+        raw_ch = "x"
+    if raw_ch not in _VALID_DECISION_CHANNELS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid channel '{payload.channel}'. "
+                "Expected email, x, linkedin, reddit, or empty string."
+            ),
+        )
+
+    store = _get_store(request)
+    updated = store.update_prechat_decision(
+        session_id=session_id,
+        decision_status=normalized_decision,
+        approved_channel=raw_ch,
+        decision_note=payload.note.strip(),
+        outreach_sent=payload.outreach_sent,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+    return {
+        "ok": True,
+        "session": updated,
+    }
+
+
+@router.get("/pipeline")
+def get_matchmaker_pipeline(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    """Group persisted Twin-to-Twin sessions into the 3-stage Double Opt-In pipeline."""
+    store = _get_store(request)
+    sessions = store.list_prechat_sessions(limit=limit)
+
+    awaiting_decision: list[dict[str, Any]] = []
+    matched_connected: list[dict[str, Any]] = []
+    passed: list[dict[str, Any]] = []
+
+    for sess in sessions:
+        status = str(sess.get("decision_status") or "pending_review").strip().lower()
+        if status in {"approved", "connected"}:
+            matched_connected.append(sess)
+        elif status == "passed":
+            passed.append(sess)
+        else:
+            awaiting_decision.append(sess)
+
+    return {
+        "ok": True,
+        "counts": {
+            "awaiting_decision": len(awaiting_decision),
+            "matched_connected": len(matched_connected),
+            "passed": len(passed),
+            "total": len(sessions),
+        },
+        "awaiting_decision": awaiting_decision,
+        "matched_connected": matched_connected,
+        "passed": passed,
     }

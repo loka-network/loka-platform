@@ -264,6 +264,11 @@ class ExtensionStore:
                 mutual_fit_score INTEGER NOT NULL DEFAULT 0,
                 verdict TEXT NOT NULL DEFAULT 'worth_exploring',
                 model_used TEXT NOT NULL DEFAULT '',
+                decision_status TEXT NOT NULL DEFAULT 'pending_review',
+                approved_channel TEXT NOT NULL DEFAULT '',
+                decision_note TEXT NOT NULL DEFAULT '',
+                outreach_sent_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 payload_json TEXT NOT NULL
             );
@@ -295,6 +300,20 @@ class ExtensionStore:
             conn.execute(
                 "ALTER TABLE email_invites ADD COLUMN accept_token TEXT NOT NULL DEFAULT ''"
             )
+
+        prechat_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(prechat_sessions)").fetchall()
+        }
+        for col_name, col_def in (
+            ("decision_status", "TEXT NOT NULL DEFAULT 'pending_review'"),
+            ("approved_channel", "TEXT NOT NULL DEFAULT ''"),
+            ("decision_note", "TEXT NOT NULL DEFAULT ''"),
+            ("outreach_sent_at", "TEXT NOT NULL DEFAULT ''"),
+            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in prechat_cols:
+                conn.execute(f"ALTER TABLE prechat_sessions ADD COLUMN {col_name} {col_def}")
         conn.commit()
 
     def close(self) -> None:
@@ -1544,6 +1563,23 @@ class ExtensionStore:
     # Twin-to-Twin Pre-Qualification sessions (Deal Orderbook)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _row_to_prechat_session(row: sqlite3.Row) -> dict[str, Any]:
+        rec: dict[str, Any] = json.loads(row["payload_json"])
+        decision_status = str(row["decision_status"] or rec.get("decision_status") or "")
+        rec["decision_status"] = decision_status or "pending_review"
+        rec["approved_channel"] = str(
+            row["approved_channel"] or rec.get("approved_channel") or ""
+        )
+        rec["decision_note"] = str(row["decision_note"] or rec.get("decision_note") or "")
+        rec["outreach_sent_at"] = str(
+            row["outreach_sent_at"] or rec.get("outreach_sent_at") or ""
+        )
+        rec["updated_at"] = str(
+            row["updated_at"] or rec.get("updated_at") or rec.get("created_at") or ""
+        )
+        return rec
+
     def save_prechat_session(self, record: dict[str, Any]) -> dict[str, Any]:
         """Persist a completed Twin-to-Twin pre-qualification session."""
         session_id = str(record["session_id"])
@@ -1553,14 +1589,25 @@ class ExtensionStore:
         raw_assessment = stored.get("assessment")
         assessment: dict[str, Any] = raw_assessment if isinstance(raw_assessment, dict) else {}
         created_at = str(stored.get("created_at") or utc_now_iso())
+        decision_status = str(stored.get("decision_status") or "pending_review")
+        approved_channel = str(stored.get("approved_channel") or "")
+        decision_note = str(stored.get("decision_note") or "")
+        outreach_sent_at = str(stored.get("outreach_sent_at") or "")
+        updated_at = str(stored.get("updated_at") or created_at)
         stored["created_at"] = created_at
+        stored["decision_status"] = decision_status
+        stored["approved_channel"] = approved_channel
+        stored["decision_note"] = decision_note
+        stored["outreach_sent_at"] = outreach_sent_at
+        stored["updated_at"] = updated_at
         with self._lock:
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO prechat_sessions
                     (session_id, candidate_key, candidate_name, source_platform, intent,
-                     mutual_fit_score, verdict, model_used, created_at, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     mutual_fit_score, verdict, model_used, decision_status, approved_channel,
+                     decision_note, outreach_sent_at, updated_at, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     session_id,
@@ -1571,6 +1618,11 @@ class ExtensionStore:
                     int(assessment.get("mutual_fit_score", 0)),
                     str(assessment.get("verdict", "worth_exploring")),
                     str(stored.get("model_used", "")),
+                    decision_status,
+                    approved_channel,
+                    decision_note,
+                    outreach_sent_at,
+                    updated_at,
                     created_at,
                     json.dumps(stored, ensure_ascii=False),
                 ),
@@ -1578,24 +1630,95 @@ class ExtensionStore:
             self._conn.commit()
         return stored
 
+    def update_prechat_decision(
+        self,
+        session_id: str,
+        decision_status: str,
+        approved_channel: str = "",
+        decision_note: str = "",
+        outreach_sent: bool = False,
+    ) -> dict[str, Any] | None:
+        """Persist a Double Opt-In user decision on a Twin-to-Twin prechat session."""
+        now_iso = utc_now_iso()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT decision_status, approved_channel, decision_note,
+                       outreach_sent_at, updated_at, payload_json
+                FROM prechat_sessions
+                WHERE session_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+
+            rec = self._row_to_prechat_session(row)
+            final_channel = approved_channel.strip() or str(rec.get("approved_channel") or "")
+            final_note = decision_note.strip() if decision_note.strip() else str(
+                rec.get("decision_note") or ""
+            )
+            final_outreach_at = (
+                now_iso if outreach_sent else str(rec.get("outreach_sent_at") or "")
+            )
+
+            rec["decision_status"] = decision_status
+            rec["approved_channel"] = final_channel
+            rec["decision_note"] = final_note
+            rec["outreach_sent_at"] = final_outreach_at
+            rec["updated_at"] = now_iso
+
+            self._conn.execute(
+                """
+                UPDATE prechat_sessions
+                SET decision_status = ?,
+                    approved_channel = ?,
+                    decision_note = ?,
+                    outreach_sent_at = ?,
+                    updated_at = ?,
+                    payload_json = ?
+                WHERE session_id = ?
+                """,
+                (
+                    decision_status,
+                    final_channel,
+                    final_note,
+                    final_outreach_at,
+                    now_iso,
+                    json.dumps(rec, ensure_ascii=False),
+                    session_id,
+                ),
+            )
+            self._conn.commit()
+            return rec
+
     def list_prechat_sessions(self, *, limit: int = 30) -> list[dict[str, Any]]:
         """Return recent Twin-to-Twin pre-qualification sessions sorted newest first."""
         safe_limit = max(1, min(limit, 200))
         with self._lock:
             rows = self._conn.execute(
-                "SELECT payload_json FROM prechat_sessions "
-                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                """
+                SELECT decision_status, approved_channel, decision_note,
+                       outreach_sent_at, updated_at, payload_json
+                FROM prechat_sessions
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
                 (safe_limit,),
             ).fetchall()
-        return [json.loads(r["payload_json"]) for r in rows]
+        return [self._row_to_prechat_session(r) for r in rows]
 
     def get_prechat_session(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT payload_json FROM prechat_sessions WHERE session_id = ?",
+                """
+                SELECT decision_status, approved_channel, decision_note,
+                       outreach_sent_at, updated_at, payload_json
+                FROM prechat_sessions
+                WHERE session_id = ?
+                """,
                 (session_id,),
             ).fetchone()
             if row is None:
                 return None
-            rec: dict[str, Any] = json.loads(row["payload_json"])
-            return rec
+            return self._row_to_prechat_session(row)
