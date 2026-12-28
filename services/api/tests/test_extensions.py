@@ -3828,4 +3828,196 @@ def test_audit_fixes_defensive_profiles_graph_alias_short_queries_and_ollama_hea
     )
 
 
+def test_people_hunt_100x_swarm_fanout_repo_owners_and_report(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    gh_user_calls: list[str] = []
+    gh_repo_calls: list[str] = []
+    reddit_calls: list[str] = []
+    tavily_calls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, payload: Any) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> Any:
+            return self._payload
+
+    def fake_get(url: str, *args: Any, **kwargs: Any) -> FakeResp:
+        params = kwargs.get("params") or {}
+        q = str(params.get("q", ""))
+        if url == "https://api.github.com/search/users":
+            gh_user_calls.append(q)
+            if len(gh_user_calls) == 1:
+                return FakeResp(200, {"items": [{"login": "voicefounder1"}]})
+            return FakeResp(200, {"items": [{"login": "voicebuilder2"}]})
+        if url == "https://api.github.com/search/repositories":
+            gh_repo_calls.append(q)
+            return FakeResp(
+                200,
+                {
+                    "items": [
+                        {
+                            "full_name": "repoowner3/voice-eval-kit",
+                            "stargazers_count": 2400,
+                            "description": "Deterministic voice agent evals",
+                            "owner": {"login": "repoowner3", "type": "User"},
+                        },
+                        {
+                            "full_name": "someorg/ignored-org-repo",
+                            "stargazers_count": 5000,
+                            "owner": {"login": "someorg", "type": "Organization"},
+                        },
+                    ]
+                },
+            )
+        if url.startswith("https://api.github.com/users/"):
+            login = url.rsplit("/", 1)[-1]
+            return FakeResp(
+                200,
+                {
+                    "login": login,
+                    "name": f"Dev {login}",
+                    "bio": f"Shipping voice AI agents ({login})",
+                    "company": f"@{login}Labs",
+                    "html_url": f"https://github.com/{login}",
+                    "avatar_url": f"https://avatars.githubusercontent.com/{login}",
+                    "blog": f"https://{login}.dev",
+                    "twitter_username": f"{login}_x",
+                    "followers": 420,
+                    "public_repos": 18,
+                },
+            )
+        if url == "https://www.reddit.com/search.json":
+            reddit_calls.append(q)
+            idx = len(reddit_calls)
+            return FakeResp(
+                200,
+                {
+                    "data": {
+                        "children": [
+                            {
+                                "data": {
+                                    "author": f"reddit_builder_{idx}",
+                                    "subreddit": "LocalLLaMA",
+                                    "title": f"Voice agent latency tips #{idx}",
+                                    "selftext": "Real benchmarks from production calls.",
+                                    "permalink": f"/r/LocalLLaMA/comments/t{idx}/voice/",
+                                }
+                            }
+                        ]
+                    }
+                },
+            )
+        return FakeResp(404, {})
+
+    def fake_post(url: str, *args: Any, **kwargs: Any) -> FakeResp:
+        if url == "https://api.tavily.com/search":
+            q = str((kwargs.get("json") or {}).get("query", ""))
+            tavily_calls.append(q)
+            idx = len(tavily_calls)
+            if "site:x.com" in q:
+                return FakeResp(
+                    200,
+                    {
+                        "results": [
+                            {
+                                "url": f"https://x.com/xbuilder_{idx}",
+                                "title": f"X Builder {idx} (@xbuilder_{idx}) / X",
+                                "content": "Building real-time AI voice agents.",
+                            }
+                        ]
+                    },
+                )
+            if "site:linkedin.com/in" in q:
+                return FakeResp(
+                    200,
+                    {
+                        "results": [
+                            {
+                                "url": f"https://www.linkedin.com/in/li-builder-{idx}",
+                                "title": f"LI Builder {idx} - Founder - VoiceLab | LinkedIn",
+                                "content": "Scaling enterprise voice AI pipelines.",
+                            }
+                        ]
+                    },
+                )
+        return FakeResp(404, {})
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    resp = client.post(
+        "/api/v1/people/hunt",
+        headers={"X-Tavily-API-Key": "tvly-swarm-100x"},
+        json={
+            "query": "AI voice agents",
+            "platforms": ["corpus", "x", "linkedin", "reddit", "github"],
+            "limit": 12,
+            "page": 1,
+            "live_web": True,
+            "swarm_mode": "100x",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+
+    # Auto-scaled limit in 100x mode returns up to 40+ candidates
+    assert len(body["candidates"]) >= 29
+    by_key = {c["key"]: c for c in body["candidates"]}
+
+    # GitHub 100x fan-out ran both user searches AND repo owner harvesting (skipping Organization)
+    assert len(gh_user_calls) == 2
+    assert len(gh_repo_calls) == 1
+    assert "github:voicefounder1" in by_key
+    assert "github:voicebuilder2" in by_key
+    assert "github:repoowner3" in by_key
+    assert "github:someorg" not in by_key
+    assert "voice-eval-kit" in by_key["github:repoowner3"]["evidence_snippet"]
+    assert by_key["github:repoowner3"]["twitter_url"] == "https://x.com/repoowner3_x"
+
+    # Reddit & X/LinkedIn ran multi-angle fan-out queries
+    assert len(reddit_calls) >= 2
+    assert len(tavily_calls) >= 4
+
+    # Verify transparent swarm_report schema & telemetry
+    sr = body["swarm_report"]
+    assert sr["mode"] == "100x"
+    assert sr["queries_executed"] >= 10
+    assert sr["candidates_scanned"] >= body["total_corpus"]
+    assert sr["candidates_returned"] == len(body["candidates"])
+
+    rc = sr["reachable_channels"]
+    assert set(rc.keys()) == {"x", "linkedin", "github", "reddit", "email_domain"}
+    assert rc["github"] >= 3
+    assert rc["reddit"] >= 2
+    assert rc["x"] >= 3
+    assert rc["linkedin"] >= 2
+
+    matrix = sr["platform_matrix"]
+    assert len(matrix) == 16  # 4 angles x 4 platforms in 100x mode
+    assert {m["platform"] for m in matrix} == {"x", "linkedin", "reddit", "github"}
+    for row in matrix:
+        for field in (
+            "platform",
+            "label",
+            "angle",
+            "query",
+            "url",
+            "reachable_count",
+            "live_hits",
+            "status",
+        ):
+            assert field in row
+        assert row["url"].startswith("https://")
+
+
+
 

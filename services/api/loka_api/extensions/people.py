@@ -1572,10 +1572,11 @@ class PeopleHuntRequest(BaseModel):
     platforms: list[str] = Field(
         default_factory=lambda: ["corpus", "x", "linkedin", "reddit", "github"]
     )
-    limit: int = Field(default=12, ge=1, le=60)
+    limit: int = Field(default=12, ge=1, le=80)
     page: int = Field(default=1, ge=1, le=50)
     exclude_keys: list[str] = Field(default_factory=list)
     live_web: bool = True
+    swarm_mode: str = Field(default="standard")
 
 
 def _strip_html(raw: str) -> str:
@@ -1650,18 +1651,73 @@ def _extract_clean_domain(raw_url: str) -> str:
     return host if "." in host else ""
 
 
+def _build_single_xray_url(platform: str, query_text: str) -> str:
+    q = query_text.strip() or "AI founder"
+    if platform == "x":
+        return f"https://x.com/search?q={quote_plus(q)}&f=user"
+    if platform == "linkedin":
+        return f"https://www.linkedin.com/search/results/people/?keywords={quote_plus(q)}"
+    if platform == "reddit":
+        return f"https://www.reddit.com/search/?q={quote_plus(q)}&sort=relevance&t=year"
+    return f"https://github.com/search?q={quote_plus(q)}&type=users"
+
+
 def _build_xray_urls(platform_queries: dict[str, str]) -> dict[str, str]:
     """Generate real, ready-to-open platform search URLs."""
-    xq = platform_queries.get("x", "").strip() or "AI founder"
-    lq = platform_queries.get("linkedin", "").strip() or "AI founder"
-    rq = platform_queries.get("reddit", "").strip() or "AI founder"
-    gq = platform_queries.get("github", "").strip() or "AI"
     return {
-        "x": f"https://x.com/search?q={quote_plus(xq)}&f=user",
-        "linkedin": f"https://www.linkedin.com/search/results/people/?keywords={quote_plus(lq)}",
-        "reddit": f"https://www.reddit.com/search/?q={quote_plus(rq)}&sort=relevance&t=year",
-        "github": f"https://github.com/search?q={quote_plus(gq)}&type=users",
+        "x": _build_single_xray_url("x", platform_queries.get("x", "")),
+        "linkedin": _build_single_xray_url("linkedin", platform_queries.get("linkedin", "")),
+        "reddit": _build_single_xray_url("reddit", platform_queries.get("reddit", "")),
+        "github": _build_single_xray_url("github", platform_queries.get("github", "") or "AI"),
     }
+
+
+def _build_swarm_angles(query: str) -> list[dict[str, str]]:
+    """Expand 1 raw sourcing intent into 4 distinct multi-angle queries for 10x/100x fan-out."""
+    clean = " ".join(query.split()).strip()
+    core_2 = _extract_short_search_query(clean, max_terms=2) or "ai"
+    core_3 = _extract_short_search_query(clean, max_terms=3) or "ai"
+    tokens = _tokenize(clean)
+    _, expanded = _expand_concepts(tokens)
+    alt_terms = [t for t in sorted(expanded) if t not in tokens and t not in _SHORT_QUERY_FILLER]
+    lead_term = core_2.split()[0] if core_2.split() else "ai"
+    syn_pair = f"{lead_term} {alt_terms[0]}".strip() if alt_terms else core_2
+    syn_phrase = " ".join([lead_term, *alt_terms[:2]]).strip() if alt_terms else core_3
+
+    return [
+        {
+            "id": "founders",
+            "label": "Direct Founders & Decision Makers",
+            "x": f"{core_3} founder OR CEO OR CTO",
+            "linkedin": f"{core_3} Founder OR CEO OR CTO OR Partner",
+            "reddit": f"{core_3} founder OR launching",
+            "github": core_2,
+        },
+        {
+            "id": "builders",
+            "label": "Active Builders & Technical Operators",
+            "x": f"{syn_phrase} building OR shipping OR engineer",
+            "linkedin": f"{syn_phrase} Founding Engineer OR CTO OR Head of",
+            "reddit": f"{syn_phrase} built OR shipped",
+            "github": syn_pair,
+        },
+        {
+            "id": "capital",
+            "label": "Capital & Deal Counterparties",
+            "x": f"{core_2} investor OR angel OR partner OR SaaS",
+            "linkedin": f"{core_2} Partner OR Investor OR VP OR Head of",
+            "reddit": f"{core_2} customers OR revenue OR SaaS",
+            "github": f"{core_2} platform",
+        },
+        {
+            "id": "opensource",
+            "label": "Open-Source & Community Maintainers",
+            "x": f"{core_2} open source OR github OR maintainer",
+            "linkedin": f"{core_2} Open Source OR Maintainer OR Principal",
+            "reddit": f"{core_2} open source OR github",
+            "github": core_2,
+        },
+    ]
 
 
 def _heuristic_amplify_intent(req: AmplifyIntentRequest) -> dict[str, Any]:
@@ -2010,7 +2066,13 @@ def _hunt_github_live(
     query_tokens: list[str],
     expanded_tokens: set[str],
     query_concepts: set[str],
-) -> tuple[list[dict[str, Any]], str]:
+    swarm_mode: str = "standard",
+    angles: list[dict[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], str, int, int]:
+    """Live GitHub user + top-repo-owner swarm sourcing.
+
+    Returns ``(candidates, status, queries_executed, raw_items_scanned)``.
+    """
     headers: dict[str, str] = {
         "User-Agent": HUNT_USER_AGENT,
         "Accept": "application/vnd.github+json",
@@ -2018,29 +2080,124 @@ def _hunt_github_live(
     if github_token:
         headers["Authorization"] = f"Bearer {github_token}"
 
-    gh_query = _extract_short_search_query(query, max_terms=2 if len(query.split()) > 4 else 3)
-    try:
-        resp = httpx.get(
-            "https://api.github.com/search/users",
-            params={"q": gh_query, "per_page": 8, "page": page},
-            headers=headers,
-            timeout=3.5,
-        )
-        if resp.status_code in {403, 429}:
-            return [], "rate_limited"
-        if resp.status_code != 200:
-            return [], f"http_{resp.status_code}"
-        payload = resp.json()
-    except httpx.TimeoutException:
-        return [], "timeout"
-    except Exception:
-        return [], "error"
+    gh_primary = _extract_short_search_query(query, max_terms=2 if len(query.split()) > 4 else 3)
+    angle_list = angles or _build_swarm_angles(query)
+    gh_alt = angle_list[1]["github"] if len(angle_list) > 1 else gh_primary
+    if gh_alt.lower() == gh_primary.lower():
+        gh_alt = f"{gh_primary} builder".strip()
 
-    items = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(items, list) or not items:
-        return [], "ok"
+    user_queries: list[str] = [gh_primary]
+    include_repos = swarm_mode in {"10x", "100x"}
+    if swarm_mode == "100x":
+        user_queries.append(gh_alt)
+    max_hydrate = 5 if swarm_mode == "standard" else (10 if swarm_mode == "10x" else 12)
 
-    top_items = [it for it in items[:5] if isinstance(it, dict) and it.get("login")]
+    def _search_users(q_str: str) -> tuple[list[dict[str, Any]], str]:
+        try:
+            resp = httpx.get(
+                "https://api.github.com/search/users",
+                params={"q": q_str, "per_page": 8, "page": page},
+                headers=headers,
+                timeout=3.5,
+            )
+            if resp.status_code in {403, 429}:
+                return [], "rate_limited"
+            if resp.status_code != 200:
+                return [], f"http_{resp.status_code}"
+            payload = resp.json()
+            items = payload.get("items") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                return [], "ok"
+            return [it for it in items if isinstance(it, dict) and it.get("login")], "ok"
+        except httpx.TimeoutException:
+            return [], "timeout"
+        except Exception:
+            return [], "error"
+
+    def _search_repo_owners(q_str: str) -> tuple[list[dict[str, Any]], str]:
+        try:
+            resp = httpx.get(
+                "https://api.github.com/search/repositories",
+                params={"q": q_str, "sort": "stars", "per_page": 6, "page": page},
+                headers=headers,
+                timeout=3.5,
+            )
+            if resp.status_code in {403, 429}:
+                return [], "rate_limited"
+            if resp.status_code != 200:
+                return [], f"http_{resp.status_code}"
+            payload = resp.json()
+            items = payload.get("items") if isinstance(payload, dict) else None
+            if not isinstance(items, list):
+                return [], "ok"
+            owners: list[dict[str, Any]] = []
+            for repo in items:
+                if not isinstance(repo, dict):
+                    continue
+                owner = repo.get("owner")
+                if not isinstance(owner, dict) or not owner.get("login"):
+                    continue
+                owner_type = str(owner.get("type") or "User").lower()
+                if owner_type != "user":
+                    continue
+                owner_entry = dict(owner)
+                repo_name = str(repo.get("full_name") or repo.get("name") or "").strip()
+                stars = repo.get("stargazers_count")
+                desc = str(repo.get("description") or "").strip()
+                repo_note = repo_name
+                if isinstance(stars, int):
+                    repo_note = f"{repo_name} ({stars:,}★)"
+                if desc:
+                    repo_note = f"{repo_note}: {desc}"
+                owner_entry["_repo_note"] = repo_note
+                owners.append(owner_entry)
+            return owners, "ok"
+        except httpx.TimeoutException:
+            return [], "timeout"
+        except Exception:
+            return [], "error"
+
+    queries_executed = len(user_queries) + (1 if include_repos else 0)
+    raw_items: list[dict[str, Any]] = []
+    statuses: list[str] = []
+
+    with ThreadPoolExecutor(max_workers=max(1, queries_executed)) as search_pool:
+        search_futs: list[Future[tuple[list[dict[str, Any]], str]]] = [
+            search_pool.submit(_search_users, uq) for uq in user_queries
+        ]
+        if include_repos:
+            search_futs.append(search_pool.submit(_search_repo_owners, gh_primary))
+        for sfut in search_futs:
+            try:
+                batch, st = sfut.result(timeout=4.0)
+                raw_items.extend(batch)
+                statuses.append(st)
+            except Exception:
+                statuses.append("timeout")
+
+    raw_scanned = len(raw_items)
+    if not raw_items:
+        final_status = "ok" if "ok" in statuses else (statuses[0] if statuses else "ok")
+        return [], final_status, queries_executed, raw_scanned
+
+    # Deduplicate logins before detail hydration, preserving repo notes
+    dedup_items: list[dict[str, Any]] = []
+    seen_logins: set[str] = set()
+    repo_notes_by_login: dict[str, str] = {}
+    for it in raw_items:
+        login_raw = str(it.get("login") or "").strip()
+        if not login_raw:
+            continue
+        login_key = login_raw.lower()
+        note = str(it.get("_repo_note") or "").strip()
+        if note and login_key not in repo_notes_by_login:
+            repo_notes_by_login[login_key] = note
+        if login_key in seen_logins:
+            continue
+        seen_logins.add(login_key)
+        dedup_items.append(it)
+        if len(dedup_items) >= max_hydrate:
+            break
 
     def _fetch_detail(item: dict[str, Any]) -> dict[str, Any]:
         login = str(item["login"]).strip()
@@ -2059,8 +2216,8 @@ def _hunt_github_live(
         return item
 
     details: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=min(5, max(1, len(top_items)))) as pool:
-        futs = [pool.submit(_fetch_detail, it) for it in top_items]
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(dedup_items)))) as pool:
+        futs = [pool.submit(_fetch_detail, it) for it in dedup_items]
         for fut in futs:
             try:
                 details.append(fut.result(timeout=3.0))
@@ -2074,6 +2231,7 @@ def _hunt_github_live(
             continue
         name = str(det.get("name") or "").strip() or login
         bio = str(det.get("bio") or "").strip()
+        repo_note = repo_notes_by_login.get(login.lower(), "")
         company = str(det.get("company") or "").strip().lstrip("@")
         location = str(det.get("location") or "").strip()
         avatar_url = str(det.get("avatar_url") or "").strip()
@@ -2096,6 +2254,8 @@ def _hunt_github_live(
         if isinstance(repos, int):
             stat_bits.append(f"{repos} public repos")
         snippet = " · ".join(stat_bits)
+        if repo_note:
+            snippet = f"{snippet} · Repo: {repo_note}"
         if bio:
             snippet = f"{snippet} — {bio}"
 
@@ -2105,7 +2265,7 @@ def _hunt_github_live(
                 name=name,
                 role="Open-Source Builder" if not company else f"Builder @ {company}",
                 org=company or f"github.com/{login}",
-                bio=bio or snippet,
+                bio=bio or repo_note or snippet,
                 source_platform="github",
                 discovery_mode="live_api",
                 query=query,
@@ -2122,7 +2282,7 @@ def _hunt_github_live(
                 evidence_snippet=snippet[:280],
             )
         )
-    return results, "ok"
+    return results, "ok", queries_executed, raw_scanned
 
 
 def _hunt_reddit_live(
@@ -2132,38 +2292,77 @@ def _hunt_reddit_live(
     query_tokens: list[str],
     expanded_tokens: set[str],
     query_concepts: set[str],
-) -> tuple[list[dict[str, Any]], str]:
+    swarm_mode: str = "standard",
+    angles: list[dict[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], str, int, int]:
+    """Live Reddit search supporting multi-angle parallel fan-out in 10x/100x modes."""
     sort_modes = ("relevance", "top", "new", "comments")
     sort_mode = sort_modes[(page - 1) % len(sort_modes)]
     short_q = _extract_short_search_query(query, max_terms=3)
     qual = PAGE_ROTATION_QUALIFIERS[(page - 1) % len(PAGE_ROTATION_QUALIFIERS)]
-    effective_q = f"{short_q} {qual}".strip() if page > 1 and qual else short_q
+    base_q = f"{short_q} {qual}".strip() if page > 1 and qual else short_q
 
-    try:
-        resp = httpx.get(
-            "https://www.reddit.com/search.json",
-            params={"q": effective_q, "sort": sort_mode, "limit": 10, "t": "year"},
-            headers={"User-Agent": HUNT_USER_AGENT},
-            timeout=4.0,
-        )
-        if resp.status_code in {403, 429}:
-            return [], "rate_limited"
-        if resp.status_code != 200:
-            return [], f"http_{resp.status_code}"
-        payload = resp.json()
-    except httpx.TimeoutException:
-        return [], "timeout"
-    except Exception:
-        return [], "error"
+    angle_list = angles or _build_swarm_angles(query)
+    if swarm_mode == "100x":
+        sub_queries = [base_q, angle_list[0]["reddit"], angle_list[1]["reddit"]]
+        max_authors = 14
+    elif swarm_mode == "10x":
+        sub_queries = [base_q, angle_list[0]["reddit"]]
+        max_authors = 10
+    else:
+        sub_queries = [base_q]
+        max_authors = 6
 
-    data_obj = payload.get("data") if isinstance(payload, dict) else None
-    children = data_obj.get("children") if isinstance(data_obj, dict) else None
-    if not isinstance(children, list):
-        return [], "ok"
+    # Deduplicate sub-queries while keeping order
+    unique_queries = list(dict.fromkeys(q.strip() for q in sub_queries if q.strip()))
+
+    def _fetch_one(q_str: str, q_sort: str) -> tuple[list[dict[str, Any]], str]:
+        try:
+            resp = httpx.get(
+                "https://www.reddit.com/search.json",
+                params={"q": q_str, "sort": q_sort, "limit": 10, "t": "year"},
+                headers={"User-Agent": HUNT_USER_AGENT},
+                timeout=4.0,
+            )
+            if resp.status_code in {403, 429}:
+                return [], "rate_limited"
+            if resp.status_code != 200:
+                return [], f"http_{resp.status_code}"
+            payload = resp.json()
+            data_obj = payload.get("data") if isinstance(payload, dict) else None
+            children = data_obj.get("children") if isinstance(data_obj, dict) else None
+            if not isinstance(children, list):
+                return [], "ok"
+            return [c for c in children if isinstance(c, dict)], "ok"
+        except httpx.TimeoutException:
+            return [], "timeout"
+        except Exception:
+            return [], "error"
+
+    all_children: list[dict[str, Any]] = []
+    statuses: list[str] = []
+    queries_executed = len(unique_queries)
+
+    with ThreadPoolExecutor(max_workers=max(1, queries_executed)) as pool:
+        futs = [
+            pool.submit(_fetch_one, q_str, sort_mode if idx == 0 else "top")
+            for idx, q_str in enumerate(unique_queries)
+        ]
+        for fut in futs:
+            try:
+                batch, st = fut.result(timeout=4.5)
+                all_children.extend(batch)
+                statuses.append(st)
+            except Exception:
+                statuses.append("timeout")
+
+    raw_scanned = len(all_children)
+    if not all_children and "ok" not in statuses:
+        return [], (statuses[0] if statuses else "error"), queries_executed, raw_scanned
 
     results: list[dict[str, Any]] = []
     seen_authors: set[str] = set()
-    for child in children:
+    for child in all_children:
         post = child.get("data") if isinstance(child, dict) else None
         if not isinstance(post, dict):
             continue
@@ -2215,10 +2414,10 @@ def _hunt_reddit_live(
                 evidence_snippet=evidence_snippet[:280],
             )
         )
-        if len(results) >= 6:
+        if len(results) >= max_authors:
             break
 
-    return results, "ok"
+    return results, "ok", queries_executed, raw_scanned
 
 
 def _decode_ddg_url(raw_href: str) -> str:
@@ -2378,18 +2577,57 @@ def _hunt_social_web_live(
     query_tokens: list[str],
     expanded_tokens: set[str],
     query_concepts: set[str],
-) -> tuple[list[dict[str, Any]], str]:
+    swarm_mode: str = "standard",
+    angles: list[dict[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], str, int, int]:
+    """Live X / LinkedIn discovery with multi-angle fan-out when search keys are configured."""
     qual = PAGE_ROTATION_QUALIFIERS[(page - 1) % len(PAGE_ROTATION_QUALIFIERS)]
     site_prefix = "site:x.com" if platform == "x" else "site:linkedin.com/in"
-    site_query = f"{site_prefix} {query} {qual}".strip()
+    base_site_query = f"{site_prefix} {query} {qual}".strip()
 
-    entries, status = _web_search_entries(
-        site_query=site_query,
-        page=page,
-        tavily_key=tavily_key,
-        serper_key=serper_key,
-        brave_key=brave_key,
-    )
+    has_paid_search = bool(tavily_key or serper_key or brave_key)
+    angle_list = angles or _build_swarm_angles(query)
+    if has_paid_search and swarm_mode == "100x":
+        site_queries = [
+            base_site_query,
+            f"{site_prefix} {angle_list[0][platform]}".strip(),
+            f"{site_prefix} {angle_list[1][platform]}".strip(),
+        ]
+    elif has_paid_search and swarm_mode == "10x":
+        site_queries = [
+            base_site_query,
+            f"{site_prefix} {angle_list[0][platform]}".strip(),
+        ]
+    else:
+        site_queries = [base_site_query]
+
+    unique_site_queries = list(dict.fromkeys(site_queries))
+    queries_executed = len(unique_site_queries)
+
+    entries: list[tuple[str, str, str]] = []
+    statuses: list[str] = []
+    with ThreadPoolExecutor(max_workers=max(1, queries_executed)) as pool:
+        futs = [
+            pool.submit(
+                _web_search_entries,
+                site_query=sq,
+                page=page,
+                tavily_key=tavily_key,
+                serper_key=serper_key,
+                brave_key=brave_key,
+            )
+            for sq in unique_site_queries
+        ]
+        for fut in futs:
+            try:
+                batch, st = fut.result(timeout=4.8)
+                entries.extend(batch)
+                statuses.append(st)
+            except Exception:
+                statuses.append("timeout")
+
+    status = "ok" if "ok" in statuses else (statuses[0] if statuses else "no_search_key")
+    raw_scanned = len(entries)
     results: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
@@ -2453,7 +2691,7 @@ def _hunt_social_web_live(
                 )
             )
 
-    return results, status
+    return results, status, queries_executed, raw_scanned
 
 
 def _candidate_identity_tokens(cand: dict[str, Any]) -> set[str]:
@@ -2497,9 +2735,26 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
     records, _ = get_people_corpus()
     total_corpus = len(records)
 
+    raw_mode = req.swarm_mode.strip().lower()
+    normalized_mode = raw_mode if raw_mode in {"standard", "10x", "100x"} else "standard"
+    if normalized_mode == "100x":
+        effective_limit = min(80, max(req.limit, 40))
+    elif normalized_mode == "10x":
+        effective_limit = min(80, max(req.limit, 24))
+    else:
+        effective_limit = req.limit
+
     query_clean = req.query.strip()
     query_tokens = _tokenize(query_clean)
     query_concepts, expanded_tokens = _expand_concepts(query_tokens)
+    swarm_angles = _build_swarm_angles(query_clean)
+
+    # In 10x/100x modes, enrich corpus scoring with all angle semantic tokens
+    corpus_expanded_tokens = set(expanded_tokens)
+    if normalized_mode in {"10x", "100x"}:
+        for angle in swarm_angles:
+            for plat_k in ("x", "linkedin", "reddit", "github"):
+                corpus_expanded_tokens.update(_tokenize(angle[plat_k]))
 
     requested_platforms: list[str] = []
     for raw_p in req.platforms:
@@ -2525,14 +2780,17 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
 
     source_status: dict[str, str] = {}
     platform_buckets: dict[str, list[dict[str, Any]]] = {p: [] for p in requested_platforms}
+    live_hits_by_platform: dict[str, int] = {p: 0 for p in ("x", "linkedin", "reddit", "github")}
+    queries_executed = 0
+    candidates_scanned = 0
     corpus_has_more = False
 
-    def _run_corpus_source() -> tuple[list[dict[str, Any]], bool, str]:
+    def _run_corpus_source() -> tuple[list[dict[str, Any]], bool, str, int]:
         wants_corpus = "corpus" in requested_platforms
         wants_x_only = (not wants_corpus) and ("x" in requested_platforms)
         wants_li_only = (not wants_corpus) and ("linkedin" in requested_platforms)
         if not (wants_corpus or wants_x_only or wants_li_only):
-            return [], False, "disabled"
+            return [], False, "disabled", 0
 
         pool: list[tuple[PersonRecord, str]] = []
         for rec in records:
@@ -2549,7 +2807,7 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
                 rec,
                 query=query_clean,
                 query_tokens=query_tokens,
-                expanded_tokens=expanded_tokens,
+                expanded_tokens=corpus_expanded_tokens,
                 query_concepts=query_concepts,
                 pair_tokens=set(),
                 pair_names=[],
@@ -2574,8 +2832,9 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
             for sc, rec, tag_plat in scored_pairs
             if str(sc["key"]).lower() not in exclude_set
         ]
-        effective_offset = 0 if exclude_set else (req.page - 1) * req.limit
-        slice_size = max(req.limit, 12)
+        effective_offset = 0 if exclude_set else (req.page - 1) * effective_limit
+        corpus_floor = 36 if normalized_mode == "100x" else (24 if normalized_mode == "10x" else 12)
+        slice_size = max(effective_limit, corpus_floor)
         window = remaining[effective_offset : effective_offset + slice_size]
         more_available = (effective_offset + len(window)) < len(remaining)
 
@@ -2589,7 +2848,7 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
             )
             for sc, rec, tag_plat in window
         ]
-        return enriched, more_available, "ok"
+        return enriched, more_available, "ok", len(pool)
 
     futures: dict[str, Future[Any]] = {}
     with ThreadPoolExecutor(max_workers=5) as executor:
@@ -2614,6 +2873,8 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
                     query_tokens=query_tokens,
                     expanded_tokens=expanded_tokens,
                     query_concepts=query_concepts,
+                    swarm_mode=normalized_mode,
+                    angles=swarm_angles,
                 )
             elif plat == "reddit":
                 futures["reddit"] = executor.submit(
@@ -2623,6 +2884,8 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
                     query_tokens=query_tokens,
                     expanded_tokens=expanded_tokens,
                     query_concepts=query_concepts,
+                    swarm_mode=normalized_mode,
+                    angles=swarm_angles,
                 )
             elif plat in {"x", "linkedin"}:
                 futures[plat] = executor.submit(
@@ -2636,11 +2899,18 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
                     query_tokens=query_tokens,
                     expanded_tokens=expanded_tokens,
                     query_concepts=query_concepts,
+                    swarm_mode=normalized_mode,
+                    angles=swarm_angles,
                 )
 
         if "corpus" in futures:
             try:
-                corpus_hits, corpus_has_more, c_status = futures["corpus"].result(timeout=5.0)
+                corpus_hits, corpus_has_more, c_status, c_scanned = futures["corpus"].result(
+                    timeout=5.0
+                )
+                candidates_scanned += c_scanned
+                if c_scanned > 0:
+                    queries_executed += 1
                 if "corpus" in requested_platforms:
                     source_status["corpus"] = c_status
                 for hit in corpus_hits:
@@ -2655,8 +2925,11 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
             if plat not in futures:
                 continue
             try:
-                live_hits, l_status = futures[plat].result(timeout=5.0)
+                live_hits, l_status, q_count, ext_scanned = futures[plat].result(timeout=5.0)
                 source_status[plat] = l_status
+                queries_executed += q_count
+                candidates_scanned += ext_scanned
+                live_hits_by_platform[plat] = len(live_hits)
                 # Prepend live web hits ahead of corpus slices for x/linkedin
                 platform_buckets[plat] = [*live_hits, *platform_buckets[plat]]
             except Exception:
@@ -2685,18 +2958,18 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
     if len(active_platforms) <= 1:
         pool_all = [c for p in active_platforms for c in deduped_by_platform[p]]
         pool_all.sort(key=_hunt_rank_key)
-        selected = pool_all[: req.limit]
+        selected = pool_all[:effective_limit]
     else:
-        # Guarantee each active live platform surfaces top matches, then fill remaining by score
         picked_keys: set[str] = set()
-        per_plat_floor = max(1, min(3, req.limit // len(active_platforms)))
+        floor_cap = 10 if normalized_mode == "100x" else (6 if normalized_mode == "10x" else 3)
+        per_plat_floor = max(1, min(floor_cap, effective_limit // len(active_platforms)))
         for plat in active_platforms:
             for cand in deduped_by_platform[plat][:per_plat_floor]:
-                if len(selected) >= req.limit:
+                if len(selected) >= effective_limit:
                     break
                 selected.append(cand)
                 picked_keys.add(str(cand["key"]))
-        if len(selected) < req.limit:
+        if len(selected) < effective_limit:
             leftovers = [
                 cand
                 for plat in active_platforms
@@ -2704,7 +2977,7 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
                 if str(cand["key"]) not in picked_keys
             ]
             leftovers.sort(key=_hunt_rank_key)
-            selected.extend(leftovers[: req.limit - len(selected)])
+            selected.extend(leftovers[: effective_limit - len(selected)])
         selected.sort(key=_hunt_rank_key)
 
     counts_by_platform: dict[str, int] = {p: 0 for p in requested_platforms}
@@ -2724,6 +2997,38 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
         "github": query_clean or "ai agents",
     }
 
+    reachable_channels = {
+        "x": sum(1 for c in selected if c.get("twitter_url")),
+        "linkedin": sum(1 for c in selected if c.get("linkedin_url")),
+        "github": sum(1 for c in selected if c.get("github_url")),
+        "reddit": sum(1 for c in selected if c.get("reddit_url")),
+        "email_domain": sum(1 for c in selected if c.get("domain") or c.get("email")),
+    }
+
+    matrix_angle_count = 4 if normalized_mode == "100x" else (2 if normalized_mode == "10x" else 1)
+    platform_labels = {
+        "x": "X / Twitter",
+        "linkedin": "LinkedIn",
+        "reddit": "Reddit",
+        "github": "GitHub",
+    }
+    platform_matrix: list[dict[str, Any]] = []
+    for plat in ("x", "linkedin", "reddit", "github"):
+        for angle in swarm_angles[:matrix_angle_count]:
+            angle_q = angle[plat]
+            platform_matrix.append(
+                {
+                    "platform": plat,
+                    "label": platform_labels[plat],
+                    "angle": angle["label"],
+                    "query": angle_q,
+                    "url": _build_single_xray_url(plat, angle_q),
+                    "reachable_count": reachable_channels[plat],
+                    "live_hits": live_hits_by_platform.get(plat, 0),
+                    "status": source_status.get(plat, "disabled"),
+                }
+            )
+
     return {
         "query": query_clean,
         "page": req.page,
@@ -2732,5 +3037,13 @@ def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
         "counts_by_platform": counts_by_platform,
         "source_status": source_status,
         "xray_urls": _build_xray_urls(xray_queries),
+        "swarm_report": {
+            "mode": normalized_mode,
+            "queries_executed": queries_executed,
+            "candidates_scanned": candidates_scanned,
+            "candidates_returned": len(selected),
+            "reachable_channels": reachable_channels,
+            "platform_matrix": platform_matrix,
+        },
         "candidates": selected,
     }
