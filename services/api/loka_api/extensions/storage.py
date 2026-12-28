@@ -254,6 +254,21 @@ class ExtensionStore:
             );
             CREATE INDEX IF NOT EXISTS idx_external_agents_account
                 ON external_agents(account_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS prechat_sessions (
+                session_id TEXT PRIMARY KEY,
+                candidate_key TEXT NOT NULL,
+                candidate_name TEXT NOT NULL,
+                source_platform TEXT NOT NULL DEFAULT 'corpus',
+                intent TEXT NOT NULL,
+                mutual_fit_score INTEGER NOT NULL DEFAULT 0,
+                verdict TEXT NOT NULL DEFAULT 'worth_exploring',
+                model_used TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_prechat_sessions_created
+                ON prechat_sessions(created_at DESC);
             """
         )
 
@@ -1524,3 +1539,63 @@ class ExtensionStore:
             )
             self._conn.commit()
             return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Twin-to-Twin Pre-Qualification sessions (Deal Orderbook)
+    # ------------------------------------------------------------------
+
+    def save_prechat_session(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Persist a completed Twin-to-Twin pre-qualification session."""
+        session_id = str(record["session_id"])
+        stored = dict(record)
+        raw_candidate = stored.get("candidate")
+        candidate: dict[str, Any] = raw_candidate if isinstance(raw_candidate, dict) else {}
+        raw_assessment = stored.get("assessment")
+        assessment: dict[str, Any] = raw_assessment if isinstance(raw_assessment, dict) else {}
+        created_at = str(stored.get("created_at") or utc_now_iso())
+        stored["created_at"] = created_at
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO prechat_sessions
+                    (session_id, candidate_key, candidate_name, source_platform, intent,
+                     mutual_fit_score, verdict, model_used, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    str(candidate.get("key", stored.get("candidate_key", ""))),
+                    str(candidate.get("name", stored.get("candidate_name", ""))),
+                    str(candidate.get("source_platform", stored.get("source_platform", "corpus"))),
+                    str(stored.get("intent", "")),
+                    int(assessment.get("mutual_fit_score", 0)),
+                    str(assessment.get("verdict", "worth_exploring")),
+                    str(stored.get("model_used", "")),
+                    created_at,
+                    json.dumps(stored, ensure_ascii=False),
+                ),
+            )
+            self._conn.commit()
+        return stored
+
+    def list_prechat_sessions(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        """Return recent Twin-to-Twin pre-qualification sessions sorted newest first."""
+        safe_limit = max(1, min(limit, 200))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT payload_json FROM prechat_sessions "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (safe_limit,),
+            ).fetchall()
+        return [json.loads(r["payload_json"]) for r in rows]
+
+    def get_prechat_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload_json FROM prechat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            rec: dict[str, Any] = json.loads(row["payload_json"])
+            return rec

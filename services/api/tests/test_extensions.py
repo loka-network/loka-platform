@@ -27,6 +27,11 @@ def isolated_test_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "DEEPSEEK_API_KEY",
         "ANTHROPIC_API_KEY",
         "GEMINI_API_KEY",
+        "HF_TOKEN",
+        "TAVILY_API_KEY",
+        "SERPER_API_KEY",
+        "BRAVE_API_KEY",
+        "GITHUB_TOKEN",
         "ELEVENLABS_API_KEY",
         "RESEND_API_KEY",
         "SMTP_HOST",
@@ -3096,4 +3101,731 @@ def test_verification_fixes_followup_copy_get_search_stt_413_and_route_aliases(
     r_nostr = client.get("/api/v1/nostr/events", params={"room_id": "room-nostr-r-tag"})
     assert r_nostr.status_code == 200
     assert r_nostr.json()["count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 13. 1000x Boardy Intent Amplifier, Multi-Platform People Hunter & Matchmaker
+# ---------------------------------------------------------------------------
+
+
+def test_people_amplify_intent_heuristic_and_live_llm(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    # 1. Heuristic fallback when no LLM API key is configured
+    r_heur = client.post(
+        "/api/v1/people/amplify-intent",
+        json={
+            "raw_intent": "Find AI agent observability founders for a technical design partnership",
+            "user_context": "Building real-time voice evals for multi-agent teams",
+            "twin_name": "Nora",
+            "deal_goal": "Design partner pilot + co-marketing",
+        },
+    )
+    assert r_heur.status_code == 200
+    hd = r_heur.json()
+    assert hd["ok"] is True
+    assert hd["amplified_by"] == "heuristic"
+    assert hd["model_used"] == ""
+    assert hd["headline"]
+    assert hd["target_persona"]
+    assert hd["deal_thesis"]
+    assert 3 <= len(hd["must_have_signals"]) <= 5
+    assert 2 <= len(hd["deal_breakers"]) <= 3
+    assert len(hd["keywords"]) >= 3
+    assert set(hd["platform_queries"].keys()) == {"x", "linkedin", "reddit", "github"}
+    assert set(hd["xray_urls"].keys()) == {"x", "linkedin", "reddit", "github"}
+    assert hd["xray_urls"]["x"].startswith("https://x.com/search?")
+    assert hd["xray_urls"]["linkedin"].startswith("https://www.linkedin.com/search/results/people/")
+    assert hd["xray_urls"]["reddit"].startswith("https://www.reddit.com/search/?")
+    assert hd["xray_urls"]["github"].startswith("https://github.com/search?")
+
+    # 2. Live LLM amplification via BYOK header
+    class FakeAmplifyResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            content = json.dumps(
+                {
+                    "headline": "AI Agent Observability & Eval Founders",
+                    "target_persona": "Seed-to-Series-A CTOs shipping production LLM eval infra",
+                    "deal_thesis": "Co-build deterministic voice-agent eval benchmarks",
+                    "must_have_signals": [
+                        "Shipped production agent tracing or eval SDK",
+                        "Active open-source repo or developer docs",
+                        "Hands-on technical founder or CTO",
+                    ],
+                    "deal_breakers": [
+                        "Consulting agency without own product",
+                        "No production LLM telemetry experience",
+                    ],
+                    "keywords": ["agent", "observability", "evals", "tracing", "mcp"],
+                    "platform_queries": {
+                        "x": "agent observability evals founder",
+                        "linkedin": "LLM observability CTO Founder",
+                        "reddit": "agent evaluation production tracing",
+                        "github": "llm observability evals",
+                    },
+                }
+            )
+            return {"choices": [{"message": {"content": content}}]}
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: FakeAmplifyResp())
+    r_llm = client.post(
+        "/api/v1/people/amplify-intent",
+        headers={"X-DeepSeek-API-Key": "sk-ds-test-key"},
+        json={
+            "raw_intent": "Find AI agent observability founders",
+            "twin_name": "Nora",
+        },
+    )
+    assert r_llm.status_code == 200
+    ld = r_llm.json()
+    assert ld["amplified_by"] == "llm"
+    assert ld["model_used"] == "deepseek/deepseek-chat"
+    assert ld["headline"] == "AI Agent Observability & Eval Founders"
+    assert len(ld["must_have_signals"]) == 3
+    assert len(ld["deal_breakers"]) == 2
+    assert "agent+observability" in ld["xray_urls"]["x"]
+
+
+def test_people_hunt_corpus_pagination_exclude_and_mocked_live_sources(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    # 1. Fast path with live_web=False: corpus pagination + exclude_keys dedup
+    p1 = client.post(
+        "/api/v1/people/hunt",
+        json={
+            "query": "AI agents infrastructure",
+            "platforms": ["corpus", "github", "reddit"],
+            "limit": 6,
+            "page": 1,
+            "live_web": False,
+        },
+    )
+    assert p1.status_code == 200
+    b1 = p1.json()
+    assert b1["page"] == 1
+    assert b1["total_corpus"] >= 29
+    assert len(b1["candidates"]) == 6
+    assert b1["has_more"] is True
+    assert b1["source_status"]["corpus"] == "ok"
+    assert b1["source_status"]["github"] == "disabled"
+    assert b1["source_status"]["reddit"] == "disabled"
+    assert all(c["source_platform"] == "corpus" for c in b1["candidates"])
+    assert all(c["discovery_mode"] == "verified_corpus" for c in b1["candidates"])
+    keys_p1 = [c["key"] for c in b1["candidates"]]
+
+    p2 = client.post(
+        "/api/v1/people/hunt",
+        json={
+            "query": "AI agents infrastructure",
+            "platforms": ["corpus"],
+            "limit": 6,
+            "page": 2,
+            "exclude_keys": keys_p1,
+            "live_web": False,
+        },
+    )
+    assert p2.status_code == 200
+    b2 = p2.json()
+    assert len(b2["candidates"]) == 6
+    keys_p2 = [c["key"] for c in b2["candidates"]]
+    assert set(keys_p1).isdisjoint(set(keys_p2))
+
+    # 2. Mocked live GitHub + Reddit + X/LinkedIn (Tavily) concurrent sourcing & dedup
+    class FakeHTTPResp:
+        def __init__(self, status_code: int, json_data: Any = None, text: str = "") -> None:
+            self.status_code = status_code
+            self._json = json_data
+            self.text = text
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(
+                    "mock error",
+                    request=httpx.Request("GET", "https://mock.local"),
+                    response=httpx.Response(self.status_code),
+                )
+
+        def json(self) -> Any:
+            return self._json
+
+    def fake_get(url: str, *args: Any, **kwargs: Any) -> FakeHTTPResp:
+        if url == "https://api.github.com/search/users":
+            return FakeHTTPResp(
+                200,
+                {
+                    "items": [
+                        {"login": "evalbuilder", "html_url": "https://github.com/evalbuilder"},
+                    ]
+                },
+            )
+        if url == "https://api.github.com/users/evalbuilder":
+            return FakeHTTPResp(
+                200,
+                {
+                    "login": "evalbuilder",
+                    "name": "Maya Lin",
+                    "bio": "Building deterministic AI agent eval harnesses and MCP sandboxes",
+                    "company": "@EvalForge",
+                    "location": "San Francisco",
+                    "avatar_url": "https://avatars.githubusercontent.com/u/12345",
+                    "html_url": "https://github.com/evalbuilder",
+                    "blog": "https://evalforge.dev",
+                    "twitter_username": "mayalin_ai",
+                    "email": "maya@evalforge.dev",
+                    "followers": 840,
+                    "public_repos": 42,
+                },
+            )
+        if url == "https://www.reddit.com/search.json":
+            return FakeHTTPResp(
+                200,
+                {
+                    "data": {
+                        "children": [
+                            {
+                                "data": {
+                                    "author": "[deleted]",
+                                    "title": "Removed",
+                                    "subreddit": "AI",
+                                }
+                            },
+                            {
+                                "data": {
+                                    "author": "AutoModerator",
+                                    "title": "Weekly thread",
+                                    "subreddit": "LocalLLaMA",
+                                }
+                            },
+                            {
+                                "data": {
+                                    "author": "helper_bot",
+                                    "title": "Bot summary",
+                                    "subreddit": "LocalLLaMA",
+                                }
+                            },
+                            {
+                                "data": {
+                                    "author": "agent_architect_sf",
+                                    "subreddit": "LocalLLaMA",
+                                    "title": (
+                                        "Shipping production multi-agent evals with "
+                                        "sub-200ms latency"
+                                    ),
+                                    "selftext": (
+                                        "We benchmarked 400 agent runs in Docker sandboxes."
+                                    ),
+                                    "permalink": "/r/LocalLLaMA/comments/abc123/agent_evals/",
+                                }
+                            },
+                        ]
+                    }
+                },
+            )
+        return FakeHTTPResp(404, {})
+
+    def fake_post(url: str, *args: Any, **kwargs: Any) -> FakeHTTPResp:
+        if url == "https://api.tavily.com/search":
+            q = str((kwargs.get("json") or {}).get("query", ""))
+            if "site:x.com" in q:
+                return FakeHTTPResp(
+                    200,
+                    {
+                        "results": [
+                            # Duplicate X handle with GitHub user -> should be deduplicated
+                            {
+                                "url": "https://x.com/mayalin_ai",
+                                "title": "Maya Lin (@mayalin_ai) / X",
+                                "content": "Founder at EvalForge building agent evals",
+                            },
+                            {
+                                "url": "https://x.com/soren_agents",
+                                "title": "Soren Vance (@soren_agents) / X",
+                                "content": "Co-founder shipping autonomous voice agent infra.",
+                            },
+                        ]
+                    },
+                )
+            if "site:linkedin.com/in" in q:
+                return FakeHTTPResp(
+                    200,
+                    {
+                        "results": [
+                            {
+                                "url": "https://www.linkedin.com/in/elena-korsak-ai",
+                                "title": "Elena Korsak - CTO - VectorMesh | LinkedIn",
+                                "content": "Building enterprise AI agent observability pipelines.",
+                            }
+                        ]
+                    },
+                )
+        return FakeHTTPResp(404, {})
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    live_resp = client.post(
+        "/api/v1/people/hunt",
+        headers={"X-Tavily-API-Key": "tvly-test-key"},
+        json={
+            "query": "AI agent evals",
+            "platforms": ["corpus", "github", "reddit", "x", "linkedin"],
+            "limit": 15,
+            "page": 1,
+            "live_web": True,
+        },
+    )
+    assert live_resp.status_code == 200
+    lb = live_resp.json()
+    assert lb["source_status"] == {
+        "corpus": "ok",
+        "github": "ok",
+        "reddit": "ok",
+        "x": "ok",
+        "linkedin": "ok",
+    }
+    by_key = {c["key"]: c for c in lb["candidates"]}
+
+    # GitHub live hydration verified
+    assert "github:evalbuilder" in by_key
+    gh_cand = by_key["github:evalbuilder"]
+    assert gh_cand["name"] == "Maya Lin"
+    assert gh_cand["org"] == "EvalForge"
+    assert gh_cand["domain"] == "evalforge.dev"
+    assert gh_cand["github_url"] == "https://github.com/evalbuilder"
+    assert gh_cand["twitter_url"] == "https://x.com/mayalin_ai"
+    assert gh_cand["email"] == "maya@evalforge.dev"
+    assert gh_cand["source_platform"] == "github"
+    assert gh_cand["discovery_mode"] == "live_api"
+
+    # Reddit live author extracted & deleted/AutoModerator/bots skipped
+    assert "reddit:agent_architect_sf" in by_key
+    rd_cand = by_key["reddit:agent_architect_sf"]
+    assert rd_cand["reddit_url"] == "https://www.reddit.com/user/agent_architect_sf"
+    assert "r/LocalLLaMA" in rd_cand["bio"]
+    assert "abc123" in rd_cand["evidence_snippet"]
+    assert rd_cand["source_platform"] == "reddit"
+    assert rd_cand["discovery_mode"] == "live_api"
+    assert not any(k.startswith("reddit:automoderator") for k in by_key)
+    assert not any(k.startswith("reddit:helper_bot") for k in by_key)
+
+    # Live X + LinkedIn extracted and duplicate @mayalin_ai deduplicated
+    assert "x:soren_agents" in by_key
+    assert by_key["x:soren_agents"]["discovery_mode"] == "live_web"
+    assert "x:mayalin_ai" not in by_key  # deduplicated against GitHub candidate's twitter_url
+    assert "linkedin:elena-korsak-ai" in by_key
+    assert by_key["linkedin:elena-korsak-ai"]["linkedin_url"] == (
+        "https://www.linkedin.com/in/elena-korsak-ai"
+    )
+    assert lb["counts_by_platform"]["github"] == 1
+    assert lb["counts_by_platform"]["reddit"] == 1
+    assert lb["counts_by_platform"]["x"] >= 1
+    assert lb["counts_by_platform"]["linkedin"] >= 1
+
+
+def test_matchmaker_prechat_honest_unconfigured_and_live_orderbook_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    db_file = tmp_path / "matchmaker_orderbook.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c1 = TestClient(create_app())
+
+    my_twin = {
+        "name": "Nora",
+        "owner_name": "Alice",
+        "bio": "Founder building real-time multi-agent voice rooms",
+        "offer": "Production eval dataset + co-launch distribution",
+        "criteria": "Hands-on technical founder shipping production agent infra",
+    }
+    cand_strong = {
+        "key": "anchorhead.ai|Perbhat Kumar",
+        "name": "Perbhat Kumar",
+        "role": "Founder/CEO",
+        "org": "Anchorhead",
+        "bio": "Building custom evals for AI product teams.",
+        "company_description": "Domain-expert custom evals for agent teams.",
+        "twitter_url": "https://x.com/perbhatk",
+        "linkedin_url": "https://www.linkedin.com/in/perbhat",
+        "domain": "anchorhead.ai",
+        "source_platform": "corpus",
+    }
+
+    # 1. Zero-Fake strict check: unconfigured LLM returns HTTP 200 with requires_api_key=True
+    unconf = c1.post(
+        "/api/v1/matchmaker/prechat",
+        json={
+            "intent": "Find an evals founder for design partnership",
+            "deal_goal": "Shared benchmark launch",
+            "my_twin": my_twin,
+            "candidate": cand_strong,
+            "rounds": 4,
+        },
+    )
+    assert unconf.status_code == 200
+    ub = unconf.json()
+    assert ub["ok"] is False
+    assert ub["requires_api_key"] is True
+    assert ub["mode"] == "unconfigured"
+    assert ub["turns"] == []
+    assert ub["assessment"] is None
+
+    unconf_batch = c1.post(
+        "/api/v1/matchmaker/batch-prechat",
+        json={
+            "intent": "Find an evals founder",
+            "my_twin": my_twin,
+            "candidates": [cand_strong],
+        },
+    )
+    assert unconf_batch.status_code == 200
+    assert unconf_batch.json()["requires_api_key"] is True
+    assert unconf_batch.json()["orderbook"] == []
+
+    # 2. Mocked live LLM for 4-round Twin-to-Twin prechat + synthesis + SQLite persistence
+    def fake_llm_post(url: str, *args: Any, **kwargs: Any) -> Any:
+        body = kwargs.get("json") or {}
+        messages = body.get("messages") or []
+        sys_msg = str(messages[0].get("content", "")) if messages else ""
+        user_msg = str(messages[-1].get("content", "")) if messages else ""
+
+        class Resp:
+            status_code = 200
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict[str, Any]:
+                if "Deal Matchmaker Evaluator" in sys_msg:
+                    if "LowFit" in user_msg:
+                        score, verdict = 34, "pass"
+                    elif "MidFit" in user_msg:
+                        score, verdict = 68, "worth_exploring"
+                    else:
+                        score, verdict = 91, "strong_match"
+                    payload = {
+                        "mutual_fit_score": score,
+                        "verdict": verdict,
+                        "synergy_summary": (
+                            "Direct overlap on deterministic voice-agent eval benchmarks."
+                        ),
+                        "objections_resolved": ["Confirmed low-friction 15-min technical scope."],
+                        "open_questions": ["Exact latency budget for live voice traces?"],
+                        "recommended_channel": "x",
+                        "warm_intro_subject": "Alice <> Perbhat — eval benchmark sync",
+                        "warm_intro_email": (
+                            "Hi Perbhat, Nora and your Twin aligned on a 15-min "
+                            "eval benchmark test."
+                        ),
+                        "warm_intro_x_dm": (
+                            "Perbhat — our Twins aligned on deterministic voice-agent evals."
+                        ),
+                        "warm_intro_linkedin_dm": (
+                            "Hi Perbhat, our Twins surfaced strong overlap on custom agent evals."
+                        ),
+                        "warm_intro_reddit_dm": (
+                            "Hey Perbhat, our Twins checked overlap on custom agent evals."
+                        ),
+                    }
+                    return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+                if "Round 1 opening" in user_msg:
+                    return {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": (
+                                        "Alice is shipping multi-agent voice rooms; would a "
+                                        "shared eval trace dataset help Anchorhead?"
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                if "Round 2 response" in user_msg:
+                    return {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": (
+                                        "Only worth 15 minutes if real production traces are ready."
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                if "Round 3 follow-up" in user_msg:
+                    return {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": (
+                                        "We already have 500 anonymized voice failure traces ready."
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "Strong match — best channel is a concise X DM."
+                            }
+                        }
+                    ]
+                }
+
+        return Resp()
+
+    monkeypatch.setattr(httpx, "post", fake_llm_post)
+
+    live_pre = c1.post(
+        "/api/v1/matchmaker/prechat",
+        headers={"X-OpenAI-API-Key": "sk-test-matchmaker"},
+        json={
+            "intent": "Find an evals founder for design partnership",
+            "deal_goal": "Shared benchmark launch",
+            "my_twin": my_twin,
+            "candidate": cand_strong,
+            "rounds": 4,
+            "room_url": "https://loka.chat/rooms/eval-sync",
+        },
+    )
+    assert live_pre.status_code == 200
+    pb = live_pre.json()
+    assert pb["ok"] is True
+    assert pb["requires_api_key"] is False
+    assert pb["mode"] == "live_llm"
+    assert pb["session_id"].startswith("pre_")
+    assert pb["model_used"] == "openai/gpt-4o-mini"
+    assert len(pb["turns"]) == 4
+    assert [t["speaker"] for t in pb["turns"]] == [
+        "my_twin",
+        "target_twin",
+        "my_twin",
+        "target_twin",
+    ]
+    assert [t["round"] for t in pb["turns"]] == [1, 2, 3, 4]
+    assess = pb["assessment"]
+    assert assess["mutual_fit_score"] == 91
+    assert assess["verdict"] == "strong_match"
+    assert assess["recommended_channel"] == "x"
+    assert assess["objections_resolved"]
+    assert assess["open_questions"]
+    for field in (
+        "synergy_summary",
+        "warm_intro_subject",
+        "warm_intro_email",
+        "warm_intro_x_dm",
+        "warm_intro_linkedin_dm",
+        "warm_intro_reddit_dm",
+    ):
+        assert assess[field]
+
+    # 3. Batch prechat concurrent Deal Match Orderbook sorting (Strong Match -> Worth -> Pass)
+    cand_low = {
+        "key": "low.io|LowFit Operator",
+        "name": "LowFit Operator",
+        "role": "Advisor",
+        "org": "LowCorp",
+        "email": "low@low.io",
+        "source_platform": "linkedin",
+    }
+    cand_mid = {
+        "key": "mid.ai|MidFit Builder",
+        "name": "MidFit Builder",
+        "role": "CTO",
+        "org": "MidLab",
+        "linkedin_url": "https://www.linkedin.com/in/midfit",
+        "source_platform": "github",
+    }
+    batch_resp = c1.post(
+        "/api/v1/matchmaker/batch-prechat",
+        headers={"X-OpenAI-API-Key": "sk-test-matchmaker"},
+        json={
+            "intent": "Find an evals design partner",
+            "my_twin": my_twin,
+            "candidates": [cand_low, cand_mid, cand_strong],
+            "rounds": 2,
+        },
+    )
+    assert batch_resp.status_code == 200
+    bb = batch_resp.json()
+    assert bb["ok"] is True
+    assert bb["requires_api_key"] is False
+    assert bb["total"] == 3
+    assert bb["strong_matches"] == 1
+    orderbook = bb["orderbook"]
+    assert [e["assessment"]["mutual_fit_score"] for e in orderbook] == [91, 68, 34]
+    assert [e["assessment"]["verdict"] for e in orderbook] == [
+        "strong_match",
+        "worth_exploring",
+        "pass",
+    ]
+    # Channel fallback check: cand_mid only has linkedin_url, so recommended_channel falls back
+    assert orderbook[1]["assessment"]["recommended_channel"] == "linkedin"
+    # cand_low only has email, so recommended_channel falls back to email
+    assert orderbook[2]["assessment"]["recommended_channel"] == "email"
+
+    # 4. GET /api/v1/matchmaker/sessions persists across process restarts (SQLite WAL)
+    c2 = TestClient(create_app())
+    sess_resp = c2.get("/api/v1/matchmaker/sessions", params={"limit": 10})
+    assert sess_resp.status_code == 200
+    sb = sess_resp.json()
+    assert sb["ok"] is True
+    assert sb["count"] == 4  # 1 single prechat + 3 from batch-prechat
+    assert len(sb["sessions"]) == 4
+    # Verify newest-first ordering
+    timestamps = [s["created_at"] for s in sb["sessions"]]
+    assert timestamps == sorted(timestamps, reverse=True)
+
+
+def test_audit_fixes_defensive_profiles_graph_alias_short_queries_and_ollama_headers(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from loka_api.extensions.llm_gateway import resolve_llm_from_headers
+
+    # 1. resolve_llm_from_headers supports ollama without requiring an API key
+    ollama_target = resolve_llm_from_headers({"X-LLM-Provider": "ollama"})
+    assert ollama_target is not None
+    assert ollama_target[0] == "ollama"
+    assert ollama_target[1] == ""
+    assert ollama_target[2] == "http://127.0.0.1:11434/v1"
+    assert ollama_target[3]
+
+    # 2. "graph" platform alias maps cleanly to "corpus" AND consecutive exclude_keys
+    #    never skips unseen items (indices 6..9) when page increments
+    all_12 = client.post(
+        "/api/v1/people/hunt",
+        json={
+            "query": "AI agents",
+            "platforms": ["graph"],
+            "limit": 12,
+            "page": 1,
+            "live_web": False,
+        },
+    )
+    assert all_12.status_code == 200
+    all_keys = [c["key"] for c in all_12.json()["candidates"]]
+    assert len(all_keys) == 12
+    assert all_12.json()["source_status"]["corpus"] == "ok"
+
+    # Simulate partial exclude (only first 4 items) on page=2: must return starting at index 4!
+    partial_p2 = client.post(
+        "/api/v1/people/hunt",
+        json={
+            "query": "AI agents",
+            "platforms": ["graph"],
+            "limit": 4,
+            "page": 2,
+            "exclude_keys": all_keys[:4],
+            "live_web": False,
+        },
+    )
+    assert partial_p2.status_code == 200
+    p2_keys = [c["key"] for c in partial_p2.json()["candidates"]]
+    assert p2_keys == all_keys[4:8]
+
+    # 3. Long 12-word intent query is distilled to 2-3 sharpest keywords for GitHub & Reddit
+    captured_queries: dict[str, str] = {}
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self) -> dict[str, Any]:
+            return {"items": [], "data": {"children": []}}
+
+    def fake_get(url: str, *args: Any, **kwargs: Any) -> FakeResp:
+        params = kwargs.get("params") or {}
+        if "api.github.com/search/users" in url:
+            captured_queries["github"] = str(params.get("q", ""))
+        elif "reddit.com/search.json" in url:
+            captured_queries["reddit"] = str(params.get("q", ""))
+        return FakeResp()
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    long_q = (
+        "Find experienced SaaS fintech startup founders building real-time "
+        "payments infrastructure for a technical design partnership"
+    )
+    r_long = client.post(
+        "/api/v1/people/hunt",
+        json={"query": long_q, "platforms": ["github", "reddit"], "limit": 6, "live_web": True},
+    )
+    assert r_long.status_code == 200
+    assert 1 <= len(captured_queries["github"].split()) <= 3
+    assert 1 <= len(captured_queries["reddit"].split()) <= 3
+
+    # 4. Defensive MyTwinProfile (omitted/empty owner_name) + CandidateProfile (organization alias,
+    #    None social URLs) + turns include both `content` and `message`
+    class FakeOllamaResp:
+        status_code = 200
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "mutual_fit_score": 82,
+                                    "verdict": "strong_match",
+                                    "synergy_summary": "Strong fintech payments overlap.",
+                                    "recommended_channel": "email",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: FakeOllamaResp())
+    r_def = client.post(
+        "/api/v1/matchmaker/prechat",
+        headers={"X-LLM-Provider": "ollama", "X-LLM-Model": "llama3.2"},
+        json={
+            "intent": "Payments design partner",
+            "my_twin": {"name": "Nora", "owner_name": ""},
+            "candidate": {
+                "key": "pay.dev|Sam",
+                "name": "Sam",
+                "organization": "PayFlow",
+                "twitter_url": None,
+                "linkedin_url": None,
+                "reddit_url": None,
+                "github_url": None,
+                "email": "sam@pay.dev",
+            },
+            "rounds": 2,
+        },
+    )
+    assert r_def.status_code == 200
+    db = r_def.json()
+    assert db["ok"] is True
+    assert db["my_twin"]["owner_name"] == "Founder"
+    assert db["candidate"]["org"] == "PayFlow"
+    assert db["candidate"]["twitter_url"] == ""
+    assert len(db["turns"]) == 2
+    assert all(
+        "content" in t and "message" in t and t["content"] == t["message"] for t in db["turns"]
+    )
+
+
 

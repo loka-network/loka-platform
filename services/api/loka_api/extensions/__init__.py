@@ -16,6 +16,7 @@ from .calls import CallBroker
 from .calls import router as calls_router
 from .invites import router as invites_router
 from .llm_gateway import router as llm_router
+from .matchmaker import router as matchmaker_router
 from .nostr import router as nostr_router
 from .passport import router as passport_router
 from .people import router as people_router
@@ -98,6 +99,7 @@ def register_extensions(app: FastAPI) -> None:
     app.include_router(agents_router)
     app.include_router(rooms_router)
     app.include_router(llm_router)
+    app.include_router(matchmaker_router)
     app.include_router(voice_router)
     app.include_router(passport_router)
 
@@ -141,6 +143,7 @@ __all__ = [
     "invites_router",
     "llm_router",
     "load_dotenv_file",
+    "matchmaker_router",
     "nostr_router",
     "passport_router",
     "people_router",

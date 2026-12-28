@@ -9,16 +9,22 @@ as an always-available fallback so any environment has complete data.
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
-from fastapi import APIRouter, Query
+import httpx
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, Field
+
+from .llm_gateway import call_live_llm_sync, resolve_llm_from_headers
 
 router = APIRouter(prefix="/api/v1/people", tags=["people"])
 
@@ -1497,4 +1503,1234 @@ def search_people(req: PeopleSearchRequest) -> dict[str, Any]:
         "query": query_clean,
         "total_corpus": total_corpus,
         "candidates": candidates,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 1000x Boardy Intent Amplifier & Infinite Multi-Platform Live People Hunter
+# ---------------------------------------------------------------------------
+
+VALID_HUNT_PLATFORMS: tuple[str, ...] = ("corpus", "x", "linkedin", "reddit", "github")
+HUNT_USER_AGENT = "LokaChat-Studio/1.0"
+PAGE_ROTATION_QUALIFIERS: tuple[str, ...] = (
+    "",
+    "founder",
+    "investor",
+    "builder",
+    "CEO",
+    "partner",
+    "CTO",
+    "researcher",
+    "operator",
+    "engineer",
+)
+_X_RESERVED_HANDLES: frozenset[str] = frozenset(
+    {
+        "home",
+        "explore",
+        "intent",
+        "search",
+        "share",
+        "i",
+        "hashtag",
+        "status",
+        "settings",
+        "login",
+        "signup",
+        "tos",
+        "privacy",
+        "about",
+        "jobs",
+        "messages",
+        "notifications",
+    }
+)
+_DDG_LINK_RE = re.compile(
+    r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+_DDG_SNIPPET_RE = re.compile(
+    r'class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>',
+    re.IGNORECASE | re.DOTALL,
+)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+class AmplifyIntentRequest(BaseModel):
+    """Expand a 1-line user intent into a structured 100x Intent Dossier."""
+
+    raw_intent: str = Field(..., min_length=1)
+    user_context: str = ""
+    twin_name: str = "My Twin"
+    deal_goal: str = ""
+
+
+class PeopleHuntRequest(BaseModel):
+    """Infinite multi-platform live people sourcing request."""
+
+    query: str = ""
+    platforms: list[str] = Field(
+        default_factory=lambda: ["corpus", "x", "linkedin", "reddit", "github"]
+    )
+    limit: int = Field(default=12, ge=1, le=60)
+    page: int = Field(default=1, ge=1, le=50)
+    exclude_keys: list[str] = Field(default_factory=list)
+    live_web: bool = True
+
+
+def _strip_html(raw: str) -> str:
+    return " ".join(html.unescape(_HTML_TAG_RE.sub(" ", raw)).split())
+
+
+def _extract_x_handle(raw_url: str) -> str:
+    clean = raw_url.strip()
+    if not clean:
+        return ""
+    m = re.search(
+        r"(?:https?://)?(?:www\.)?(?:x\.com|twitter\.com)/@?([A-Za-z0-9_]{1,30})",
+        clean,
+        re.IGNORECASE,
+    )
+    if not m:
+        return ""
+    handle = m.group(1)
+    if handle.lower() in _X_RESERVED_HANDLES:
+        return ""
+    return handle
+
+
+def _extract_linkedin_slug(raw_url: str) -> str:
+    clean = raw_url.strip()
+    if not clean:
+        return ""
+    m = re.search(
+        r"(?:https?://)?(?:[a-z]{2,3}\.)?linkedin\.com/in/([A-Za-z0-9_%-]+)",
+        clean,
+        re.IGNORECASE,
+    )
+    return m.group(1).strip("/") if m else ""
+
+
+def _extract_github_login(raw_url: str) -> str:
+    clean = raw_url.strip()
+    if not clean:
+        return ""
+    m = re.search(
+        r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9-]+)(?:$|[/?#])",
+        clean,
+        re.IGNORECASE,
+    )
+    return m.group(1) if m else ""
+
+
+def _extract_reddit_author(raw_url: str) -> str:
+    clean = raw_url.strip()
+    if not clean:
+        return ""
+    m = re.search(
+        r"(?:https?://)?(?:www\.)?reddit\.com/(?:user|u)/([A-Za-z0-9_-]+)",
+        clean,
+        re.IGNORECASE,
+    )
+    return m.group(1) if m else ""
+
+
+def _extract_clean_domain(raw_url: str) -> str:
+    clean = raw_url.strip()
+    if not clean:
+        return ""
+    if not clean.startswith(("http://", "https://")):
+        clean = f"https://{clean}"
+    try:
+        host = (urlparse(clean).hostname or "").lower().strip()
+    except ValueError:
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    return host if "." in host else ""
+
+
+def _build_xray_urls(platform_queries: dict[str, str]) -> dict[str, str]:
+    """Generate real, ready-to-open platform search URLs."""
+    xq = platform_queries.get("x", "").strip() or "AI founder"
+    lq = platform_queries.get("linkedin", "").strip() or "AI founder"
+    rq = platform_queries.get("reddit", "").strip() or "AI founder"
+    gq = platform_queries.get("github", "").strip() or "AI"
+    return {
+        "x": f"https://x.com/search?q={quote_plus(xq)}&f=user",
+        "linkedin": f"https://www.linkedin.com/search/results/people/?keywords={quote_plus(lq)}",
+        "reddit": f"https://www.reddit.com/search/?q={quote_plus(rq)}&sort=relevance&t=year",
+        "github": f"https://github.com/search?q={quote_plus(gq)}&type=users",
+    }
+
+
+def _heuristic_amplify_intent(req: AmplifyIntentRequest) -> dict[str, Any]:
+    """Deterministic, honest heuristic Intent Dossier expansion when no LLM is configured."""
+    raw = " ".join(req.raw_intent.split()).strip()
+    goal = " ".join(req.deal_goal.split()).strip()
+    ctx = " ".join(req.user_context.split()).strip()
+    tokens = _tokenize(f"{raw} {goal} {ctx}")
+    concepts, expanded = _expand_concepts(tokens)
+
+    primary_terms = tokens[:6] if tokens else ["founder", "builder", "ai"]
+    extra_terms = [t for t in sorted(expanded) if t not in primary_terms][:4]
+    keywords = list(dict.fromkeys([*primary_terms, *extra_terms]))[:8]
+
+    concept_labels: dict[str, str] = {
+        "ai": "AI & Agentic Systems",
+        "infra": "Infrastructure & Developer Tools",
+        "voice": "Voice & Multimodal AI",
+        "security": "Security & Risk Infrastructure",
+        "exchange": "Fintech & Liquidity Networks",
+        "enterprise": "Enterprise SaaS & GTM",
+        "research": "Applied Research & Deep Tech",
+        "founder": "Hands-On Founders & Operators",
+    }
+    matched_domains = [concept_labels[c] for c in sorted(concepts) if c in concept_labels]
+    domain_summary = ", ".join(matched_domains[:2]) if matched_domains else raw[:64]
+
+    headline = raw if len(raw) <= 72 else f"{raw[:69].rstrip()}..."
+    target_persona = (
+        f"Hands-on founders, technical executives, or decision-makers in {domain_summary} "
+        f"with verifiable shipped work matching: {raw}"
+    )
+    deal_thesis = (
+        f"Mutual peer exchange anchored on '{goal or raw}': align {req.twin_name}'s owner "
+        f"with high-signal operators who share concrete technical or commercial upside."
+    )
+    must_have_signals = [
+        f"Direct hands-on track record in {', '.join(primary_terms[:3])}",
+        "Publicly verifiable shipped product, repo, research, or customer traction",
+        "Decision-making authority (Founder, CTO, CEO, Partner, or Technical Lead)",
+        "Active reachable channel (X, LinkedIn, GitHub, Reddit, or direct work email)",
+    ]
+    deal_breakers = [
+        "Purely generic agency/outbound brokers with no direct domain execution",
+        "Stale or unverified profiles lacking any public work proof",
+        "Misaligned stage or zero overlap with the stated deal objective",
+    ]
+
+    core_q = " ".join(primary_terms[:4]) or raw[:60]
+    platform_queries = {
+        "x": f"{core_q} founder OR builder",
+        "linkedin": f"{core_q} Founder OR CTO OR Partner",
+        "reddit": f"{core_q} building OR shipping",
+        "github": " ".join(primary_terms[:3]) or core_q,
+    }
+    return {
+        "ok": True,
+        "raw_intent": raw,
+        "headline": headline,
+        "target_persona": target_persona,
+        "deal_thesis": deal_thesis,
+        "must_have_signals": must_have_signals,
+        "deal_breakers": deal_breakers,
+        "keywords": keywords,
+        "platform_queries": platform_queries,
+        "xray_urls": _build_xray_urls(platform_queries),
+        "amplified_by": "heuristic",
+        "model_used": "",
+    }
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if not m:
+        return None
+    try:
+        parsed = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+@router.post("/amplify-intent")
+def amplify_intent(req: AmplifyIntentRequest, request: Request) -> dict[str, Any]:
+    """Expand a 1-line user request into a structured 100x Intent Dossier."""
+    baseline = _heuristic_amplify_intent(req)
+    llm_target = resolve_llm_from_headers(request.headers)
+    if llm_target is None:
+        return baseline
+
+    provider, api_key, base_url, model = llm_target
+    system_prompt = (
+        "You are a 1000x Executive Matchmaker and Sourcing Strategist. "
+        "Expand the user's raw sourcing intent into a crisp, concrete JSON Intent Dossier. "
+        "Return ONLY valid JSON with exact keys: "
+        "headline (string), target_persona (string), deal_thesis (string), "
+        "must_have_signals (array of 3-5 concrete strings), "
+        "deal_breakers (array of 2-3 concrete strings), "
+        "keywords (array of 5-8 concise search terms), "
+        "platform_queries (object with string keys: x, linkedin, reddit, github). "
+        "No markdown prose outside the JSON object."
+    )
+    user_prompt = (
+        f"Raw intent: {req.raw_intent.strip()}\n"
+        f"Deal goal: {req.deal_goal.strip() or 'High-signal mutual deal / partnership'}\n"
+        f"User context: {req.user_context.strip() or 'Not provided'}\n"
+        f"Twin name: {req.twin_name.strip() or 'My Twin'}"
+    )
+    try:
+        raw_reply = call_live_llm_sync(
+            provider=provider,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            system_prompt=system_prompt,
+            history=[],
+            user_message=user_prompt,
+            temperature=0.3,
+            max_tokens=900,
+            timeout=18.0,
+        )
+        parsed = _extract_json_object(raw_reply)
+        if parsed is None:
+            return baseline
+    except Exception:
+        return baseline
+
+    def _str_or(key: str, fallback: str) -> str:
+        val = parsed.get(key)
+        return str(val).strip() if isinstance(val, str) and val.strip() else fallback
+
+    def _str_list(key: str, fallback: list[str], lo: int, hi: int) -> list[str]:
+        val = parsed.get(key)
+        if isinstance(val, list):
+            items = [str(x).strip() for x in val if isinstance(x, str) and str(x).strip()]
+            if len(items) >= lo:
+                return items[:hi]
+        return fallback
+
+    raw_pq = parsed.get("platform_queries")
+    base_pq: dict[str, str] = dict(baseline["platform_queries"])
+    platform_queries: dict[str, str] = {}
+    for plat in ("x", "linkedin", "reddit", "github"):
+        val = raw_pq.get(plat) if isinstance(raw_pq, dict) else None
+        platform_queries[plat] = (
+            str(val).strip() if isinstance(val, str) and str(val).strip() else base_pq[plat]
+        )
+
+    return {
+        "ok": True,
+        "raw_intent": baseline["raw_intent"],
+        "headline": _str_or("headline", str(baseline["headline"])),
+        "target_persona": _str_or("target_persona", str(baseline["target_persona"])),
+        "deal_thesis": _str_or("deal_thesis", str(baseline["deal_thesis"])),
+        "must_have_signals": _str_list(
+            "must_have_signals", list(baseline["must_have_signals"]), 3, 5
+        ),
+        "deal_breakers": _str_list("deal_breakers", list(baseline["deal_breakers"]), 2, 3),
+        "keywords": _str_list("keywords", list(baseline["keywords"]), 2, 10),
+        "platform_queries": platform_queries,
+        "xray_urls": _build_xray_urls(platform_queries),
+        "amplified_by": "llm",
+        "model_used": f"{provider}/{model}",
+    }
+
+
+def _enrich_candidate_schema(
+    scored: dict[str, Any],
+    *,
+    source_platform: str,
+    discovery_mode: str,
+    company_description: str = "",
+    reddit_url: str = "",
+    github_url: str = "",
+    email: str = "",
+    evidence_snippet: str = "",
+) -> dict[str, Any]:
+    out = dict(scored)
+    out.setdefault("company_description", company_description)
+    out.setdefault("reddit_url", reddit_url)
+    out.setdefault("github_url", github_url)
+    out.setdefault("email", email)
+    out["source_platform"] = source_platform
+    out["discovery_mode"] = discovery_mode
+    out["evidence_snippet"] = evidence_snippet or str(out.get("bio") or "")[:240]
+    return out
+
+
+def _score_live_candidate(
+    *,
+    key: str,
+    name: str,
+    role: str,
+    org: str,
+    bio: str,
+    source_platform: str,
+    discovery_mode: str,
+    query: str,
+    query_tokens: list[str],
+    expanded_tokens: set[str],
+    query_concepts: set[str],
+    avatar_url: str = "",
+    domain: str = "",
+    url: str = "",
+    linkedin_url: str = "",
+    twitter_url: str = "",
+    reddit_url: str = "",
+    github_url: str = "",
+    email: str = "",
+    location: str = "",
+    evidence_snippet: str = "",
+) -> dict[str, Any]:
+    rec = _make_record(
+        key=key,
+        name=name,
+        role=role,
+        org=org,
+        avatar_url=avatar_url,
+        bio=bio,
+        domain=domain,
+        category=f"Live {source_platform.title()}",
+        company_description=evidence_snippet,
+        url=url or github_url or reddit_url or twitter_url or linkedin_url,
+        linkedin_url=linkedin_url,
+        twitter_url=twitter_url,
+        location=location,
+        extra_sources=1 if (github_url or reddit_url or email) else 0,
+    )
+    scored = score_candidate(
+        rec,
+        query=query,
+        query_tokens=query_tokens,
+        expanded_tokens=expanded_tokens,
+        query_concepts=query_concepts,
+        pair_tokens=set(),
+        pair_names=[],
+    )
+    # Boost contactability fairly for real GitHub/Reddit/Email direct handles
+    dims = dict(scored["dimensions"])
+    bonus = 0
+    if github_url:
+        bonus += 12
+    if reddit_url:
+        bonus += 12
+    if email:
+        bonus += 16
+    if bonus:
+        dims["contactability"] = _clamp(dims["contactability"] + bonus, 20, 99)
+        scored["dimensions"] = dims
+        scored["match_pct"] = _clamp(
+            0.36 * dims["fit"]
+            + 0.19 * dims["role_proof"]
+            + 0.19 * dims["work_proof"]
+            + 0.14 * dims["source_breadth"]
+            + 0.12 * dims["contactability"],
+            15,
+            99,
+        )
+    return _enrich_candidate_schema(
+        scored,
+        source_platform=source_platform,
+        discovery_mode=discovery_mode,
+        company_description=evidence_snippet,
+        reddit_url=reddit_url,
+        github_url=github_url,
+        email=email,
+        evidence_snippet=evidence_snippet,
+    )
+
+
+_SHORT_QUERY_FILLER: frozenset[str] = frozenset(
+    {
+        "founder",
+        "founders",
+        "cofounder",
+        "cofounders",
+        "co-founder",
+        "operator",
+        "operators",
+        "builder",
+        "builders",
+        "engineer",
+        "engineers",
+        "leader",
+        "leaders",
+        "expert",
+        "experts",
+        "startup",
+        "startups",
+        "company",
+        "companies",
+        "team",
+        "teams",
+        "partnership",
+        "partner",
+        "partners",
+        "pilot",
+        "design",
+        "technical",
+        "production",
+        "building",
+        "shipping",
+        "verified",
+        "high",
+        "signal",
+        "experience",
+        "focused",
+        "working",
+        "senior",
+        "global",
+        "modern",
+    }
+)
+
+
+def _extract_short_search_query(query: str, *, max_terms: int = 3) -> str:
+    """Distill a long natural-language intent into 2-3 sharpest domain keywords."""
+    clean = " ".join(query.split()).strip()
+    if not clean:
+        return ""
+    tokens = _tokenize(clean)
+    if not tokens:
+        return " ".join(clean.split()[:max_terms])
+    if len(tokens) <= max_terms:
+        return " ".join(tokens)
+    domain_terms = [t for t in tokens if t not in _SHORT_QUERY_FILLER]
+    chosen = domain_terms[:max_terms]
+    if len(chosen) < min(2, max_terms):
+        for tok in tokens:
+            if tok not in chosen:
+                chosen.append(tok)
+            if len(chosen) >= max_terms:
+                break
+    return " ".join(chosen)
+
+
+def _hunt_github_live(
+    *,
+    query: str,
+    page: int,
+    github_token: str,
+    query_tokens: list[str],
+    expanded_tokens: set[str],
+    query_concepts: set[str],
+) -> tuple[list[dict[str, Any]], str]:
+    headers: dict[str, str] = {
+        "User-Agent": HUNT_USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    }
+    if github_token:
+        headers["Authorization"] = f"Bearer {github_token}"
+
+    gh_query = _extract_short_search_query(query, max_terms=2 if len(query.split()) > 4 else 3)
+    try:
+        resp = httpx.get(
+            "https://api.github.com/search/users",
+            params={"q": gh_query, "per_page": 8, "page": page},
+            headers=headers,
+            timeout=3.5,
+        )
+        if resp.status_code in {403, 429}:
+            return [], "rate_limited"
+        if resp.status_code != 200:
+            return [], f"http_{resp.status_code}"
+        payload = resp.json()
+    except httpx.TimeoutException:
+        return [], "timeout"
+    except Exception:
+        return [], "error"
+
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not items:
+        return [], "ok"
+
+    top_items = [it for it in items[:5] if isinstance(it, dict) and it.get("login")]
+
+    def _fetch_detail(item: dict[str, Any]) -> dict[str, Any]:
+        login = str(item["login"]).strip()
+        try:
+            d_resp = httpx.get(
+                f"https://api.github.com/users/{login}",
+                headers=headers,
+                timeout=2.5,
+            )
+            if d_resp.status_code == 200:
+                detail = d_resp.json()
+                if isinstance(detail, dict):
+                    return detail
+        except Exception:
+            pass
+        return item
+
+    details: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(5, max(1, len(top_items)))) as pool:
+        futs = [pool.submit(_fetch_detail, it) for it in top_items]
+        for fut in futs:
+            try:
+                details.append(fut.result(timeout=3.0))
+            except Exception:
+                continue
+
+    results: list[dict[str, Any]] = []
+    for det in details:
+        login = str(det.get("login") or "").strip()
+        if not login:
+            continue
+        name = str(det.get("name") or "").strip() or login
+        bio = str(det.get("bio") or "").strip()
+        company = str(det.get("company") or "").strip().lstrip("@")
+        location = str(det.get("location") or "").strip()
+        avatar_url = str(det.get("avatar_url") or "").strip()
+        html_url = str(det.get("html_url") or f"https://github.com/{login}").strip()
+        blog_raw = str(det.get("blog") or "").strip()
+        domain = _extract_clean_domain(blog_raw)
+        blog_url = (
+            blog_raw
+            if blog_raw.startswith(("http://", "https://"))
+            else (f"https://{blog_raw}" if domain else "")
+        )
+        tw_user = str(det.get("twitter_username") or "").strip().lstrip("@")
+        twitter_url = f"https://x.com/{tw_user}" if tw_user else ""
+        email = str(det.get("email") or "").strip()
+        followers = det.get("followers")
+        repos = det.get("public_repos")
+        stat_bits = [f"GitHub @{login}"]
+        if isinstance(followers, int):
+            stat_bits.append(f"{followers:,} followers")
+        if isinstance(repos, int):
+            stat_bits.append(f"{repos} public repos")
+        snippet = " · ".join(stat_bits)
+        if bio:
+            snippet = f"{snippet} — {bio}"
+
+        results.append(
+            _score_live_candidate(
+                key=f"github:{login.lower()}",
+                name=name,
+                role="Open-Source Builder" if not company else f"Builder @ {company}",
+                org=company or f"github.com/{login}",
+                bio=bio or snippet,
+                source_platform="github",
+                discovery_mode="live_api",
+                query=query,
+                query_tokens=query_tokens,
+                expanded_tokens=expanded_tokens,
+                query_concepts=query_concepts,
+                avatar_url=avatar_url,
+                domain=domain,
+                url=blog_url or html_url,
+                twitter_url=twitter_url,
+                github_url=html_url,
+                email=email,
+                location=location,
+                evidence_snippet=snippet[:280],
+            )
+        )
+    return results, "ok"
+
+
+def _hunt_reddit_live(
+    *,
+    query: str,
+    page: int,
+    query_tokens: list[str],
+    expanded_tokens: set[str],
+    query_concepts: set[str],
+) -> tuple[list[dict[str, Any]], str]:
+    sort_modes = ("relevance", "top", "new", "comments")
+    sort_mode = sort_modes[(page - 1) % len(sort_modes)]
+    short_q = _extract_short_search_query(query, max_terms=3)
+    qual = PAGE_ROTATION_QUALIFIERS[(page - 1) % len(PAGE_ROTATION_QUALIFIERS)]
+    effective_q = f"{short_q} {qual}".strip() if page > 1 and qual else short_q
+
+    try:
+        resp = httpx.get(
+            "https://www.reddit.com/search.json",
+            params={"q": effective_q, "sort": sort_mode, "limit": 10, "t": "year"},
+            headers={"User-Agent": HUNT_USER_AGENT},
+            timeout=4.0,
+        )
+        if resp.status_code in {403, 429}:
+            return [], "rate_limited"
+        if resp.status_code != 200:
+            return [], f"http_{resp.status_code}"
+        payload = resp.json()
+    except httpx.TimeoutException:
+        return [], "timeout"
+    except Exception:
+        return [], "error"
+
+    data_obj = payload.get("data") if isinstance(payload, dict) else None
+    children = data_obj.get("children") if isinstance(data_obj, dict) else None
+    if not isinstance(children, list):
+        return [], "ok"
+
+    results: list[dict[str, Any]] = []
+    seen_authors: set[str] = set()
+    for child in children:
+        post = child.get("data") if isinstance(child, dict) else None
+        if not isinstance(post, dict):
+            continue
+        author = str(post.get("author") or "").strip()
+        if not author:
+            continue
+        author_lower = author.lower()
+        if (
+            author_lower in {"[deleted]", "[removed]", "automoderator", "none"}
+            or author_lower.endswith("bot")
+            or "_bot" in author_lower
+            or "-bot" in author_lower
+            or author_lower in seen_authors
+        ):
+            continue
+        seen_authors.add(author_lower)
+
+        subreddit = str(post.get("subreddit") or "reddit").strip()
+        title = " ".join(str(post.get("title") or "").split()).strip()
+        selftext = " ".join(str(post.get("selftext") or "").split()).strip()
+        permalink = str(post.get("permalink") or "").strip()
+        post_url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else ""
+        reddit_url = f"https://www.reddit.com/user/{author}"
+        bio = f"{title} (r/{subreddit})" if title else f"Active contributor in r/{subreddit}"
+        snippet_parts = []
+        if selftext:
+            snippet_parts.append(selftext[:200])
+        elif title:
+            snippet_parts.append(title[:200])
+        if post_url:
+            snippet_parts.append(post_url)
+        evidence_snippet = " — ".join(snippet_parts)
+
+        results.append(
+            _score_live_candidate(
+                key=f"reddit:{author_lower}",
+                name=f"u/{author}",
+                role=f"Contributor in r/{subreddit}",
+                org=f"r/{subreddit}",
+                bio=bio,
+                source_platform="reddit",
+                discovery_mode="live_api",
+                query=query,
+                query_tokens=query_tokens,
+                expanded_tokens=expanded_tokens,
+                query_concepts=query_concepts,
+                url=post_url or reddit_url,
+                reddit_url=reddit_url,
+                evidence_snippet=evidence_snippet[:280],
+            )
+        )
+        if len(results) >= 6:
+            break
+
+    return results, "ok"
+
+
+def _decode_ddg_url(raw_href: str) -> str:
+    clean = html.unescape(raw_href).strip()
+    if clean.startswith("//"):
+        clean = f"https:{clean}"
+    if "uddg=" in clean:
+        parsed = urlparse(clean)
+        qs = parse_qs(parsed.query)
+        uddg_vals = qs.get("uddg")
+        if uddg_vals:
+            return unquote(uddg_vals[0])
+    return clean
+
+
+def _web_search_entries(
+    *,
+    site_query: str,
+    page: int,
+    tavily_key: str,
+    serper_key: str,
+    brave_key: str,
+) -> tuple[list[tuple[str, str, str]], str]:
+    """Return ``([(url, title, snippet), ...], status)`` via Tavily/Serper/Brave/DDG."""
+    if tavily_key:
+        try:
+            resp = httpx.post(
+                "https://api.tavily.com/search",
+                json={
+                    "api_key": tavily_key,
+                    "query": site_query,
+                    "max_results": 8,
+                    "search_depth": "basic",
+                },
+                timeout=4.5,
+            )
+            if resp.status_code in {401, 403, 429}:
+                return [], "rate_limited"
+            resp.raise_for_status()
+            data = resp.json()
+            raw_results = data.get("results") if isinstance(data, dict) else None
+            out: list[tuple[str, str, str]] = []
+            if isinstance(raw_results, list):
+                for item in raw_results:
+                    if isinstance(item, dict) and item.get("url"):
+                        out.append(
+                            (
+                                str(item.get("url", "")),
+                                str(item.get("title", "")),
+                                str(item.get("content", "")),
+                            )
+                        )
+            return out, "ok"
+        except httpx.TimeoutException:
+            return [], "timeout"
+        except Exception:
+            return [], "error"
+
+    if serper_key:
+        try:
+            resp = httpx.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
+                json={"q": site_query, "num": 8, "page": page},
+                timeout=4.5,
+            )
+            if resp.status_code in {401, 403, 429}:
+                return [], "rate_limited"
+            resp.raise_for_status()
+            data = resp.json()
+            organic = data.get("organic") if isinstance(data, dict) else None
+            out = []
+            if isinstance(organic, list):
+                for item in organic:
+                    if isinstance(item, dict) and item.get("link"):
+                        out.append(
+                            (
+                                str(item.get("link", "")),
+                                str(item.get("title", "")),
+                                str(item.get("snippet", "")),
+                            )
+                        )
+            return out, "ok"
+        except httpx.TimeoutException:
+            return [], "timeout"
+        except Exception:
+            return [], "error"
+
+    if brave_key:
+        try:
+            resp = httpx.get(
+                "https://api.search.brave.com/res/v1/web/search",
+                headers={"X-Subscription-Token": brave_key, "Accept": "application/json"},
+                params={"q": site_query, "count": 8},
+                timeout=4.5,
+            )
+            if resp.status_code in {401, 403, 429}:
+                return [], "rate_limited"
+            resp.raise_for_status()
+            data = resp.json()
+            web_obj = data.get("web") if isinstance(data, dict) else None
+            raw_results = web_obj.get("results") if isinstance(web_obj, dict) else None
+            out = []
+            if isinstance(raw_results, list):
+                for item in raw_results:
+                    if isinstance(item, dict) and item.get("url"):
+                        out.append(
+                            (
+                                str(item.get("url", "")),
+                                str(item.get("title", "")),
+                                str(item.get("description", "")),
+                            )
+                        )
+            return out, "ok"
+        except httpx.TimeoutException:
+            return [], "timeout"
+        except Exception:
+            return [], "error"
+
+    # Zero-Key Free Fallback: polite DuckDuckGo HTML search
+    try:
+        resp = httpx.get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": site_query},
+            headers={"User-Agent": HUNT_USER_AGENT},
+            timeout=4.0,
+        )
+        if resp.status_code in {202, 403, 429}:
+            return [], "rate_limited"
+        if resp.status_code != 200:
+            return [], "no_search_key"
+        body = resp.text
+        links = _DDG_LINK_RE.findall(body)
+        snippets = [_strip_html(s) for s in _DDG_SNIPPET_RE.findall(body)]
+        out = []
+        for idx, (raw_href, raw_title) in enumerate(links[:10]):
+            url = _decode_ddg_url(raw_href)
+            title = _strip_html(raw_title)
+            snippet = snippets[idx] if idx < len(snippets) else ""
+            if url:
+                out.append((url, title, snippet))
+        return out, ("ok" if out else "no_search_key")
+    except httpx.TimeoutException:
+        return [], "timeout"
+    except Exception:
+        return [], "no_search_key"
+
+
+def _hunt_social_web_live(
+    *,
+    platform: str,
+    query: str,
+    page: int,
+    tavily_key: str,
+    serper_key: str,
+    brave_key: str,
+    query_tokens: list[str],
+    expanded_tokens: set[str],
+    query_concepts: set[str],
+) -> tuple[list[dict[str, Any]], str]:
+    qual = PAGE_ROTATION_QUALIFIERS[(page - 1) % len(PAGE_ROTATION_QUALIFIERS)]
+    site_prefix = "site:x.com" if platform == "x" else "site:linkedin.com/in"
+    site_query = f"{site_prefix} {query} {qual}".strip()
+
+    entries, status = _web_search_entries(
+        site_query=site_query,
+        page=page,
+        tavily_key=tavily_key,
+        serper_key=serper_key,
+        brave_key=brave_key,
+    )
+    results: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for url, title, snippet in entries:
+        if platform == "x":
+            handle = _extract_x_handle(url)
+            if not handle or handle.lower() in seen_ids:
+                continue
+            seen_ids.add(handle.lower())
+            clean_title = re.sub(r"\s*[/|·-]\s*(?:X|Twitter)\s*$", "", title, flags=re.IGNORECASE)
+            clean_title = re.sub(r"\(@[A-Za-z0-9_]+\)", "", clean_title).strip(" -|·:")
+            name = clean_title or f"@{handle}"
+            x_url = f"https://x.com/{handle}"
+            results.append(
+                _score_live_candidate(
+                    key=f"x:{handle.lower()}",
+                    name=name,
+                    role="X Builder / Operator",
+                    org=f"@{handle}",
+                    bio=snippet or clean_title or f"X profile @{handle}",
+                    source_platform="x",
+                    discovery_mode="live_web",
+                    query=query,
+                    query_tokens=query_tokens,
+                    expanded_tokens=expanded_tokens,
+                    query_concepts=query_concepts,
+                    url=x_url,
+                    twitter_url=x_url,
+                    evidence_snippet=(snippet or title)[:280],
+                )
+            )
+        else:
+            slug = _extract_linkedin_slug(url)
+            if not slug or slug.lower() in seen_ids:
+                continue
+            seen_ids.add(slug.lower())
+            clean_title = re.sub(
+                r"\s*[|–-]\s*LinkedIn\s*$", "", title, flags=re.IGNORECASE
+            ).strip()
+            parts = [p.strip() for p in re.split(r"\s+[-–|]\s+", clean_title) if p.strip()]
+            name = parts[0] if parts else slug.replace("-", " ").title()
+            role = parts[1] if len(parts) >= 2 else "Operator"
+            org = parts[2] if len(parts) >= 3 else ""
+            li_url = f"https://www.linkedin.com/in/{slug}"
+            results.append(
+                _score_live_candidate(
+                    key=f"linkedin:{slug.lower()}",
+                    name=name,
+                    role=role,
+                    org=org or f"in/{slug}",
+                    bio=snippet or clean_title,
+                    source_platform="linkedin",
+                    discovery_mode="live_web",
+                    query=query,
+                    query_tokens=query_tokens,
+                    expanded_tokens=expanded_tokens,
+                    query_concepts=query_concepts,
+                    url=li_url,
+                    linkedin_url=li_url,
+                    evidence_snippet=(snippet or title)[:280],
+                )
+            )
+
+    return results, status
+
+
+def _candidate_identity_tokens(cand: dict[str, Any]) -> set[str]:
+    tokens: set[str] = set()
+    key = str(cand.get("key") or "").strip().lower()
+    if key:
+        tokens.add(f"key:{key}")
+    x_handle = _extract_x_handle(str(cand.get("twitter_url") or ""))
+    if x_handle:
+        tokens.add(f"x:{x_handle.lower()}")
+    li_slug = _extract_linkedin_slug(str(cand.get("linkedin_url") or ""))
+    if li_slug:
+        tokens.add(f"li:{li_slug.lower()}")
+    gh_login = _extract_github_login(str(cand.get("github_url") or ""))
+    if gh_login:
+        tokens.add(f"gh:{gh_login.lower()}")
+    rd_author = _extract_reddit_author(str(cand.get("reddit_url") or ""))
+    if rd_author:
+        tokens.add(f"rd:{rd_author.lower()}")
+    name = str(cand.get("name") or "").strip().lower()
+    org = str(cand.get("org") or "").strip().lower()
+    if name and org and not org.startswith(("r/", "in/", "@", "github.com/")):
+        tokens.add(f"nameorg:{name}|{org}")
+    return tokens
+
+
+def _hunt_rank_key(cand: dict[str, Any]) -> tuple[float, int, int, int, str]:
+    raw_dims = cand.get("dimensions")
+    dims: dict[str, Any] = raw_dims if isinstance(raw_dims, dict) else {}
+    fit_score = int(dims.get("fit", 0))
+    contactability = int(dims.get("contactability", 0))
+    match_pct = int(cand.get("match_pct", 0))
+    has_avatar = 0 if str(cand.get("avatar_url") or "").strip() else 1
+    combined = round(0.75 * match_pct + 0.25 * contactability, 2)
+    return (-combined, -match_pct, has_avatar, -fit_score, str(cand.get("key", "")))
+
+
+@router.post("/hunt")
+def hunt_people(req: PeopleHuntRequest, request: Request) -> dict[str, Any]:
+    """Infinite multi-platform live people sourcing across Corpus, X, LinkedIn, Reddit, GitHub."""
+    records, _ = get_people_corpus()
+    total_corpus = len(records)
+
+    query_clean = req.query.strip()
+    query_tokens = _tokenize(query_clean)
+    query_concepts, expanded_tokens = _expand_concepts(query_tokens)
+
+    requested_platforms: list[str] = []
+    for raw_p in req.platforms:
+        p = raw_p.strip().lower()
+        if p == "graph":
+            p = "corpus"
+        if p in VALID_HUNT_PLATFORMS and p not in requested_platforms:
+            requested_platforms.append(p)
+    if not requested_platforms:
+        requested_platforms = ["corpus"]
+
+    exclude_set = {k.strip().lower() for k in req.exclude_keys if k and k.strip()}
+
+    norm_headers = {k.lower(): v.strip() for k, v in request.headers.items() if v.strip()}
+    tavily_key = (
+        norm_headers.get("x-tavily-api-key") or os.environ.get("TAVILY_API_KEY", "").strip()
+    )
+    serper_key = (
+        norm_headers.get("x-serper-api-key") or os.environ.get("SERPER_API_KEY", "").strip()
+    )
+    brave_key = norm_headers.get("x-brave-api-key") or os.environ.get("BRAVE_API_KEY", "").strip()
+    github_token = norm_headers.get("x-github-token") or os.environ.get("GITHUB_TOKEN", "").strip()
+
+    source_status: dict[str, str] = {}
+    platform_buckets: dict[str, list[dict[str, Any]]] = {p: [] for p in requested_platforms}
+    corpus_has_more = False
+
+    def _run_corpus_source() -> tuple[list[dict[str, Any]], bool, str]:
+        wants_corpus = "corpus" in requested_platforms
+        wants_x_only = (not wants_corpus) and ("x" in requested_platforms)
+        wants_li_only = (not wants_corpus) and ("linkedin" in requested_platforms)
+        if not (wants_corpus or wants_x_only or wants_li_only):
+            return [], False, "disabled"
+
+        pool: list[tuple[PersonRecord, str]] = []
+        for rec in records:
+            if wants_corpus:
+                pool.append((rec, "corpus"))
+            elif wants_x_only and rec.twitter_url:
+                pool.append((rec, "x"))
+            elif wants_li_only and rec.linkedin_url:
+                pool.append((rec, "linkedin"))
+
+        scored_pairs: list[tuple[dict[str, Any], PersonRecord, str]] = []
+        for rec, tag_plat in pool:
+            sc = score_candidate(
+                rec,
+                query=query_clean,
+                query_tokens=query_tokens,
+                expanded_tokens=expanded_tokens,
+                query_concepts=query_concepts,
+                pair_tokens=set(),
+                pair_names=[],
+            )
+            scored_pairs.append((sc, rec, tag_plat))
+
+        scored_pairs.sort(
+            key=lambda item: (
+                -int(item[0]["match_pct"]),
+                -int(item[0]["passed_checks"]),
+                -int(item[0]["dimensions"]["fit"]),
+                0 if item[0]["avatar_url"] else 1,
+                str(item[0]["key"]),
+            )
+        )
+
+        # Clean pagination: when exclude_keys is provided (Expand Hunt), take unseen
+        # candidates directly from the head of `remaining` without double-offsetting;
+        # only apply page offset when exclude_keys is empty.
+        remaining = [
+            (sc, rec, tag_plat)
+            for sc, rec, tag_plat in scored_pairs
+            if str(sc["key"]).lower() not in exclude_set
+        ]
+        effective_offset = 0 if exclude_set else (req.page - 1) * req.limit
+        slice_size = max(req.limit, 12)
+        window = remaining[effective_offset : effective_offset + slice_size]
+        more_available = (effective_offset + len(window)) < len(remaining)
+
+        enriched = [
+            _enrich_candidate_schema(
+                sc,
+                source_platform=tag_plat,
+                discovery_mode="verified_corpus",
+                company_description=rec.company_description,
+                evidence_snippet=rec.bio or rec.company_description,
+            )
+            for sc, rec, tag_plat in window
+        ]
+        return enriched, more_available, "ok"
+
+    futures: dict[str, Future[Any]] = {}
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        if any(p in requested_platforms for p in ("corpus", "x", "linkedin")):
+            futures["corpus"] = executor.submit(_run_corpus_source)
+
+        for plat in ("github", "reddit", "x", "linkedin"):
+            if plat not in requested_platforms:
+                continue
+            if not req.live_web:
+                source_status[plat] = "disabled"
+                continue
+            if not query_clean:
+                source_status[plat] = "skipped_empty_query"
+                continue
+            if plat == "github":
+                futures["github"] = executor.submit(
+                    _hunt_github_live,
+                    query=query_clean,
+                    page=req.page,
+                    github_token=github_token,
+                    query_tokens=query_tokens,
+                    expanded_tokens=expanded_tokens,
+                    query_concepts=query_concepts,
+                )
+            elif plat == "reddit":
+                futures["reddit"] = executor.submit(
+                    _hunt_reddit_live,
+                    query=query_clean,
+                    page=req.page,
+                    query_tokens=query_tokens,
+                    expanded_tokens=expanded_tokens,
+                    query_concepts=query_concepts,
+                )
+            elif plat in {"x", "linkedin"}:
+                futures[plat] = executor.submit(
+                    _hunt_social_web_live,
+                    platform=plat,
+                    query=query_clean,
+                    page=req.page,
+                    tavily_key=tavily_key,
+                    serper_key=serper_key,
+                    brave_key=brave_key,
+                    query_tokens=query_tokens,
+                    expanded_tokens=expanded_tokens,
+                    query_concepts=query_concepts,
+                )
+
+        if "corpus" in futures:
+            try:
+                corpus_hits, corpus_has_more, c_status = futures["corpus"].result(timeout=5.0)
+                if "corpus" in requested_platforms:
+                    source_status["corpus"] = c_status
+                for hit in corpus_hits:
+                    hp = str(hit.get("source_platform", "corpus"))
+                    if hp in platform_buckets:
+                        platform_buckets[hp].append(hit)
+            except Exception:
+                if "corpus" in requested_platforms:
+                    source_status["corpus"] = "error"
+
+        for plat in ("github", "reddit", "x", "linkedin"):
+            if plat not in futures:
+                continue
+            try:
+                live_hits, l_status = futures[plat].result(timeout=5.0)
+                source_status[plat] = l_status
+                # Prepend live web hits ahead of corpus slices for x/linkedin
+                platform_buckets[plat] = [*live_hits, *platform_buckets[plat]]
+            except Exception:
+                source_status[plat] = "timeout"
+
+    # Deduplicate across all platforms & honor exclude_keys
+    seen_ids: set[str] = set()
+    deduped_by_platform: dict[str, list[dict[str, Any]]] = {}
+    for plat in requested_platforms:
+        bucket: list[dict[str, Any]] = []
+        for cand in platform_buckets.get(plat, []):
+            ckey = str(cand.get("key") or "").strip().lower()
+            if not ckey or ckey in exclude_set:
+                continue
+            id_tokens = _candidate_identity_tokens(cand)
+            if id_tokens & seen_ids:
+                continue
+            seen_ids.update(id_tokens)
+            bucket.append(cand)
+        bucket.sort(key=_hunt_rank_key)
+        deduped_by_platform[plat] = bucket
+
+    # Balanced multi-platform selection when live hits exist, then ranked by fit + reachability
+    active_platforms = [p for p in requested_platforms if deduped_by_platform.get(p)]
+    selected: list[dict[str, Any]] = []
+    if len(active_platforms) <= 1:
+        pool_all = [c for p in active_platforms for c in deduped_by_platform[p]]
+        pool_all.sort(key=_hunt_rank_key)
+        selected = pool_all[: req.limit]
+    else:
+        # Guarantee each active live platform surfaces top matches, then fill remaining by score
+        picked_keys: set[str] = set()
+        per_plat_floor = max(1, min(3, req.limit // len(active_platforms)))
+        for plat in active_platforms:
+            for cand in deduped_by_platform[plat][:per_plat_floor]:
+                if len(selected) >= req.limit:
+                    break
+                selected.append(cand)
+                picked_keys.add(str(cand["key"]))
+        if len(selected) < req.limit:
+            leftovers = [
+                cand
+                for plat in active_platforms
+                for cand in deduped_by_platform[plat]
+                if str(cand["key"]) not in picked_keys
+            ]
+            leftovers.sort(key=_hunt_rank_key)
+            selected.extend(leftovers[: req.limit - len(selected)])
+        selected.sort(key=_hunt_rank_key)
+
+    counts_by_platform: dict[str, int] = {p: 0 for p in requested_platforms}
+    for cand in selected:
+        sp = str(cand.get("source_platform", "corpus"))
+        counts_by_platform[sp] = counts_by_platform.get(sp, 0) + 1
+
+    has_live_requested = req.live_web and bool(query_clean) and any(
+        p in requested_platforms for p in ("github", "reddit", "x", "linkedin")
+    )
+    has_more = bool(corpus_has_more or (has_live_requested and req.page < 50))
+
+    xray_queries = {
+        "x": f"{query_clean} founder OR builder".strip() if query_clean else "AI founder",
+        "linkedin": f"{query_clean} Founder OR CTO".strip() if query_clean else "AI Founder",
+        "reddit": query_clean or "AI agents",
+        "github": query_clean or "ai agents",
+    }
+
+    return {
+        "query": query_clean,
+        "page": req.page,
+        "has_more": has_more,
+        "total_corpus": total_corpus,
+        "counts_by_platform": counts_by_platform,
+        "source_status": source_status,
+        "xray_urls": _build_xray_urls(xray_queries),
+        "candidates": selected,
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
@@ -21,6 +22,10 @@ router = APIRouter(tags=["llm"])
 DEFAULT_OPENAI_BASE = "https://api.openai.com/v1"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_ANTHROPIC_MODEL = "claude-3-5-sonnet-latest"
+DEFAULT_DEEPSEEK_BASE = "https://api.deepseek.com/v1"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+DEFAULT_OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+DEFAULT_OPENROUTER_MODEL = "openai/gpt-4o-mini"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_HF_BASE = "https://router.huggingface.co/v1"
 DEFAULT_HF_MODEL = "meta-llama/Llama-3.1-8B-Instruct"
@@ -213,11 +218,172 @@ def _infer_provider_from_key(api_key: str, base_url: str | None) -> str:
         return "openai_compatible"
     if api_key.startswith("sk-ant-"):
         return "anthropic"
+    if api_key.startswith("sk-or-"):
+        return "openrouter"
     if api_key.startswith("AIza"):
         return "gemini"
     if api_key.startswith("hf_"):
         return "huggingface"
     return "openai"
+
+
+def resolve_llm_from_headers(
+    headers: Mapping[str, str] | None = None,
+    *,
+    provider: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> tuple[str, str, str, str] | None:
+    """Resolve ``(provider, api_key, base_url, model)`` from BYOK headers or server env.
+
+    Supports ``X-OpenAI-API-Key``, ``X-Anthropic-API-Key``, ``X-DeepSeek-API-Key``,
+    ``X-OpenRouter-API-Key``, ``X-Gemini-API-Key``, ``X-LLM-Provider``, ``X-LLM-Model``,
+    and ``X-LLM-Base-URL`` as well as standard server environment variables.
+    """
+    norm_headers: dict[str, str] = (
+        {str(k).lower(): str(v).strip() for k, v in headers.items() if str(v).strip()}
+        if headers
+        else {}
+    )
+
+    req_provider = (provider or norm_headers.get("x-llm-provider", "")).strip().lower()
+    req_model = (model or norm_headers.get("x-llm-model", "")).strip()
+    req_base = (base_url or norm_headers.get("x-llm-base-url", "")).strip().rstrip("/")
+    req_generic_key = (api_key or norm_headers.get("x-llm-api-key", "")).strip()
+
+    hdr_openai = norm_headers.get("x-openai-api-key", "")
+    hdr_anthropic = norm_headers.get("x-anthropic-api-key", "")
+    hdr_deepseek = norm_headers.get("x-deepseek-api-key", "")
+    hdr_openrouter = norm_headers.get("x-openrouter-api-key", "")
+    hdr_gemini = norm_headers.get("x-gemini-api-key", "")
+
+    def _for_provider(prov: str, explicit_key: str = "") -> tuple[str, str, str, str] | None:
+        if prov in {"openai", "openai_compatible"}:
+            key = explicit_key or hdr_openai or req_generic_key or os.environ.get(
+                "OPENAI_API_KEY", ""
+            ).strip()
+            if not key:
+                return None
+            base = (
+                req_base
+                or os.environ.get("OPENAI_BASE_URL", "").strip().rstrip("/")
+                or DEFAULT_OPENAI_BASE
+            )
+            mdl = req_model or os.environ.get("OPENAI_MODEL", "").strip() or DEFAULT_OPENAI_MODEL
+            return prov, key, base, mdl
+
+        if prov == "anthropic":
+            key = explicit_key or hdr_anthropic or req_generic_key or os.environ.get(
+                "ANTHROPIC_API_KEY", ""
+            ).strip()
+            if not key:
+                return None
+            mdl = (
+                req_model
+                or os.environ.get("ANTHROPIC_MODEL", "").strip()
+                or DEFAULT_ANTHROPIC_MODEL
+            )
+            return "anthropic", key, req_base or "https://api.anthropic.com/v1", mdl
+
+        if prov == "deepseek":
+            key = explicit_key or hdr_deepseek or req_generic_key or os.environ.get(
+                "DEEPSEEK_API_KEY", ""
+            ).strip()
+            if not key:
+                return None
+            base = (
+                req_base
+                or os.environ.get("DEEPSEEK_BASE_URL", "").strip().rstrip("/")
+                or DEFAULT_DEEPSEEK_BASE
+            )
+            mdl = (
+                req_model
+                or os.environ.get("DEEPSEEK_MODEL", "").strip()
+                or DEFAULT_DEEPSEEK_MODEL
+            )
+            return "deepseek", key, base, mdl
+
+        if prov == "openrouter":
+            key = explicit_key or hdr_openrouter or req_generic_key or os.environ.get(
+                "OPENROUTER_API_KEY", ""
+            ).strip()
+            if not key:
+                return None
+            base = (
+                req_base
+                or os.environ.get("OPENROUTER_BASE_URL", "").strip().rstrip("/")
+                or DEFAULT_OPENROUTER_BASE
+            )
+            mdl = (
+                req_model
+                or os.environ.get("OPENROUTER_MODEL", "").strip()
+                or DEFAULT_OPENROUTER_MODEL
+            )
+            return "openrouter", key, base, mdl
+
+        if prov == "gemini":
+            key = explicit_key or hdr_gemini or req_generic_key or os.environ.get(
+                "GEMINI_API_KEY", ""
+            ).strip()
+            if not key:
+                return None
+            mdl = req_model or os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
+            base = req_base or "https://generativelanguage.googleapis.com/v1beta"
+            return "gemini", key, base, mdl
+
+        if prov in {"huggingface", "hf"}:
+            key = explicit_key or req_generic_key or os.environ.get("HF_TOKEN", "").strip()
+            if not key:
+                return None
+            mdl = req_model or os.environ.get("HF_MODEL", "").strip() or DEFAULT_HF_MODEL
+            return "huggingface", key, req_base or DEFAULT_HF_BASE, mdl
+
+        if prov == "ollama":
+            base = (
+                req_base
+                or os.environ.get("OLLAMA_BASE_URL", "").strip().rstrip("/")
+                or f"{DEFAULT_OLLAMA_BASE}/v1"
+            )
+            mdl = req_model or os.environ.get("OLLAMA_MODEL", "").strip() or "llama3.2"
+            return "ollama", "", base, mdl
+
+        return None
+
+    # 1. Explicit provider requested via header or argument
+    if req_provider:
+        return _for_provider(req_provider)
+
+    # 2. Provider-specific BYOK headers
+    for prov_name, hdr_key in (
+        ("openai", hdr_openai),
+        ("anthropic", hdr_anthropic),
+        ("deepseek", hdr_deepseek),
+        ("openrouter", hdr_openrouter),
+        ("gemini", hdr_gemini),
+    ):
+        if hdr_key:
+            return _for_provider(prov_name, explicit_key=hdr_key)
+
+    # 3. Generic BYOK key
+    if req_generic_key:
+        inferred = _infer_provider_from_key(req_generic_key, req_base or None)
+        return _for_provider(inferred, explicit_key=req_generic_key)
+
+    # 4. Server environment variables (strict priority order)
+    for prov_name, env_var in (
+        ("openai", "OPENAI_API_KEY"),
+        ("openrouter", "OPENROUTER_API_KEY"),
+        ("anthropic", "ANTHROPIC_API_KEY"),
+        ("deepseek", "DEEPSEEK_API_KEY"),
+        ("gemini", "GEMINI_API_KEY"),
+        ("huggingface", "HF_TOKEN"),
+    ):
+        env_key = os.environ.get(env_var, "").strip()
+        if env_key:
+            return _for_provider(prov_name, explicit_key=env_key)
+
+    return None
 
 
 async def _resolve_llm_target(
@@ -520,6 +686,188 @@ async def _call_external_agent_endpoint(
         return reply, returned_model
 
 
+def _build_llm_http_request(
+    *,
+    provider: str,
+    api_key: str,
+    base_url: str,
+    model: str,
+    system_prompt: str,
+    history: list[dict[str, Any]],
+    user_message: str,
+    temperature: float = 0.6,
+    max_tokens: int = 1024,
+) -> tuple[str, dict[str, str], dict[str, str], dict[str, Any]]:
+    """Construct ``(url, headers, params, json_body)`` for any supported LLM provider."""
+    messages: list[dict[str, str]] = []
+    for msg in history:
+        role_raw = str(msg.get("role", "user")).lower()
+        chat_role = "assistant" if role_raw in {"assistant", "twin", "agent"} else "user"
+        messages.append({"role": chat_role, "content": str(msg.get("content", ""))})
+    messages.append({"role": "user", "content": user_message})
+
+    if provider in {"openai", "openai_compatible", "huggingface", "deepseek", "openrouter"}:
+        return (
+            f"{base_url.rstrip('/')}/chat/completions",
+            {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            {},
+            {
+                "model": model,
+                "messages": [{"role": "system", "content": system_prompt}, *messages],
+                "temperature": temperature,
+            },
+        )
+
+    if provider == "anthropic":
+        return (
+            f"{base_url.rstrip('/')}/messages",
+            {
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "Content-Type": "application/json",
+            },
+            {},
+            {
+                "model": model,
+                "max_tokens": max_tokens,
+                "system": system_prompt,
+                "messages": messages,
+            },
+        )
+
+    if provider == "gemini":
+        contents = [
+            {
+                "role": "model" if m["role"] == "assistant" else "user",
+                "parts": [{"text": m["content"]}],
+            }
+            for m in messages
+        ]
+        return (
+            f"{base_url.rstrip('/')}/models/{model}:generateContent",
+            {"Content-Type": "application/json"},
+            {"key": api_key},
+            {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": contents,
+            },
+        )
+
+    if provider == "ollama":
+        clean_base = base_url.rstrip("/")
+        if clean_base.endswith("/v1"):
+            ollama_headers: dict[str, str] = {"Content-Type": "application/json"}
+            if api_key:
+                ollama_headers["Authorization"] = f"Bearer {api_key}"
+            return (
+                f"{clean_base}/chat/completions",
+                ollama_headers,
+                {},
+                {
+                    "model": model,
+                    "messages": [{"role": "system", "content": system_prompt}, *messages],
+                    "temperature": temperature,
+                },
+            )
+        return (
+            f"{clean_base}/api/chat",
+            {"Content-Type": "application/json"},
+            {},
+            {
+                "model": model,
+                "stream": False,
+                "messages": [{"role": "system", "content": system_prompt}, *messages],
+            },
+        )
+
+    raise ValueError(f"Unsupported LLM provider: {provider}")
+
+
+def _parse_llm_http_response(provider: str, data: dict[str, Any]) -> str:
+    """Extract assistant text from a provider JSON response."""
+    if provider in {"openai", "openai_compatible", "huggingface", "deepseek", "openrouter"}:
+        choices = data.get("choices") or []
+        content = str(choices[0]["message"]["content"]).strip()
+        if not content:
+            raise ValueError(f"Empty content returned by {provider} provider")
+        return content
+
+    if provider == "anthropic":
+        blocks = data.get("content") or []
+        texts = [
+            str(b.get("text", ""))
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "text"
+        ]
+        content = "\n".join(t for t in texts if t).strip()
+        if not content:
+            raise ValueError("Empty content returned by Anthropic")
+        return content
+
+    if provider == "gemini":
+        candidates = data.get("candidates") or []
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        content = "\n".join(
+            str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")
+        ).strip()
+        if not content:
+            raise ValueError("Empty content returned by Gemini")
+        return content
+
+    if provider == "ollama":
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices:
+            first = choices[0]
+            if isinstance(first, dict):
+                msg_obj = first.get("message")
+                if isinstance(msg_obj, dict):
+                    content = str(msg_obj.get("content", "")).strip()
+                    if content:
+                        return content
+        content = str(data.get("message", {}).get("content", "")).strip()
+        if not content:
+            raise ValueError("Empty content returned by Ollama")
+        return content
+
+    raise ValueError(f"Unsupported LLM provider: {provider}")
+
+
+def call_live_llm_sync(
+    *,
+    provider: str,
+    api_key: str,
+    base_url: str,
+    model: str,
+    system_prompt: str,
+    history: list[dict[str, Any]],
+    user_message: str,
+    temperature: float = 0.6,
+    max_tokens: int = 1024,
+    timeout: float = 30.0,
+) -> str:
+    """Synchronous LLM completion helper sharing the exact request/response contract."""
+    url, headers, params, body = _build_llm_http_request(
+        provider=provider,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        system_prompt=system_prompt,
+        history=history,
+        user_message=user_message,
+        temperature=temperature,
+        max_tokens=max_tokens,
+    )
+    resp = httpx.post(url, headers=headers, params=params or None, json=body, timeout=timeout)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise ValueError(f"Unexpected non-object response from {provider}")
+    return _parse_llm_http_response(provider, data)
+
+
 async def _call_live_llm(
     *,
     provider: str,
@@ -531,108 +879,22 @@ async def _call_live_llm(
     user_message: str,
 ) -> str:
     """Invoke the configured real LLM or HuggingFace Router endpoint via httpx.AsyncClient."""
-    messages: list[dict[str, str]] = []
-    for msg in history:
-        role_raw = str(msg.get("role", "user")).lower()
-        chat_role = "assistant" if role_raw in {"assistant", "twin", "agent"} else "user"
-        messages.append({"role": chat_role, "content": str(msg.get("content", ""))})
-    messages.append({"role": "user", "content": user_message})
-
+    url, headers, params, body = _build_llm_http_request(
+        provider=provider,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+        system_prompt=system_prompt,
+        history=history,
+        user_message=user_message,
+    )
     async with httpx.AsyncClient(timeout=45.0) as client:
-        if provider in {"openai", "openai_compatible", "huggingface"}:
-            resp = await client.post(
-                f"{base_url}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "messages": [{"role": "system", "content": system_prompt}, *messages],
-                    "temperature": 0.6,
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            choices = data.get("choices") or []
-            content = str(choices[0]["message"]["content"]).strip()
-            if not content:
-                raise ValueError(f"Empty content returned by {provider} provider")
-            return content
-
-        if provider == "anthropic":
-            resp = await client.post(
-                f"{base_url}/messages",
-                headers={
-                    "x-api-key": api_key,
-                    "anthropic-version": "2023-06-01",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": model,
-                    "max_tokens": 1024,
-                    "system": system_prompt,
-                    "messages": messages,
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            blocks = data.get("content") or []
-            texts = [
-                str(b.get("text", ""))
-                for b in blocks
-                if isinstance(b, dict) and b.get("type") == "text"
-            ]
-            content = "\n".join(t for t in texts if t).strip()
-            if not content:
-                raise ValueError("Empty content returned by Anthropic")
-            return content
-
-        if provider == "gemini":
-            contents = [
-                {
-                    "role": "model" if m["role"] == "assistant" else "user",
-                    "parts": [{"text": m["content"]}],
-                }
-                for m in messages
-            ]
-            resp = await client.post(
-                f"{base_url}/models/{model}:generateContent",
-                params={"key": api_key},
-                headers={"Content-Type": "application/json"},
-                json={
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "contents": contents,
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            candidates = data.get("candidates") or []
-            parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
-            content = "\n".join(
-                str(p.get("text", "")) for p in parts if isinstance(p, dict) and p.get("text")
-            ).strip()
-            if not content:
-                raise ValueError("Empty content returned by Gemini")
-            return content
-
-        if provider == "ollama":
-            resp = await client.post(
-                f"{base_url}/api/chat",
-                json={
-                    "model": model,
-                    "stream": False,
-                    "messages": [{"role": "system", "content": system_prompt}, *messages],
-                },
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            content = str(data.get("message", {}).get("content", "")).strip()
-            if not content:
-                raise ValueError("Empty content returned by Ollama")
-            return content
-
-    raise ValueError(f"Unsupported LLM provider: {provider}")
+        resp = await client.post(url, headers=headers, params=params or None, json=body)
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, dict):
+            raise ValueError(f"Unexpected non-object response from {provider}")
+        return _parse_llm_http_response(provider, data)
 
 
 def _persist_turn_messages(
