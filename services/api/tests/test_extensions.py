@@ -4966,6 +4966,342 @@ def test_reception_vault_guardrails_mini_twin_and_revocation(
     assert c2.get("/api/v1/reception/public/rcp_does_not_exist").status_code == 404
 
 
+def test_reception_double_opt_in_boardy_cc_intro_and_privacy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "reception_double_optin.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c1 = TestClient(create_app())
+
+    highlights = [
+        "Shared focus on local-first voice AI infrastructure",
+        "Active Seed deployment in developer tools this quarter",
+        "Direct overlap on design-partner validation benchmarks",
+    ]
+    owner_secret_email = "elena.private@lokachat.example"
+
+    # 1. Create reception link with match_score, shared_highlights, owner_email
+    create_resp = c1.post(
+        "/api/v1/reception/links",
+        json={
+            "account_id": "acct_biseoting",
+            "owner_name": "Elena Vance",
+            "twin_name": "Elena's Twin",
+            "candidate_key": "cand_marcus",
+            "candidate_name": "Marcus Rivera",
+            "candidate_org": "Northstar Ventures",
+            "intent_title": "Seed co-investment fit",
+            "match_score": 92,
+            "shared_highlights": highlights,
+            "owner_email": owner_secret_email,
+            "candidate_email": "",
+        },
+    )
+    assert create_resp.status_code == 200
+    created = create_resp.json()
+    token = created["token"]
+    link = created["link"]
+    assert link["match_score"] == 92
+    assert link["shared_highlights"] == highlights
+    assert link["owner_email"] == owner_secret_email
+    assert link["counterparty_decision"] == "pending"
+    assert link["counterparty_responded_at"] == ""
+    assert link["cc_intro_status"] == ""
+
+    # 2. Before counterparty accepts, public endpoint MUST NOT leak owner_email or CC intro
+    pub_pending = c1.get(f"/api/v1/reception/public/{token}")
+    assert pub_pending.status_code == 200
+    pp = pub_pending.json()
+    assert pp["match_score"] == 92
+    assert pp["shared_highlights"] == highlights
+    assert pp["counterparty_decision"] == "pending"
+    assert pp["counterparty_responded_at"] == ""
+    assert "owner_email" not in pp
+    assert owner_secret_email not in json.dumps(pp)
+    assert pp["cc_intro_subject"] == ""
+    assert pp["cc_intro_body"] == ""
+    assert pp["cc_intro_status"] == ""
+
+    # 3. Counterparty independently accepts via /respond (no provider -> cc_draft_ready)
+    resp_accept = c1.post(
+        f"/api/v1/reception/public/{token}/respond",
+        json={
+            "decision": "accepted",
+            "guest_email": "marcus@northstar.vc",
+            "note": "Happy to do 20 minutes Thursday morning.",
+        },
+    )
+    assert resp_accept.status_code == 200
+    ra = resp_accept.json()
+    assert ra["ok"] is True
+    assert ra["counterparty_decision"] == "accepted"
+    assert ra["counterparty_responded_at"] != ""
+    assert ra["candidate_email"] == "marcus@northstar.vc"
+    assert ra["owner_email"] == owner_secret_email
+    assert ra["cc_intro_subject"] == "Intro: Elena Vance <> Marcus Rivera"
+    assert "Hi Elena Vance and Marcus Rivera," in ra["cc_intro_body"]
+    assert "Seed co-investment fit" in ra["cc_intro_body"]
+    assert "Shared focus on local-first voice AI infrastructure" in ra["cc_intro_body"]
+    assert "I'll step back and let you two take it from here!" in ra["cc_intro_body"]
+    assert "— LokaChat" in ra["cc_intro_body"]
+    assert ra["cc_intro_status"] == "cc_draft_ready"
+
+    # 4. Public endpoint after mutual opt-in now returns unlocked CC intro
+    pub_accepted = c1.get(f"/api/v1/reception/public/{token}")
+    assert pub_accepted.status_code == 200
+    pa = pub_accepted.json()
+    assert pa["counterparty_decision"] == "accepted"
+    assert pa["counterparty_responded_at"] == ra["counterparty_responded_at"]
+    assert pa["cc_intro_subject"] == "Intro: Elena Vance <> Marcus Rivera"
+    assert pa["cc_intro_body"] == ra["cc_intro_body"]
+    assert pa["cc_intro_status"] == "cc_draft_ready"
+
+    # 5. Owner reloads/polls GET /api/v1/reception/links across a fresh app instance
+    c2 = TestClient(create_app())
+    owner_list = c2.get("/api/v1/reception/links", params={"account_id": "acct_biseoting"})
+    assert owner_list.status_code == 200
+    ol = owner_list.json()
+    assert ol["total_count"] == 1
+    item = ol["links"][0]
+    assert item["token"] == token
+    assert item["match_score"] == 92
+    assert item["shared_highlights"] == highlights
+    assert item["candidate_email"] == "marcus@northstar.vc"
+    assert item["counterparty_decision"] == "accepted"
+    assert item["counterparty_responded_at"] == ra["counterparty_responded_at"]
+    assert item["cc_intro_subject"] == "Intro: Elena Vance <> Marcus Rivera"
+    assert item["cc_intro_body"] == ra["cc_intro_body"]
+    assert item["cc_intro_status"] == "cc_draft_ready"
+
+    # 6. Declined path: quietly records declined, generates NO CC email, never leaks owner_email
+    dec_link_resp = c2.post(
+        "/api/v1/reception/links",
+        json={
+            "account_id": "acct_biseoting",
+            "owner_name": "Elena Vance",
+            "candidate_name": "Devon Brooks",
+            "intent_title": "Advisory intro",
+            "match_score": 74,
+            "shared_highlights": ["Shared interest in agent evals"],
+            "owner_email": owner_secret_email,
+        },
+    )
+    assert dec_link_resp.status_code == 200
+    dec_token = dec_link_resp.json()["token"]
+
+    resp_decline = c2.post(
+        f"/api/v1/reception/public/{dec_token}/respond",
+        json={"decision": "declined", "note": "Timing is tight this quarter."},
+    )
+    assert resp_decline.status_code == 200
+    rd = resp_decline.json()
+    assert rd["counterparty_decision"] == "declined"
+    assert rd["counterparty_responded_at"] != ""
+    assert rd["cc_intro_subject"] == ""
+    assert rd["cc_intro_body"] == ""
+    assert rd["cc_intro_status"] == ""
+    assert "owner_email" not in rd
+    assert owner_secret_email not in json.dumps(rd)
+
+    pub_declined = c2.get(f"/api/v1/reception/public/{dec_token}")
+    assert pub_declined.status_code == 200
+    pd = pub_declined.json()
+    assert pd["counterparty_decision"] == "declined"
+    assert pd["cc_intro_subject"] == ""
+    assert pd["cc_intro_body"] == ""
+    assert pd["cc_intro_status"] == ""
+    assert "owner_email" not in pd
+    assert owner_secret_email not in json.dumps(pd)
+
+    # 7. Revoked link cannot be responded to (410); unknown token returns 404
+    assert c2.post(f"/api/v1/reception/links/{dec_token}/revoke").status_code == 200
+    assert (
+        c2.post(
+            f"/api/v1/reception/public/{dec_token}/respond",
+            json={"decision": "accepted"},
+        ).status_code
+        == 410
+    )
+    assert (
+        c2.post(
+            "/api/v1/reception/public/rcp_unknown_token/respond",
+            json={"decision": "accepted"},
+        ).status_code
+        == 404
+    )
+
+    # 8. Legacy SQLite DB without new reception_links columns migrates idempotently
+    legacy_db = tmp_path / "legacy_reception.db"
+    raw_conn = sqlite3.connect(str(legacy_db))
+    raw_conn.executescript(
+        """
+        CREATE TABLE reception_links (
+            token TEXT PRIMARY KEY,
+            account_id TEXT NOT NULL,
+            owner_name TEXT NOT NULL,
+            twin_name TEXT NOT NULL DEFAULT '',
+            candidate_key TEXT NOT NULL DEFAULT '',
+            candidate_name TEXT NOT NULL DEFAULT '',
+            candidate_org TEXT NOT NULL DEFAULT '',
+            intent_title TEXT NOT NULL DEFAULT '',
+            materials_version INTEGER NOT NULL DEFAULT 1,
+            active INTEGER NOT NULL DEFAULT 1,
+            mini_twin_claimed_json TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO reception_links
+            (token, account_id, owner_name, twin_name, candidate_key,
+             candidate_name, candidate_org, intent_title, materials_version,
+             active, mini_twin_claimed_json, created_at)
+        VALUES
+            ('rcp_legacy_1', 'acct_old', 'Legacy Owner', 'Legacy Twin', 'cand_old',
+             'Legacy Guest', 'OldOrg', 'Legacy Topic', 1, 1, '', '2026-01-01T00:00:00+00:00');
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(legacy_db))
+    c_legacy = TestClient(create_app())
+    legacy_pub = c_legacy.get("/api/v1/reception/public/rcp_legacy_1")
+    assert legacy_pub.status_code == 200
+    lp = legacy_pub.json()
+    assert lp["owner_name"] == "Legacy Owner"
+    assert lp["match_score"] == 0
+    assert lp["shared_highlights"] == []
+    assert lp["counterparty_decision"] == "pending"
+    assert lp["cc_intro_status"] == ""
+
+
+def test_reception_cc_intro_resend_and_smtp_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import smtplib
+
+    import httpx
+
+    # 1. Resend real dispatch path when RESEND_API_KEY + both emails are present
+    resend_calls: list[dict[str, Any]] = []
+
+    class FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+    def fake_post(
+        url: str,
+        *,
+        headers: dict[str, str],
+        json: dict[str, Any],
+        timeout: float,
+    ) -> FakeResp:
+        resend_calls.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+        return FakeResp()
+
+    monkeypatch.setenv("RESEND_API_KEY", "re_test_key_123")
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    c = TestClient(create_app())
+    link_r = c.post(
+        "/api/v1/reception/links",
+        json={
+            "account_id": "acct_send",
+            "owner_name": "Elena Vance",
+            "candidate_name": "Marcus Rivera",
+            "intent_title": "AI Infra Seed Round",
+            "owner_email": "elena@loka.chat",
+            "candidate_email": "marcus@northstar.vc",
+            "shared_highlights": ["Local-first agent infra"],
+        },
+    )
+    assert link_r.status_code == 200
+    tok_resend = link_r.json()["token"]
+
+    r_ok = c.post(
+        f"/api/v1/reception/public/{tok_resend}/respond",
+        json={"decision": "accepted"},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.json()["cc_intro_status"] == "sent_via_resend"
+    assert len(resend_calls) == 1
+    assert resend_calls[0]["json"]["to"] == ["elena@loka.chat"]
+    assert resend_calls[0]["json"]["cc"] == ["marcus@northstar.vc"]
+    assert resend_calls[0]["json"]["subject"] == "Intro: Elena Vance <> Marcus Rivera"
+
+    # Missing owner_email with RESEND_API_KEY still honestly falls back to cc_draft_ready
+    link_no_owner = c.post(
+        "/api/v1/reception/links",
+        json={
+            "account_id": "acct_send",
+            "owner_name": "Elena Vance",
+            "candidate_name": "Samira Patel",
+            "owner_email": "",
+            "candidate_email": "samira@fund.vc",
+        },
+    )
+    tok_no_owner = link_no_owner.json()["token"]
+    r_draft = c.post(
+        f"/api/v1/reception/public/{tok_no_owner}/respond",
+        json={"decision": "accepted"},
+    )
+    assert r_draft.status_code == 200
+    assert r_draft.json()["cc_intro_status"] == "cc_draft_ready"
+    assert len(resend_calls) == 1
+
+    # 2. SMTP dispatch path when RESEND_API_KEY is absent and SMTP env vars are set
+    monkeypatch.delenv("RESEND_API_KEY", raising=False)
+    smtp_sent: list[Any] = []
+
+    class FakeSMTP:
+        def __init__(self, host: str, port: int, timeout: int = 8) -> None:
+            self.host = host
+            self.port = port
+
+        def __enter__(self) -> FakeSMTP:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def starttls(self) -> None:
+            return None
+
+        def login(self, user: str, password: str) -> None:
+            return None
+
+        def send_message(self, msg: Any) -> None:
+            smtp_sent.append(msg)
+
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.test")
+    monkeypatch.setenv("SMTP_USER", "bot@example.test")
+    monkeypatch.setenv("SMTP_PASS", "secret")
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+
+    link_smtp = c.post(
+        "/api/v1/reception/links",
+        json={
+            "account_id": "acct_send",
+            "owner_name": "Elena Vance",
+            "candidate_name": "Liam Park",
+            "owner_email": "elena@loka.chat",
+        },
+    )
+    tok_smtp = link_smtp.json()["token"]
+    r_smtp = c.post(
+        f"/api/v1/reception/public/{tok_smtp}/respond",
+        json={"decision": "accepted", "guest_email": "liam@vertex.vc"},
+    )
+    assert r_smtp.status_code == 200
+    assert r_smtp.json()["cc_intro_status"] == "sent_via_smtp"
+    assert len(smtp_sent) == 1
+    assert smtp_sent[0]["To"] == "elena@loka.chat"
+    assert smtp_sent[0]["Cc"] == "liam@vertex.vc"
+    assert smtp_sent[0]["Subject"] == "Intro: Elena Vance <> Liam Park"
+
+
+
 
 
 

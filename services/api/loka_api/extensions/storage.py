@@ -372,6 +372,15 @@ class ExtensionStore:
                 materials_version INTEGER NOT NULL DEFAULT 1,
                 active INTEGER NOT NULL DEFAULT 1,
                 mini_twin_claimed_json TEXT NOT NULL DEFAULT '',
+                match_score INTEGER NOT NULL DEFAULT 0,
+                shared_highlights_json TEXT NOT NULL DEFAULT '[]',
+                owner_email TEXT NOT NULL DEFAULT '',
+                candidate_email TEXT NOT NULL DEFAULT '',
+                counterparty_decision TEXT NOT NULL DEFAULT 'pending',
+                counterparty_responded_at TEXT NOT NULL DEFAULT '',
+                cc_intro_subject TEXT NOT NULL DEFAULT '',
+                cc_intro_body TEXT NOT NULL DEFAULT '',
+                cc_intro_status TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_reception_links_account
@@ -436,6 +445,24 @@ class ExtensionStore:
         ):
             if col_name not in prechat_cols:
                 conn.execute(f"ALTER TABLE prechat_sessions ADD COLUMN {col_name} {col_def}")
+
+        reception_cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(reception_links)").fetchall()
+        }
+        for col_name, col_def in (
+            ("match_score", "INTEGER NOT NULL DEFAULT 0"),
+            ("shared_highlights_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("owner_email", "TEXT NOT NULL DEFAULT ''"),
+            ("candidate_email", "TEXT NOT NULL DEFAULT ''"),
+            ("counterparty_decision", "TEXT NOT NULL DEFAULT 'pending'"),
+            ("counterparty_responded_at", "TEXT NOT NULL DEFAULT ''"),
+            ("cc_intro_subject", "TEXT NOT NULL DEFAULT ''"),
+            ("cc_intro_body", "TEXT NOT NULL DEFAULT ''"),
+            ("cc_intro_status", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col_name not in reception_cols:
+                conn.execute(f"ALTER TABLE reception_links ADD COLUMN {col_name} {col_def}")
         conn.commit()
 
     def close(self) -> None:
@@ -2406,6 +2433,26 @@ class ExtensionStore:
                     mini_twin = parsed
             except ValueError:
                 mini_twin = None
+
+        keys = set(row.keys())
+        raw_highlights = (
+            str(row["shared_highlights_json"] or "[]")
+            if "shared_highlights_json" in keys
+            else "[]"
+        )
+        shared_highlights: list[str] = []
+        if raw_highlights.strip():
+            try:
+                parsed_hl = json.loads(raw_highlights)
+                if isinstance(parsed_hl, list):
+                    shared_highlights = [
+                        str(item).strip()
+                        for item in parsed_hl
+                        if isinstance(item, str) and item.strip()
+                    ]
+            except ValueError:
+                shared_highlights = []
+
         return {
             "token": str(row["token"]),
             "account_id": str(row["account_id"]),
@@ -2419,20 +2466,57 @@ class ExtensionStore:
             "active": bool(row["active"]),
             "mini_twin_claimed_json": raw_mini,
             "mini_twin_claimed": mini_twin,
+            "match_score": int(row["match_score"] or 0) if "match_score" in keys else 0,
+            "shared_highlights_json": raw_highlights,
+            "shared_highlights": shared_highlights,
+            "owner_email": str(row["owner_email"] or "") if "owner_email" in keys else "",
+            "candidate_email": (
+                str(row["candidate_email"] or "") if "candidate_email" in keys else ""
+            ),
+            "counterparty_decision": (
+                str(row["counterparty_decision"] or "pending")
+                if "counterparty_decision" in keys
+                else "pending"
+            ),
+            "counterparty_responded_at": (
+                str(row["counterparty_responded_at"] or "")
+                if "counterparty_responded_at" in keys
+                else ""
+            ),
+            "cc_intro_subject": (
+                str(row["cc_intro_subject"] or "") if "cc_intro_subject" in keys else ""
+            ),
+            "cc_intro_body": str(row["cc_intro_body"] or "") if "cc_intro_body" in keys else "",
+            "cc_intro_status": (
+                str(row["cc_intro_status"] or "") if "cc_intro_status" in keys else ""
+            ),
             "created_at": str(row["created_at"]),
         }
 
     def create_reception_link(self, record: dict[str, Any]) -> dict[str, Any]:
         token = str(record["token"])
         created_at = str(record.get("created_at") or utc_now_iso())
+        if "shared_highlights_json" in record and isinstance(record["shared_highlights_json"], str):
+            shared_highlights_json = record["shared_highlights_json"]
+        else:
+            raw_hl = record.get("shared_highlights")
+            hl_list = (
+                [str(item).strip() for item in raw_hl if isinstance(item, str) and item.strip()]
+                if isinstance(raw_hl, list)
+                else []
+            )
+            shared_highlights_json = json.dumps(hl_list, ensure_ascii=False)
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO reception_links
                     (token, account_id, owner_name, twin_name, candidate_key,
                      candidate_name, candidate_org, intent_title, materials_version,
-                     active, mini_twin_claimed_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     active, mini_twin_claimed_json, match_score, shared_highlights_json,
+                     owner_email, candidate_email, counterparty_decision,
+                     counterparty_responded_at, cc_intro_subject, cc_intro_body,
+                     cc_intro_status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     token,
@@ -2446,6 +2530,15 @@ class ExtensionStore:
                     int(record.get("materials_version", 1)),
                     1 if record.get("active", True) else 0,
                     str(record.get("mini_twin_claimed_json", "")),
+                    int(record.get("match_score", 0) or 0),
+                    shared_highlights_json,
+                    str(record.get("owner_email", "")),
+                    str(record.get("candidate_email", "")),
+                    str(record.get("counterparty_decision", "pending") or "pending"),
+                    str(record.get("counterparty_responded_at", "")),
+                    str(record.get("cc_intro_subject", "")),
+                    str(record.get("cc_intro_body", "")),
+                    str(record.get("cc_intro_status", "")),
                     created_at,
                 ),
             )
@@ -2530,6 +2623,58 @@ class ExtensionStore:
             self._conn.execute(
                 "UPDATE reception_links SET mini_twin_claimed_json = ? WHERE token = ?",
                 (serialized, token),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM reception_links WHERE token = ?",
+                (token,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_reception_link(row)
+
+    def update_reception_response(
+        self,
+        token: str,
+        *,
+        counterparty_decision: str,
+        counterparty_responded_at: str,
+        candidate_email: str | None = None,
+        cc_intro_subject: str = "",
+        cc_intro_body: str = "",
+        cc_intro_status: str = "",
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT candidate_email FROM reception_links WHERE token = ?",
+                (token,),
+            ).fetchone()
+            if existing is None:
+                return None
+            resolved_candidate_email = (
+                candidate_email.strip()
+                if candidate_email is not None and candidate_email.strip()
+                else str(existing["candidate_email"] or "")
+            )
+            self._conn.execute(
+                """
+                UPDATE reception_links
+                SET counterparty_decision = ?,
+                    counterparty_responded_at = ?,
+                    candidate_email = ?,
+                    cc_intro_subject = ?,
+                    cc_intro_body = ?,
+                    cc_intro_status = ?
+                WHERE token = ?
+                """,
+                (
+                    counterparty_decision,
+                    counterparty_responded_at,
+                    resolved_candidate_email,
+                    cc_intro_subject,
+                    cc_intro_body,
+                    cc_intro_status,
+                    token,
+                ),
             )
             self._conn.commit()
             row = self._conn.execute(
