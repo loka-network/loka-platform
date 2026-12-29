@@ -289,6 +289,107 @@ class ExtensionStore:
             );
             CREATE INDEX IF NOT EXISTS idx_prechat_sessions_created
                 ON prechat_sessions(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS intent_calibrations (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                intent_id TEXT NOT NULL DEFAULT '',
+                candidate_key TEXT NOT NULL,
+                candidate_name TEXT NOT NULL DEFAULT '',
+                verdict TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_intent_calibrations_account
+                ON intent_calibrations(account_id, intent_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS bet_ledger (
+                bet_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                intent_id TEXT NOT NULL DEFAULT '',
+                intent_title TEXT NOT NULL DEFAULT '',
+                candidate_key TEXT NOT NULL DEFAULT '',
+                candidate_name TEXT NOT NULL DEFAULT '',
+                candidate_org TEXT NOT NULL DEFAULT '',
+                playbook_id TEXT NOT NULL DEFAULT '',
+                playbook_title TEXT NOT NULL DEFAULT '',
+                locked_prob_pct INTEGER NOT NULL,
+                locked_prob_low INTEGER NOT NULL,
+                locked_prob_high INTEGER NOT NULL,
+                outcomes_basis_count INTEGER NOT NULL DEFAULT 0,
+                uncertain_label TEXT NOT NULL DEFAULT '',
+                expected_value_usd INTEGER NOT NULL DEFAULT 0,
+                check_in_date TEXT NOT NULL DEFAULT '',
+                facts_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                clock_type TEXT NOT NULL DEFAULT 'fast',
+                outcome_stage TEXT NOT NULL DEFAULT '',
+                outcome_reason TEXT NOT NULL DEFAULT '',
+                actor_type TEXT NOT NULL DEFAULT '',
+                auditor_name TEXT NOT NULL DEFAULT '',
+                outcome_note TEXT NOT NULL DEFAULT '',
+                locked_at TEXT NOT NULL,
+                settled_at TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_bet_ledger_account
+                ON bet_ledger(account_id, locked_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_bet_ledger_candidate
+                ON bet_ledger(account_id, candidate_key);
+
+            CREATE TRIGGER IF NOT EXISTS trg_bet_ledger_immutable
+            BEFORE UPDATE ON bet_ledger
+            WHEN NEW.locked_prob_pct IS NOT OLD.locked_prob_pct
+              OR NEW.locked_prob_low IS NOT OLD.locked_prob_low
+              OR NEW.locked_prob_high IS NOT OLD.locked_prob_high
+              OR NEW.facts_snapshot_json IS NOT OLD.facts_snapshot_json
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'bet_ledger locked probabilities and facts snapshot are immutable'
+                );
+            END;
+
+            CREATE TABLE IF NOT EXISTS approved_materials (
+                material_id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                version INTEGER NOT NULL DEFAULT 1,
+                topic TEXT NOT NULL,
+                approved_answer TEXT NOT NULL,
+                source_ref TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_approved_materials_account
+                ON approved_materials(account_id, version DESC);
+
+            CREATE TABLE IF NOT EXISTS reception_links (
+                token TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                owner_name TEXT NOT NULL,
+                twin_name TEXT NOT NULL DEFAULT '',
+                candidate_key TEXT NOT NULL DEFAULT '',
+                candidate_name TEXT NOT NULL DEFAULT '',
+                candidate_org TEXT NOT NULL DEFAULT '',
+                intent_title TEXT NOT NULL DEFAULT '',
+                materials_version INTEGER NOT NULL DEFAULT 1,
+                active INTEGER NOT NULL DEFAULT 1,
+                mini_twin_claimed_json TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_reception_links_account
+                ON reception_links(account_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS reception_messages (
+                msg_id TEXT PRIMARY KEY,
+                token TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                content TEXT NOT NULL,
+                cited_material_id TEXT NOT NULL DEFAULT '',
+                cited_source_ref TEXT NOT NULL DEFAULT '',
+                escalated_to_owner INTEGER NOT NULL DEFAULT 0,
+                owner_reply TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_reception_messages_token
+                ON reception_messages(token, created_at ASC);
             """
         )
 
@@ -1853,3 +1954,651 @@ class ExtensionStore:
             if row is None:
                 return None
             return self._row_to_prechat_session(row)
+
+    # ------------------------------------------------------------------
+    # Intent Calibration Trials
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_intent_calibration(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "account_id": str(row["account_id"]),
+            "intent_id": str(row["intent_id"]),
+            "candidate_key": str(row["candidate_key"]),
+            "candidate_name": str(row["candidate_name"]),
+            "verdict": str(row["verdict"]),
+            "reason": str(row["reason"]),
+            "created_at": str(row["created_at"]),
+        }
+
+    def save_intent_calibrations(
+        self,
+        *,
+        account_id: str,
+        intent_id: str,
+        records: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Persist calibration verdicts for an account + intent (upsert per candidate_key)."""
+        saved: list[dict[str, Any]] = []
+        now_iso = utc_now_iso()
+        with self._lock:
+            for item in records:
+                cal_id = str(item["id"])
+                cand_key = str(item["candidate_key"])
+                cand_name = str(item.get("candidate_name", ""))
+                verdict = str(item["verdict"])
+                reason = str(item.get("reason", ""))
+                created_at = str(item.get("created_at") or now_iso)
+                self._conn.execute(
+                    """
+                    DELETE FROM intent_calibrations
+                    WHERE account_id = ? AND intent_id = ? AND candidate_key = ?
+                    """,
+                    (account_id, intent_id, cand_key),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO intent_calibrations
+                        (id, account_id, intent_id, candidate_key, candidate_name,
+                         verdict, reason, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cal_id,
+                        account_id,
+                        intent_id,
+                        cand_key,
+                        cand_name,
+                        verdict,
+                        reason,
+                        created_at,
+                    ),
+                )
+                saved.append(
+                    {
+                        "id": cal_id,
+                        "account_id": account_id,
+                        "intent_id": intent_id,
+                        "candidate_key": cand_key,
+                        "candidate_name": cand_name,
+                        "verdict": verdict,
+                        "reason": reason,
+                        "created_at": created_at,
+                    }
+                )
+            self._conn.commit()
+        return saved
+
+    def list_intent_calibrations(
+        self,
+        *,
+        account_id: str,
+        intent_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(limit, 500))
+        with self._lock:
+            if intent_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM intent_calibrations
+                    WHERE account_id = ? AND intent_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (account_id, intent_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM intent_calibrations
+                    WHERE account_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (account_id, safe_limit),
+                ).fetchall()
+        return [self._row_to_intent_calibration(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Immutable Bet Ledger (locked forecasts + facts snapshot cannot mutate)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_bet(row: sqlite3.Row) -> dict[str, Any]:
+        raw_facts = str(row["facts_snapshot_json"] or "{}")
+        try:
+            parsed_facts: Any = json.loads(raw_facts)
+        except ValueError:
+            parsed_facts = {}
+        return {
+            "bet_id": str(row["bet_id"]),
+            "account_id": str(row["account_id"]),
+            "intent_id": str(row["intent_id"]),
+            "intent_title": str(row["intent_title"]),
+            "candidate_key": str(row["candidate_key"]),
+            "candidate_name": str(row["candidate_name"]),
+            "candidate_org": str(row["candidate_org"]),
+            "playbook_id": str(row["playbook_id"]),
+            "playbook_title": str(row["playbook_title"]),
+            "locked_prob_pct": int(row["locked_prob_pct"]),
+            "locked_prob_low": int(row["locked_prob_low"]),
+            "locked_prob_high": int(row["locked_prob_high"]),
+            "outcomes_basis_count": int(row["outcomes_basis_count"]),
+            "uncertain_label": str(row["uncertain_label"]),
+            "expected_value_usd": int(row["expected_value_usd"]),
+            "check_in_date": str(row["check_in_date"]),
+            "facts_snapshot_json": raw_facts,
+            "facts_snapshot": parsed_facts,
+            "clock_type": str(row["clock_type"]),
+            "outcome_stage": str(row["outcome_stage"]),
+            "outcome_reason": str(row["outcome_reason"]),
+            "actor_type": str(row["actor_type"]),
+            "auditor_name": str(row["auditor_name"]),
+            "outcome_note": str(row["outcome_note"]),
+            "locked_at": str(row["locked_at"]),
+            "settled_at": str(row["settled_at"]),
+        }
+
+    def create_bet(self, record: dict[str, Any]) -> dict[str, Any]:
+        """Immutably insert a new locked bet into ``bet_ledger`` (never overwrites)."""
+        bet_id = str(record["bet_id"])
+        locked_at = str(record.get("locked_at") or utc_now_iso())
+        facts_json = record.get("facts_snapshot_json")
+        if not isinstance(facts_json, str):
+            facts_json = json.dumps(
+                record.get("facts_snapshot", {}),
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO bet_ledger
+                    (bet_id, account_id, intent_id, intent_title, candidate_key,
+                     candidate_name, candidate_org, playbook_id, playbook_title,
+                     locked_prob_pct, locked_prob_low, locked_prob_high,
+                     outcomes_basis_count, uncertain_label, expected_value_usd,
+                     check_in_date, facts_snapshot_json, clock_type,
+                     outcome_stage, outcome_reason, actor_type, auditor_name,
+                     outcome_note, locked_at, settled_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    bet_id,
+                    str(record.get("account_id", "me")),
+                    str(record.get("intent_id", "")),
+                    str(record.get("intent_title", "")),
+                    str(record.get("candidate_key", "")),
+                    str(record.get("candidate_name", "")),
+                    str(record.get("candidate_org", "")),
+                    str(record.get("playbook_id", "")),
+                    str(record.get("playbook_title", "")),
+                    int(record["locked_prob_pct"]),
+                    int(record["locked_prob_low"]),
+                    int(record["locked_prob_high"]),
+                    int(record.get("outcomes_basis_count", 0)),
+                    str(record.get("uncertain_label", "")),
+                    int(record.get("expected_value_usd", 0)),
+                    str(record.get("check_in_date", "")),
+                    facts_json,
+                    str(record.get("clock_type", "fast")),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    locked_at,
+                    "",
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM bet_ledger WHERE bet_id = ?",
+                (bet_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_bet(row)
+
+    def get_bet(self, bet_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM bet_ledger WHERE bet_id = ?",
+                (bet_id,),
+            ).fetchone()
+            return self._row_to_bet(row) if row is not None else None
+
+    def list_bets(
+        self,
+        *,
+        account_id: str | None = None,
+        intent_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(limit, 500))
+        with self._lock:
+            if account_id is not None and intent_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM bet_ledger
+                    WHERE account_id = ? AND intent_id = ?
+                    ORDER BY locked_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (account_id, intent_id, safe_limit),
+                ).fetchall()
+            elif account_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM bet_ledger
+                    WHERE account_id = ?
+                    ORDER BY locked_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (account_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM bet_ledger
+                    ORDER BY locked_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [self._row_to_bet(r) for r in rows]
+
+    def count_settled_bets(
+        self,
+        *,
+        account_id: str,
+        playbook_id: str | None = None,
+    ) -> int:
+        with self._lock:
+            if playbook_id is not None:
+                row = self._conn.execute(
+                    """
+                    SELECT COUNT(*) FROM bet_ledger
+                    WHERE account_id = ? AND playbook_id = ? AND outcome_stage != ''
+                    """,
+                    (account_id, playbook_id),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT COUNT(*) FROM bet_ledger
+                    WHERE account_id = ? AND outcome_stage != ''
+                    """,
+                    (account_id,),
+                ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def has_candidate_bet(self, *, account_id: str, candidate_key: str) -> bool:
+        clean_key = candidate_key.strip()
+        if not clean_key:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM bet_ledger
+                WHERE account_id = ? AND candidate_key = ?
+                LIMIT 1
+                """,
+                (account_id, clean_key),
+            ).fetchone()
+            return row is not None
+
+    def settle_bet_outcome(
+        self,
+        bet_id: str,
+        *,
+        outcome_stage: str,
+        outcome_reason: str,
+        actor_type: str,
+        auditor_name: str = "",
+        outcome_note: str = "",
+        settled_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Record a real outcome without ever mutating locked forecast or facts columns."""
+        ts = settled_at or utc_now_iso()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT bet_id FROM bet_ledger WHERE bet_id = ?",
+                (bet_id,),
+            ).fetchone()
+            if existing is None:
+                return None
+            self._conn.execute(
+                """
+                UPDATE bet_ledger
+                SET outcome_stage = ?,
+                    outcome_reason = ?,
+                    actor_type = ?,
+                    auditor_name = ?,
+                    outcome_note = ?,
+                    settled_at = ?
+                WHERE bet_id = ?
+                """,
+                (
+                    outcome_stage,
+                    outcome_reason,
+                    actor_type,
+                    auditor_name,
+                    outcome_note,
+                    ts,
+                    bet_id,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM bet_ledger WHERE bet_id = ?",
+                (bet_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_bet(row)
+
+    # ------------------------------------------------------------------
+    # Approved Materials Vault (Versioned per Account)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_approved_material(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "material_id": str(row["material_id"]),
+            "account_id": str(row["account_id"]),
+            "version": int(row["version"]),
+            "topic": str(row["topic"]),
+            "approved_answer": str(row["approved_answer"]),
+            "source_ref": str(row["source_ref"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def get_approved_materials_version(self, account_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM approved_materials WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            return int(row[0]) if row is not None else 0
+
+    def list_approved_materials(self, account_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM approved_materials
+                WHERE account_id = ?
+                ORDER BY rowid ASC
+                """,
+                (account_id,),
+            ).fetchall()
+        return [self._row_to_approved_material(r) for r in rows]
+
+    def upsert_approved_materials(
+        self,
+        account_id: str,
+        items: list[dict[str, Any]],
+        *,
+        replace_all: bool = False,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Upsert approved vault items and auto-increment the account's materials version."""
+        now_iso = utc_now_iso()
+        with self._lock:
+            cur_row = self._conn.execute(
+                "SELECT COALESCE(MAX(version), 0) FROM approved_materials WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            next_version = (int(cur_row[0]) if cur_row is not None else 0) + 1
+
+            if replace_all:
+                self._conn.execute(
+                    "DELETE FROM approved_materials WHERE account_id = ?",
+                    (account_id,),
+                )
+
+            for item in items:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO approved_materials
+                        (material_id, account_id, version, topic, approved_answer,
+                         source_ref, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(item["material_id"]),
+                        account_id,
+                        next_version,
+                        str(item["topic"]),
+                        str(item["approved_answer"]),
+                        str(item.get("source_ref", "")),
+                        now_iso,
+                    ),
+                )
+
+            # Synchronize version across all active items for this account
+            self._conn.execute(
+                "UPDATE approved_materials SET version = ? WHERE account_id = ?",
+                (next_version, account_id),
+            )
+            self._conn.commit()
+            rows = self._conn.execute(
+                """
+                SELECT * FROM approved_materials
+                WHERE account_id = ?
+                ORDER BY rowid ASC
+                """,
+                (account_id,),
+            ).fetchall()
+        return next_version, [self._row_to_approved_material(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Invite-Only Reception Links & Messages
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_reception_link(row: sqlite3.Row) -> dict[str, Any]:
+        raw_mini = str(row["mini_twin_claimed_json"] or "").strip()
+        mini_twin: dict[str, Any] | None = None
+        if raw_mini:
+            try:
+                parsed = json.loads(raw_mini)
+                if isinstance(parsed, dict):
+                    mini_twin = parsed
+            except ValueError:
+                mini_twin = None
+        return {
+            "token": str(row["token"]),
+            "account_id": str(row["account_id"]),
+            "owner_name": str(row["owner_name"]),
+            "twin_name": str(row["twin_name"]),
+            "candidate_key": str(row["candidate_key"]),
+            "candidate_name": str(row["candidate_name"]),
+            "candidate_org": str(row["candidate_org"]),
+            "intent_title": str(row["intent_title"]),
+            "materials_version": int(row["materials_version"]),
+            "active": bool(row["active"]),
+            "mini_twin_claimed_json": raw_mini,
+            "mini_twin_claimed": mini_twin,
+            "created_at": str(row["created_at"]),
+        }
+
+    def create_reception_link(self, record: dict[str, Any]) -> dict[str, Any]:
+        token = str(record["token"])
+        created_at = str(record.get("created_at") or utc_now_iso())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO reception_links
+                    (token, account_id, owner_name, twin_name, candidate_key,
+                     candidate_name, candidate_org, intent_title, materials_version,
+                     active, mini_twin_claimed_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    token,
+                    str(record.get("account_id", "me")),
+                    str(record["owner_name"]),
+                    str(record.get("twin_name", "AI Twin")),
+                    str(record.get("candidate_key", "")),
+                    str(record.get("candidate_name", "")),
+                    str(record.get("candidate_org", "")),
+                    str(record.get("intent_title", "")),
+                    int(record.get("materials_version", 1)),
+                    1 if record.get("active", True) else 0,
+                    str(record.get("mini_twin_claimed_json", "")),
+                    created_at,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM reception_links WHERE token = ?",
+                (token,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_reception_link(row)
+
+    def get_reception_link(self, token: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reception_links WHERE token = ?",
+                (token,),
+            ).fetchone()
+            return self._row_to_reception_link(row) if row is not None else None
+
+    def list_reception_links(
+        self,
+        *,
+        account_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(limit, 500))
+        with self._lock:
+            if account_id is not None:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM reception_links
+                    WHERE account_id = ?
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (account_id, safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM reception_links
+                    ORDER BY created_at DESC, rowid DESC
+                    LIMIT ?
+                    """,
+                    (safe_limit,),
+                ).fetchall()
+        return [self._row_to_reception_link(r) for r in rows]
+
+    def revoke_reception_link(self, token: str) -> dict[str, Any] | None:
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT token FROM reception_links WHERE token = ?",
+                (token,),
+            ).fetchone()
+            if existing is None:
+                return None
+            self._conn.execute(
+                "UPDATE reception_links SET active = 0 WHERE token = ?",
+                (token,),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM reception_links WHERE token = ?",
+                (token,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_reception_link(row)
+
+    def save_reception_mini_twin(
+        self,
+        token: str,
+        mini_twin: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        serialized = json.dumps(mini_twin, ensure_ascii=False)
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT token FROM reception_links WHERE token = ?",
+                (token,),
+            ).fetchone()
+            if existing is None:
+                return None
+            self._conn.execute(
+                "UPDATE reception_links SET mini_twin_claimed_json = ? WHERE token = ?",
+                (serialized, token),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM reception_links WHERE token = ?",
+                (token,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_reception_link(row)
+
+    @staticmethod
+    def _row_to_reception_message(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "msg_id": str(row["msg_id"]),
+            "token": str(row["token"]),
+            "sender": str(row["sender"]),
+            "content": str(row["content"]),
+            "cited_material_id": str(row["cited_material_id"]) or None,
+            "cited_source_ref": str(row["cited_source_ref"]) or None,
+            "escalated_to_owner": bool(row["escalated_to_owner"]),
+            "owner_reply": str(row["owner_reply"]),
+            "created_at": str(row["created_at"]),
+        }
+
+    def add_reception_message(self, record: dict[str, Any]) -> dict[str, Any]:
+        msg_id = str(record["msg_id"])
+        created_at = str(record.get("created_at") or utc_now_iso())
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO reception_messages
+                    (msg_id, token, sender, content, cited_material_id,
+                     cited_source_ref, escalated_to_owner, owner_reply, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    msg_id,
+                    str(record["token"]),
+                    str(record["sender"]),
+                    str(record["content"]),
+                    str(record.get("cited_material_id") or ""),
+                    str(record.get("cited_source_ref") or ""),
+                    1 if record.get("escalated_to_owner") else 0,
+                    str(record.get("owner_reply") or ""),
+                    created_at,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM reception_messages WHERE msg_id = ?",
+                (msg_id,),
+            ).fetchone()
+            assert row is not None
+            return self._row_to_reception_message(row)
+
+    def list_reception_messages(
+        self,
+        token: str,
+        *,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(limit, 500))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM reception_messages
+                WHERE token = ?
+                ORDER BY created_at ASC, rowid ASC
+                LIMIT ?
+                """,
+                (token, safe_limit),
+            ).fetchall()
+        return [self._row_to_reception_message(r) for r in rows]

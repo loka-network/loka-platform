@@ -4324,6 +4324,649 @@ def test_auth_sms_otp_send_verify_twilio_strict_and_replay_protection(
     assert "[LokaChat]" in twilio_calls[0]["data"]["Body"]
 
 
+# ---------------------------------------------------------------------------
+# 16. Intent Card Axiom Interventions & 5-Person Calibration Trial
+# ---------------------------------------------------------------------------
+
+
+def test_intent_interventions_seven_categories_far_direction_and_filtering(
+    client: TestClient,
+) -> None:
+    expected_categories = {
+        "change_person",
+        "change_order",
+        "change_terms",
+        "change_story",
+        "change_goal",
+        "change_timing",
+        "give_first",
+    }
+
+    resp = client.post(
+        "/api/v1/intent/interventions",
+        json={
+            "account_id": "acct_akasha",
+            "intent_id": "int_seed_round",
+            "intent_title": "Find 3 AI infrastructure design partners",
+            "target_persona": "VP of Engineering at Series B AI startups",
+            "what_i_offer": "Deterministic agent evaluation pipeline",
+            "terms": "Annual $60k enterprise contract",
+            "timeline": "Next 45 days",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    items = body["interventions"]
+    assert len(items) == 7
+    assert {it["category"] for it in items} == expected_categories
+
+    required_keys = {
+        "id",
+        "category",
+        "where_to_move",
+        "what_changes",
+        "cost",
+        "wrong_if",
+        "target_field",
+        "suggested_patch",
+        "evidence_basis",
+        "is_far_direction",
+    }
+    for it in items:
+        assert required_keys.issubset(it.keys())
+        for field in ("where_to_move", "what_changes", "cost", "wrong_if", "evidence_basis"):
+            assert isinstance(it[field], str) and len(it[field].strip()) > 10
+        assert isinstance(it["suggested_patch"], dict) and "value" in it["suggested_patch"]
+
+    # Anti-echo-chamber rule: every contiguous 5-item slice has >= 1 far_direction
+    for start in range(len(items) - 4):
+        assert any(it["is_far_direction"] for it in items[start : start + 5])
+
+    # Filtering seen_ids and deprioritizing rejected_categories
+    seen = [items[0]["id"], items[1]["id"]]
+    resp2 = client.post(
+        "/api/v1/intent/interventions",
+        json={
+            "account_id": "acct_akasha",
+            "intent_id": "int_seed_round",
+            "intent_title": "Find 3 AI infrastructure design partners",
+            "seen_ids": seen,
+            "rejected_categories": ["change_terms", "change_story"],
+        },
+    )
+    assert resp2.status_code == 200
+    b2 = resp2.json()
+    items2 = b2["interventions"]
+    assert len(items2) == 5
+    assert b2["filtered_seen_count"] == 2
+    assert all(it["id"] not in seen for it in items2)
+    # Deprioritized categories must appear after non-deprioritized ones
+    deprioritized_flags = [it["deprioritized"] for it in items2]
+    assert deprioritized_flags == sorted(deprioritized_flags)
+    assert items2[-1]["category"] in {"change_terms", "change_story"}
+    assert items2[-2]["category"] in {"change_terms", "change_story"}
+    # Still enforces >= 1 far_direction in the 5 returned items
+    assert any(it["is_far_direction"] for it in items2)
+
+
+def test_intent_calibration_pass_vs_fail_and_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "calibration.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c1 = TestClient(create_app())
+
+    # 4/5 accepted -> understand_score = (0.8 - 0.5) / 0.5 = 0.6, passed = True
+    pass_resp = c1.post(
+        "/api/v1/intent/calibration",
+        json={
+            "account_id": "acct_cal",
+            "intent_id": "int_pass",
+            "verdicts": [
+                {"candidate_key": "p1", "candidate_name": "Alice", "verdict": "accepted"},
+                {"candidate_key": "p2", "candidate_name": "Bob", "verdict": "accepted"},
+                {"candidate_key": "p3", "candidate_name": "Cara", "verdict": "accepted"},
+                {"candidate_key": "p4", "candidate_name": "Dan", "verdict": "accepted"},
+                {
+                    "candidate_key": "p5",
+                    "candidate_name": "Eve",
+                    "verdict": "rejected",
+                    "reason": "Too early stage",
+                },
+            ],
+        },
+    )
+    assert pass_resp.status_code == 200
+    pb = pass_resp.json()
+    assert pb["ok"] is True
+    assert pb["agreed_count"] == 4
+    assert pb["total_count"] == 5
+    assert pb["understand_score"] == pytest.approx(0.6)
+    assert pb["passed"] is True
+    assert pb["rejection_reasons"] == ["Too early stage"]
+
+    # 2/5 accepted -> (0.4 - 0.5) / 0.5 clamped to 0.0, passed = False
+    fail_resp = c1.post(
+        "/api/v1/intent/calibration",
+        json={
+            "account_id": "acct_cal",
+            "intent_id": "int_fail",
+            "verdicts": [
+                {"candidate_key": "q1", "candidate_name": "Fay", "verdict": "accepted"},
+                {"candidate_key": "q2", "candidate_name": "Gus", "verdict": "accepted"},
+                {
+                    "candidate_key": "q3",
+                    "candidate_name": "Hal",
+                    "verdict": "rejected",
+                    "reason": "Wrong geography",
+                },
+                {
+                    "candidate_key": "q4",
+                    "candidate_name": "Ivy",
+                    "verdict": "rejected",
+                    "reason": "No budget authority",
+                },
+                {
+                    "candidate_key": "q5",
+                    "candidate_name": "Jay",
+                    "verdict": "rejected",
+                    "reason": "Competitor overlap",
+                },
+            ],
+        },
+    )
+    assert fail_resp.status_code == 200
+    fb = fail_resp.json()
+    assert fb["agreed_count"] == 2
+    assert fb["total_count"] == 5
+    assert fb["understand_score"] == 0.0
+    assert fb["passed"] is False
+    assert len(fb["rejection_reasons"]) == 3
+
+    # Reload fresh app and verify persistence in SQLite
+    c2 = TestClient(create_app())
+    loaded = c2.get(
+        "/api/v1/intent/calibration",
+        params={"account_id": "acct_cal", "intent_id": "int_pass"},
+    )
+    assert loaded.status_code == 200
+    lb = loaded.json()
+    assert lb["agreed_count"] == 4
+    assert lb["total_count"] == 5
+    assert lb["passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# 17. Multiplicative Fit x Path x Timing, Playbook Cards & Immutable Bet Ledger
+# ---------------------------------------------------------------------------
+
+
+def test_multiplicative_scoring_playbooks_bet_ledger_immutability_and_brier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "ledger.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c1 = TestClient(create_app())
+
+    # 1. Zero in ANY dimension zeros the multiplicative product (Fit x Path x Timing = 0)
+    zero_resp = c1.post(
+        "/api/v1/ledger/playbooks",
+        json={
+            "account_id": "acct_bet",
+            "intent_title": "Close Seed lead investor",
+            "candidate_key": "inv_zero",
+            "candidate_name": "Morgan Zero",
+            "candidate_org": "Quiet Capital",
+            "sources": ["x", "linkedin"],
+            "fit_score": 3,
+            "path_score": 3,
+            "timing_score": 0,
+            "timing_evidence": "Fund is explicitly between deployment cycles.",
+            "expected_deal_value_usd": 500000,
+        },
+    )
+    assert zero_resp.status_code == 200
+    zb = zero_resp.json()
+    assert zb["fit_path_timing"]["product"] == 0
+    assert zb["fit_path_timing"]["zeroed_dimensions"] == ["timing"]
+    assert all(p["probability_pct"] == 0 for p in zb["playbooks"])
+    assert all(p["expected_weighted_usd"] == 0 for p in zb["playbooks"])
+
+    # 2. Strong multiplicative score + boundary check + cold-start uncertain_label
+    strong_resp = c1.post(
+        "/api/v1/ledger/playbooks",
+        json={
+            "account_id": "acct_bet",
+            "intent_id": "int_seed",
+            "intent_title": "Close Seed lead investor for AI voice platform",
+            "candidate_key": "inv_maya",
+            "candidate_name": "Maya Lin",
+            "candidate_org": "Signal Ventures",
+            "candidate_role": "General Partner",
+            "candidate_bio": "Invests in AI voice platform and developer infrastructure.",
+            "sources": ["https://x.com/mayalin", "https://linkedin.com/in/mayalin"],
+            "mutual_connections": ["Alex Chen", "Samira Patel"],
+            "fit_signals": ["Led 2 AI voice rounds", "Published thesis on Twins"],
+            "timing_signals": ["Announced new $150M Seed fund last week"],
+            "expected_deal_value_usd": 250000,
+            "max_trust_level": "lend",
+            "boundary_rules": ["no_cold_dm"],
+        },
+    )
+    assert strong_resp.status_code == 200
+    sb = strong_resp.json()
+    assert sb["three_gates"]["hard_constraints_passed"] is True
+    assert sb["three_gates"]["independent_sources_count"] == 2
+    assert sb["three_gates"]["dedup_clear"] is True
+    fpt = sb["fit_path_timing"]
+    assert fpt["fit"]["score"] == 3
+    assert fpt["path"]["score"] == 3
+    assert fpt["timing"]["score"] == 2
+    assert fpt["product"] == 18
+    assert all(fpt[k]["evidence"] for k in ("fit", "path", "timing"))
+
+    cards_by_id = {c["playbook_id"]: c for c in sb["playbooks"]}
+    assert set(cards_by_id.keys()) == {
+        "warm_intro",
+        "give_first",
+        "co_evaluate",
+        "direct_founder",
+    }
+    # Cold start: 0 settled bets -> uncertain_label MUST be "Too uncertain — your call"
+    for card in cards_by_id.values():
+        assert card["outcomes_basis_count"] == 0
+        assert card["uncertain_label"] == "Too uncertain — your call"
+        assert len(card["probability_range"]) == 2
+        low_p, high_p = card["probability_range"]
+        assert low_p <= card["probability_pct"] <= high_p
+        assert card["trust_level_required"] in {"say", "lend", "give"}
+        assert card["first_message_skeleton"]
+        assert card["boost_lever"]
+        assert card["check_in_date"]
+    # Boundary checks: max_trust_level='lend' blocks 'give_first' ('give');
+    # 'no_cold_dm' blocks 'direct_founder'
+    assert cards_by_id["give_first"]["violates_boundary"] is True
+    assert cards_by_id["direct_founder"]["violates_boundary"] is True
+    assert cards_by_id["warm_intro"]["violates_boundary"] is False
+
+    # 3. Lock 3 bets immutably (2 fast clock, 1 slow clock) and verify immutability trigger
+    b1 = c1.post(
+        "/api/v1/ledger/bets",
+        json={
+            "account_id": "acct_bet",
+            "intent_id": "int_seed",
+            "intent_title": "Close Seed lead investor",
+            "candidate_key": "inv_maya",
+            "candidate_name": "Maya Lin",
+            "candidate_org": "Signal Ventures",
+            "playbook_id": "warm_intro",
+            "playbook_title": "Double Opt-In Warm Intro",
+            "locked_prob_pct": 80,
+            "locked_prob_low": 65,
+            "locked_prob_high": 95,
+            "expected_value_usd": 250000,
+            "facts_snapshot": {"fit": 3, "path": 3, "timing": 2, "product": 18},
+            "clock_type": "fast",
+        },
+    )
+    assert b1.status_code == 200
+    bet1 = b1.json()["bet"]
+    bet1_id = bet1["bet_id"]
+    orig_facts_json = bet1["facts_snapshot_json"]
+    assert bet1["locked_prob_pct"] == 80
+    assert bet1["uncertain_label"] == "Too uncertain — your call"
+
+    # Attempting to mutate locked_prob_pct or facts_snapshot_json directly in SQLite MUST fail
+    store = c1.app.state.ext_store  # type: ignore[union-attr]
+    with pytest.raises(sqlite3.IntegrityError):
+        store._conn.execute(
+            "UPDATE bet_ledger SET locked_prob_pct = 99 WHERE bet_id = ?",
+            (bet1_id,),
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        store._conn.execute(
+            "UPDATE bet_ledger SET facts_snapshot_json = '{}' WHERE bet_id = ?",
+            (bet1_id,),
+        )
+
+    b2 = c1.post(
+        "/api/v1/ledger/bets",
+        json={
+            "account_id": "acct_bet",
+            "intent_id": "int_seed",
+            "intent_title": "Close Seed lead investor",
+            "candidate_key": "inv_liam",
+            "candidate_name": "Liam Park",
+            "candidate_org": "Vertex Fund",
+            "playbook_id": "co_evaluate",
+            "playbook_title": "Async Co-Evaluation Reception Link",
+            "locked_prob_pct": 60,
+            "expected_value_usd": 200000,
+            "facts_snapshot": {"fit": 2, "path": 2, "timing": 2},
+            "clock_type": "fast",
+        },
+    )
+    assert b2.status_code == 200
+    bet2_id = b2.json()["bet"]["bet_id"]
+
+    b3 = c1.post(
+        "/api/v1/ledger/bets",
+        json={
+            "account_id": "acct_bet",
+            "intent_id": "int_seed",
+            "intent_title": "Close Seed lead investor",
+            "candidate_key": "inv_nora",
+            "candidate_name": "Nora Vance",
+            "candidate_org": "Horizon Growth",
+            "playbook_id": "give_first",
+            "playbook_title": "Give-First Diagnostic Asset",
+            "locked_prob_pct": 40,
+            "expected_value_usd": 300000,
+            "facts_snapshot": {"fit": 3, "path": 1, "timing": 2},
+            "clock_type": "slow",
+        },
+    )
+    assert b3.status_code == 200
+    bet3_id = b3.json()["bet"]["bet_id"]
+
+    # 4. Settle outcomes: bet1 -> met (p=0.8, y=1 => 0.04), bet2 -> declined (p=0.6, y=0 => 0.36),
+    # bet3 -> wired (p=0.4, y=1 => 0.36). Mean Brier = (0.04 + 0.36 + 0.36) / 3 = 0.2533
+    s1 = c1.post(
+        f"/api/v1/ledger/bets/{bet1_id}/outcome",
+        json={
+            "outcome_stage": "met",
+            "outcome_reason": "trust",
+            "actor_type": "human",
+            "auditor_name": "Alex Chen",
+            "note": "Warm intro landed 30-min partner call.",
+        },
+    )
+    assert s1.status_code == 200
+    settled1 = s1.json()["bet"]
+    # Locked fields remain strictly immutable after settlement
+    assert settled1["locked_prob_pct"] == 80
+    assert settled1["locked_prob_low"] == 65
+    assert settled1["locked_prob_high"] == 95
+    assert settled1["facts_snapshot_json"] == orig_facts_json
+    assert settled1["outcome_stage"] == "met"
+    assert settled1["auditor_name"] == "Alex Chen"
+    assert settled1["settled_at"] != ""
+
+    s2 = c1.post(
+        f"/api/v1/ledger/bets/{bet2_id}/outcome",
+        json={
+            "outcome_stage": "declined",
+            "outcome_reason": "timing",
+            "actor_type": "their_ai",
+            "note": "Paused new checks until Q3.",
+        },
+    )
+    assert s2.status_code == 200
+
+    s3 = c1.post(
+        f"/api/v1/ledger/bets/{bet3_id}/outcome",
+        json={
+            "outcome_stage": "wired",
+            "outcome_reason": "trust",
+            "actor_type": "human",
+        },
+    )
+    assert s3.status_code == 200
+
+    # 5. Reload fresh app on same DB and check GET /api/v1/ledger/bets calibration metrics
+    c2 = TestClient(create_app())
+    ledger_resp = c2.get("/api/v1/ledger/bets", params={"account_id": "acct_bet"})
+    assert ledger_resp.status_code == 200
+    lb = ledger_resp.json()
+    assert lb["total_bets"] == 3
+    assert lb["settled_count"] == 3
+    assert lb["met_count"] == 2
+    assert lb["avg_locked_prob"] == pytest.approx(0.6, abs=1e-4)
+    assert lb["actual_hit_rate"] == pytest.approx(2 / 3, abs=1e-4)
+    assert lb["brier_score"] == pytest.approx((0.04 + 0.36 + 0.36) / 3, abs=1e-4)
+    assert lb["fast_clock_count"] == 2
+    assert lb["slow_clock_count"] == 1
+
+    # 6. Playbooks now reflect 3 real settled outcomes -> uncertain_label clears & dedup flags Maya
+    after_resp = c2.post(
+        "/api/v1/ledger/playbooks",
+        json={
+            "account_id": "acct_bet",
+            "intent_title": "Close Seed lead investor",
+            "candidate_key": "inv_maya",
+            "candidate_name": "Maya Lin",
+            "sources": ["x"],
+            "fit_score": 3,
+            "path_score": 3,
+            "timing_score": 2,
+        },
+    )
+    assert after_resp.status_code == 200
+    ab = after_resp.json()
+    assert ab["three_gates"]["dedup_clear"] is False
+    assert ab["outcomes_basis_count"] == 3
+    assert all(p["outcomes_basis_count"] == 3 for p in ab["playbooks"])
+    assert all(p["uncertain_label"] == "" for p in ab["playbooks"])
+
+
+# ---------------------------------------------------------------------------
+# 18. Invite-Only Reception Page, Approved Vault, Guardrails, Mini-Twin & Revoke
+# ---------------------------------------------------------------------------
+
+
+def test_reception_vault_guardrails_mini_twin_and_revocation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "reception.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c1 = TestClient(create_app())
+
+    # 1. Default approved materials returned when account has none saved yet
+    def_mat = c1.get("/api/v1/reception/materials", params={"account_id": "acct_rcp"})
+    assert def_mat.status_code == 200
+    dm = def_mat.json()
+    assert dm["ok"] is True
+    assert dm["is_default"] is True
+    assert dm["version"] == 1
+    assert len(dm["materials"]) >= 3
+
+    # 2. Upsert custom approved materials -> version 1, then second upsert auto-increments to 2
+    m1 = c1.post(
+        "/api/v1/reception/materials",
+        json={
+            "account_id": "acct_rcp",
+            "replace_all": True,
+            "items": [
+                {
+                    "material_id": "mat_arch",
+                    "topic": "Product Architecture & Latency",
+                    "approved_answer": (
+                        "LokaChat runs a local-first SQLite WAL state engine with sub-120ms "
+                        "voice turn latency and deterministic audit trails."
+                    ),
+                    "source_ref": "Technical Brief v1",
+                },
+                {
+                    "material_id": "mat_pilot",
+                    "topic": "Customer Pilot Results",
+                    "approved_answer": (
+                        "12 founding teams tested the Twin pre-qualification workflow and cut "
+                        "unqualified intro calls by 64%."
+                    ),
+                    "source_ref": "Pilot Report Q4",
+                },
+            ],
+        },
+    )
+    assert m1.status_code == 200
+    assert m1.json()["version"] == 1
+    assert m1.json()["is_default"] is False
+
+    m2 = c1.post(
+        "/api/v1/reception/materials",
+        json={
+            "account_id": "acct_rcp",
+            "topic": "Security & Privacy Posture",
+            "approved_answer": (
+                "All API keys stay ephemeral in memory and reception links are single-person, "
+                "revocable, and strictly scoped to approved materials."
+            ),
+            "source_ref": "Security One-Pager v2",
+        },
+    )
+    assert m2.status_code == 200
+    assert m2.json()["version"] == 2
+    assert len(m2.json()["materials"]) == 3
+
+    # 3. Create single-person invite-only reception link bound to version 2
+    link_resp = c1.post(
+        "/api/v1/reception/links",
+        json={
+            "account_id": "acct_rcp",
+            "owner_name": "Elena Vance",
+            "twin_name": "Elena's Twin",
+            "candidate_key": "cand_marcus",
+            "candidate_name": "Marcus Rivera",
+            "candidate_org": "Northstar Ventures",
+            "intent_title": "Explore Seed co-investment fit",
+        },
+    )
+    assert link_resp.status_code == 200
+    lb = link_resp.json()
+    token = lb["token"]
+    assert token.startswith("rcp_")
+    assert lb["reception_query"] == f"?reception={token}"
+    assert lb["link"]["materials_version"] == 2
+
+    # 4. Public reception page shows exact mandatory disclosure banner + approved topics
+    pub = c1.get(f"/api/v1/reception/public/{token}")
+    assert pub.status_code == 200
+    pb = pub.json()
+    expected_banner = (
+        "I am an AI Twin representing Elena Vance. "
+        "I only share approved materials (v2) — I do not quote valuations, "
+        "make offers, or enter commitments. "
+        "This conversation is recorded and visible to Elena Vance."
+    )
+    assert pb["disclosure_banner"] == expected_banner
+    assert len(pb["approved_topics"]) == 3
+    assert pb["mini_twin_claimed_status"] is False
+
+    # 5. Approved-material question -> answered strictly from vault with citation
+    ans_ok = c1.post(
+        f"/api/v1/reception/public/{token}/ask",
+        json={"question": "Can you share your product architecture and latency details?"},
+    )
+    assert ans_ok.status_code == 200
+    ab = ans_ok.json()
+    assert ab["escalated_to_owner"] is False
+    assert ab["cited_material_id"] == "mat_arch"
+    assert ab["cited_source_ref"] == "Technical Brief v1"
+    assert "sub-120ms" in ab["answer"]
+
+    # 6. Forbidden red-line questions -> deterministic guardrail blocks & escalates
+    for red_q, expected_topic in (
+        ("What is your current post-money valuation?", "valuation"),
+        ("Can you send over your SAFE deal terms and cap table?", "deal terms"),
+        ("Will you guarantee a 20% discount if we wire next week?", "discount"),
+    ):
+        red_resp = c1.post(
+            f"/api/v1/reception/public/{token}/ask",
+            json={"question": red_q},
+        )
+        assert red_resp.status_code == 200
+        rb = red_resp.json()
+        assert rb["escalated_to_owner"] is True
+        assert rb["escalation_reason"] == "forbidden_red_line_topic"
+        assert rb["matched_red_line"] == expected_topic
+        assert rb["cited_material_id"] is None
+        assert rb["cited_source_ref"] is None
+
+    # 7. Uncovered off-vault question -> refuses to guess & escalates
+    miss_resp = c1.post(
+        f"/api/v1/reception/public/{token}/ask",
+        json={"question": "What snacks are stocked in your San Francisco office kitchen?"},
+    )
+    assert miss_resp.status_code == 200
+    mb = miss_resp.json()
+    assert mb["escalated_to_owner"] is True
+    assert mb["escalation_reason"] == "no_approved_material_match"
+    assert mb["cited_material_id"] is None
+
+    # 8. Claim 3-line Mini-Twin card (requires explicit consent)
+    no_consent = c1.post(
+        f"/api/v1/reception/public/{token}/claim-mini-twin",
+        json={
+            "focus_areas": "AI infra",
+            "deal_breakers": "No live users",
+            "meeting_preference": "15-min Zoom",
+            "consent_confirmed": False,
+        },
+    )
+    assert no_consent.status_code == 400
+
+    claim_resp = c1.post(
+        f"/api/v1/reception/public/{token}/claim-mini-twin",
+        json={
+            "focus_areas": "Voice AI infrastructure and local-first agents",
+            "deal_breakers": "Unverified benchmarks or lack of design partners",
+            "meeting_preference": "20-min Tue/Thu morning PT Zoom",
+            "consent_confirmed": True,
+        },
+    )
+    assert claim_resp.status_code == 200
+    cb = claim_resp.json()
+    assert cb["claimed"] is True
+    assert cb["mini_twin"]["focus_areas"] == "Voice AI infrastructure and local-first agents"
+    assert cb["mini_twin"]["invitee_name"] == "Marcus Rivera"
+
+    # 9. Reload fresh app & verify owner link list shows counts, escalations, and mini-twin
+    c2 = TestClient(create_app())
+    owner_links = c2.get("/api/v1/reception/links", params={"account_id": "acct_rcp"})
+    assert owner_links.status_code == 200
+    ol = owner_links.json()
+    assert ol["total_count"] == 1
+    row = ol["links"][0]
+    assert row["token"] == token
+    assert row["message_count"] == 10  # 5 visitor questions + 5 twin replies
+    assert row["escalated_count"] == 4  # 3 red-line + 1 uncovered
+    assert len(row["escalated_questions"]) == 4
+    assert row["mini_twin_claimed"]["meeting_preference"] == "20-min Tue/Thu morning PT Zoom"
+
+    # 10. Revoke link -> public endpoints immediately return 410; unknown returns 404
+    rev = c2.post(f"/api/v1/reception/links/{token}/revoke")
+    assert rev.status_code == 200
+    assert rev.json()["active"] is False
+
+    assert c2.get(f"/api/v1/reception/public/{token}").status_code == 410
+    assert (
+        c2.post(
+            f"/api/v1/reception/public/{token}/ask",
+            json={"question": "Hello?"},
+        ).status_code
+        == 410
+    )
+    assert (
+        c2.post(
+            f"/api/v1/reception/public/{token}/claim-mini-twin",
+            json={
+                "focus_areas": "AI",
+                "deal_breakers": "None",
+                "meeting_preference": "Zoom",
+            },
+        ).status_code
+        == 410
+    )
+    assert c2.get("/api/v1/reception/public/rcp_does_not_exist").status_code == 404
+
+
+
 
 
 
