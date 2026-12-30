@@ -589,3 +589,19 @@ pytest tests -q        # 33 passed
 - `test_editing_a_role_changes_what_is_asked` — 挂了说明 ontology 是摆设
 - `test_calibration_lowers_ece` — 挂了说明校准没用
 - `test_no_commitment_comes_due_without_a_mark_against_it` — 挂了说明账是假的
+
+## Delegated event receipts and owner reports
+
+POST /v1/open/twin/events requires twin:events:write. The OAuth grant
+determines the destination and the client. A successful response includes
+record_id and twin_id. HTTP 503 means storage could not be confirmed.
+Partner records use speaker=partner and do not enter owner fact extraction.
+Only the lokaworld client submitting simulation_report receives the
+world_report channel. Other client events use oauth_event.
+
+GET /v1/scout/oauth-apps/reports requires a personal owner session. It
+returns twin_id and up to ten World reports from the latest 200 records
+of the owner's current Twin, newest first. Each entry contains record_id,
+created_at and text. No caller-supplied subject is accepted. Existing
+reports remain available to the owner after a grant is revoked. Historical
+records lacking partner provenance are excluded.

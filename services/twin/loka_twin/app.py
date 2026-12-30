@@ -4916,6 +4916,26 @@ async def open_oauth_authorize(request: Request, body: OpenAuthorizeBody) -> dic
     return {"code": code, "redirect_url": redirect_url}
 
 
+@app.get("/v1/scout/oauth-apps/reports")
+async def open_oauth_reports(request: Request) -> dict[str, Any]:
+    """Show recent World observations to their owner, independently of active grants."""
+    owner = _scout_owner(request)
+    if owner == "demo":
+        raise HTTPException(401, "A personal session is required")
+    twins = await run_in_threadpool(_store.list_twins, owner_subject=owner)
+    if not twins:
+        return {"twin_id": "", "reports": []}
+    tid = str(twins[0]["twin_id"])
+    rows = await run_in_threadpool(_memory.store.list_records, tid, limit=200)
+    reports = [
+        {"record_id": row["record_id"], "text": row["text"][:3500], "created_at": row["said_at"]}
+        for row in reversed(rows)
+        if row.get("twin_id") == tid and row.get("speaker") == "partner"
+        and row.get("channel") == "world_report" and row.get("text")
+    ]
+    return {"twin_id": tid, "reports": reports[:10]}
+
+
 @app.get("/v1/scout/oauth-apps/grants")
 async def open_oauth_list_grants(request: Request) -> dict[str, Any]:
     grants = await run_in_threadpool(_open_oauth.list_owner_grants, _scout_owner(request))
@@ -5056,9 +5076,15 @@ async def open_twin_events(request: Request, body: OpenEventBody) -> dict[str, A
     if body.source_url:
         lines.append(f"Reference: {body.source_url}")
     ingest_payload = "\n".join(lines)
-    if _memory is not None:
-        _remember_safely(_memory.ingest, tid, ingest_payload[:3500])
-    return {"ok": True, "twin_id": tid, "ingested": True}
+    # Partner observations are evidence, never first-person statements by the owner.
+    world_report = grant.get("client_id") == "lokaworld" and body.event_type == "simulation_report"
+    saved = await run_in_threadpool(
+        _remember_safely, _memory.ingest, tid, ingest_payload[:3500],
+        speaker="partner", channel="world_report" if world_report else "oauth_event",
+    ) if _memory is not None else None
+    if not isinstance(saved, dict) or not saved.get("record_id"):
+        raise HTTPException(503, "Twin event storage unconfirmed")
+    return {"ok": True, "twin_id": tid, "ingested": True, "record_id": saved["record_id"]}
 
 
 # ═══════════ Loka Twin v2 Workbench (1:1 Growth · Intent Card · Fit×Path×Timing · Bet Ledger) ═══════════
