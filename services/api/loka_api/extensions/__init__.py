@@ -14,10 +14,12 @@ from .auth import account_compat_router, permissions_router
 from .auth import router as auth_router
 from .calls import CallBroker
 from .calls import router as calls_router
+from .channel_gateway import router as channel_gateway_router
 from .intent_engine import router as intent_engine_router
 from .invites import router as invites_router
 from .llm_gateway import router as llm_router
 from .matchmaker import router as matchmaker_router
+from .mcp_server import router as mcp_router
 from .nostr import router as nostr_router
 from .passport import router as passport_router
 from .people import router as people_router
@@ -106,6 +108,8 @@ def register_extensions(app: FastAPI) -> None:
     app.include_router(passport_router)
     app.include_router(intent_engine_router)
     app.include_router(reception_router)
+    app.include_router(mcp_router)
+    app.include_router(channel_gateway_router)
 
     package_data_dir = Path(__file__).resolve().parent.parent / "data"
     env_corpus = os.environ.get("LOKA_CORPUS_DIR", "").strip()
@@ -144,11 +148,13 @@ __all__ = [
     "agents_router",
     "auth_router",
     "calls_router",
+    "channel_gateway_router",
     "intent_engine_router",
     "invites_router",
     "llm_router",
     "load_dotenv_file",
     "matchmaker_router",
+    "mcp_router",
     "nostr_router",
     "passport_router",
     "people_router",
