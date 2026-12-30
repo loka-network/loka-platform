@@ -181,12 +181,44 @@ class ReceptionAskRequest(BaseModel):
         return self
 
 
+class ReceptionDirectMessageRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    visitor_name: str = Field(default="", max_length=120)
+
+    @model_validator(mode="after")
+    def _ensure_non_empty_message(self) -> ReceptionDirectMessageRequest:
+        cleaned = self.message.strip()
+        if not cleaned:
+            raise ValueError("message must not be empty")
+        self.message = cleaned
+        return self
+
+
 class ClaimMiniTwinRequest(BaseModel):
-    focus_areas: str = Field(..., min_length=1, max_length=500)
-    deal_breakers: str = Field(..., min_length=1, max_length=500)
-    meeting_preference: str = Field(..., min_length=1, max_length=500)
+    focus_areas: str = Field(default="", max_length=500)
+    focus: str = Field(default="", max_length=500)
+    deal_breakers: str = Field(default="", max_length=500)
+    avoid: str = Field(default="", max_length=500)
+    meeting_preference: str = Field(default="", max_length=500)
+    meetingPreference: str = Field(default="", max_length=500)
     consent_confirmed: bool = True
     invitee_name: str = Field(default="", max_length=120)
+
+    @model_validator(mode="after")
+    def _resolve_aliases(self) -> ClaimMiniTwinRequest:
+        resolved_focus = self.focus_areas.strip() or self.focus.strip()
+        resolved_avoid = self.deal_breakers.strip() or self.avoid.strip()
+        resolved_meeting = self.meeting_preference.strip() or self.meetingPreference.strip()
+        if not resolved_focus:
+            raise ValueError("focus_areas (or focus) must not be empty")
+        if not resolved_avoid:
+            raise ValueError("deal_breakers (or avoid) must not be empty")
+        if not resolved_meeting:
+            raise ValueError("meeting_preference (or meetingPreference) must not be empty")
+        self.focus_areas = resolved_focus
+        self.deal_breakers = resolved_avoid
+        self.meeting_preference = resolved_meeting
+        return self
 
 
 # ---------------------------------------------------------------------------
@@ -696,6 +728,16 @@ def list_reception_links(
         for msg in messages:
             if msg["sender"] == "visitor":
                 last_visitor_text = str(msg["content"])
+            elif msg["sender"] == "guest" and msg["escalated_to_owner"]:
+                escalated_questions.append(
+                    {
+                        "msg_id": msg["msg_id"],
+                        "question": msg["content"],
+                        "twin_reply": "",
+                        "owner_reply": msg["owner_reply"],
+                        "created_at": msg["created_at"],
+                    }
+                )
             elif msg["sender"] == "twin" and msg["escalated_to_owner"]:
                 escalated_questions.append(
                     {
@@ -741,12 +783,12 @@ def revoke_reception_link(token: str, request: Request) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/public/{token}")
-def get_public_reception(token: str, request: Request) -> dict[str, Any]:
-    """Return reception page metadata, mandatory disclosure banner, topics, and messages."""
-    store = _get_store(request)
-    link = _require_active_link(store, token)
-
+def _build_public_link_payload(
+    store: ExtensionStore,
+    link: dict[str, Any],
+) -> dict[str, Any]:
+    """Build privacy-safe public reception link payload with latest messages and state."""
+    token = str(link["token"])
     _, _, materials = _load_effective_materials(store, str(link["account_id"]))
     version = int(link["materials_version"])
     owner_name = str(link["owner_name"])
@@ -764,9 +806,8 @@ def get_public_reception(token: str, request: Request) -> dict[str, Any]:
     decision = str(link.get("counterparty_decision") or "pending")
     is_accepted = decision == "accepted"
 
-    response: dict[str, Any] = {
-        "ok": True,
-        "token": link["token"],
+    payload: dict[str, Any] = {
+        "token": token,
         "owner_name": owner_name,
         "twin_name": link["twin_name"],
         "candidate_key": link["candidate_key"],
@@ -774,7 +815,7 @@ def get_public_reception(token: str, request: Request) -> dict[str, Any]:
         "candidate_org": link["candidate_org"],
         "intent_title": link["intent_title"],
         "materials_version": version,
-        "active": True,
+        "active": bool(link["active"]),
         "disclosure_banner": _build_disclosure_banner(owner_name, version),
         "approved_topics": approved_topics,
         "messages": messages,
@@ -789,9 +830,50 @@ def get_public_reception(token: str, request: Request) -> dict[str, Any]:
         "cc_intro_status": str(link.get("cc_intro_status") or "") if is_accepted else "",
     }
     if is_accepted:
-        response["owner_email"] = str(link.get("owner_email") or "")
-        response["candidate_email"] = str(link.get("candidate_email") or "")
-    return response
+        payload["owner_email"] = str(link.get("owner_email") or "")
+        payload["candidate_email"] = str(link.get("candidate_email") or "")
+    return payload
+
+
+@router.get("/public/{token}")
+def get_public_reception(token: str, request: Request) -> dict[str, Any]:
+    """Return reception page metadata, mandatory disclosure banner, topics, and messages."""
+    store = _get_store(request)
+    link = _require_active_link(store, token)
+    return {
+        "ok": True,
+        **_build_public_link_payload(store, link),
+    }
+
+
+@router.post("/public/{token}/direct")
+def send_direct_reception_message(
+    token: str,
+    payload: ReceptionDirectMessageRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Persist a direct guest note straight to the owner, bypassing AI mediation."""
+    store = _get_store(request)
+    link = _require_active_link(store, token)
+
+    saved_msg = store.add_reception_message(
+        {
+            "msg_id": f"rmsg_{uuid.uuid4().hex[:12]}",
+            "token": token,
+            "sender": "guest",
+            "role": "guest",
+            "content": payload.message,
+            "cited_material_id": "",
+            "cited_source_ref": "",
+            "escalated_to_owner": True,
+        }
+    )
+    public_link = _build_public_link_payload(store, link)
+    return {
+        "ok": True,
+        "link": public_link,
+        "message": saved_msg,
+    }
 
 
 @router.post("/public/{token}/ask")
@@ -844,6 +926,7 @@ def ask_public_reception(
             "ok": True,
             "token": token,
             "answer": refusal,
+            "reply": refusal,
             "cited_material_id": None,
             "cited_source_ref": None,
             "escalated_to_owner": True,
@@ -851,6 +934,7 @@ def ask_public_reception(
             "matched_red_line": matched_red_line,
             "visitor_message": visitor_msg,
             "twin_message": twin_msg,
+            "link": _build_public_link_payload(store, link),
         }
 
     # STEP 2: Strict matching against owner's Approved Materials Vault
@@ -876,6 +960,7 @@ def ask_public_reception(
             "ok": True,
             "token": token,
             "answer": answer,
+            "reply": answer,
             "cited_material_id": cited_id,
             "cited_source_ref": cited_ref,
             "escalated_to_owner": False,
@@ -883,6 +968,7 @@ def ask_public_reception(
             "matched_red_line": None,
             "visitor_message": visitor_msg,
             "twin_message": twin_msg,
+            "link": _build_public_link_payload(store, link),
         }
 
     # STEP 3: No approved material covers the question -> refuse to guess and escalate!
@@ -905,6 +991,7 @@ def ask_public_reception(
         "ok": True,
         "token": token,
         "answer": uncovered_reply,
+        "reply": uncovered_reply,
         "cited_material_id": None,
         "cited_source_ref": None,
         "escalated_to_owner": True,
@@ -912,6 +999,7 @@ def ask_public_reception(
         "matched_red_line": None,
         "visitor_message": visitor_msg,
         "twin_message": twin_msg,
+        "link": _build_public_link_payload(store, link),
     }
 
 
@@ -948,6 +1036,7 @@ def claim_mini_twin(
         "token": token,
         "claimed": True,
         "mini_twin": updated["mini_twin_claimed"],
+        "link": _build_public_link_payload(store, updated),
     }
 
 
@@ -1002,6 +1091,8 @@ def respond_public_reception(
             "cc_intro_body": updated["cc_intro_body"],
             "cc_intro_status": updated["cc_intro_status"],
             "note": note,
+            "reply": updated["cc_intro_body"],
+            "link": _build_public_link_payload(store, updated),
         }
 
     # Quietly record "declined" without generating a CC intro email or leaking owner_email
@@ -1025,4 +1116,6 @@ def respond_public_reception(
         "cc_intro_body": "",
         "cc_intro_status": "",
         "note": note,
+        "reply": "Your response has been recorded quietly.",
+        "link": _build_public_link_payload(store, updated),
     }

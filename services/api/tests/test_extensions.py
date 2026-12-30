@@ -5301,6 +5301,330 @@ def test_reception_cc_intro_resend_and_smtp_dispatch(
     assert smtp_sent[0]["Subject"] == "Intro: Elena Vance <> Liam Park"
 
 
+def test_twin_training_delete_endpoint_and_404(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "twin_training_delete.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c1 = TestClient(create_app())
+
+    ingest = c1.post(
+        "/api/v1/twin/training",
+        json={
+            "user_id": "owner_del",
+            "twin_name": "Nora",
+            "room_id": "room_del_1",
+            "topic": "GTM calibration",
+            "entries": [
+                {
+                    "source": "user",
+                    "speaker": "Founder",
+                    "conclusion": "Prioritize infra teams with active design partners.",
+                },
+                {
+                    "source": "twin",
+                    "speaker": "Nora",
+                    "conclusion": "Avoid cold intros without verified shared focus.",
+                },
+            ],
+        },
+    )
+    assert ingest.status_code == 200
+    entries = ingest.json()["entries"]
+    assert len(entries) == 2
+    target_id = entries[0]["memory_id"]
+
+    # Delete existing entry -> 200 with ok + deleted_id
+    del_ok = c1.delete(f"/api/v1/twin/training/{target_id}")
+    assert del_ok.status_code == 200
+    assert del_ok.json() == {"ok": True, "deleted_id": target_id}
+
+    # Deleting again or deleting unknown id -> 404
+    assert c1.delete(f"/api/v1/twin/training/{target_id}").status_code == 404
+    assert c1.delete("/api/v1/twin/training/mem_does_not_exist").status_code == 404
+
+    # Persisted across app restart
+    c2 = TestClient(create_app())
+    listed = c2.get("/api/v1/twin/training", params={"user_id": "owner_del"})
+    assert listed.status_code == 200
+    remaining_ids = [item["memory_id"] for item in listed.json()["entries"]]
+    assert target_id not in remaining_ids
+    assert listed.json()["total_memories"] == 1
+
+
+def test_reception_cross_device_direct_ask_respond_and_mini_twin_aliases(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "reception_cross_device.db"
+    monkeypatch.setenv("LOKA_SQLITE_PATH", str(db_file))
+    c = TestClient(create_app())
+
+    owner_secret = "owner.private@loka.example"
+    link_resp = c.post(
+        "/api/v1/reception/links",
+        json={
+            "account_id": "acct_xdev",
+            "owner_name": "Elena Vance",
+            "twin_name": "Elena's Twin",
+            "candidate_key": "cand_aria",
+            "candidate_name": "Aria Chen",
+            "candidate_org": "Signal Labs",
+            "intent_title": "Voice AI infra partnership",
+            "match_score": 91,
+            "shared_highlights": ["Local-first SQLite WAL architecture"],
+            "owner_email": owner_secret,
+        },
+    )
+    assert link_resp.status_code == 200
+    token = link_resp.json()["token"]
+
+    # 1. /ask returns backward-compatible fields + full link + reply alias
+    ask_resp = c.post(
+        f"/api/v1/reception/public/{token}/ask",
+        json={"question": "Tell me about your product and mission overview."},
+    )
+    assert ask_resp.status_code == 200
+    ab = ask_resp.json()
+    assert ab["ok"] is True
+    assert ab["reply"] == ab["answer"]
+    assert isinstance(ab["link"], dict)
+    assert ab["link"]["token"] == token
+    assert len(ab["link"]["messages"]) == 2
+    assert ab["link"]["counterparty_decision"] == "pending"
+    assert "owner_email" not in ab["link"]
+    assert owner_secret not in json.dumps(ab)
+
+    # 2. /direct bypasses AI, persists role="guest" + escalated_to_owner=True
+    direct_resp = c.post(
+        f"/api/v1/reception/public/{token}/direct",
+        json={"message": "Hi Elena, let's talk directly on Thursday at 10am PT."},
+    )
+    assert direct_resp.status_code == 200
+    db_body = direct_resp.json()
+    assert db_body["ok"] is True
+    saved_msg = db_body["message"]
+    assert saved_msg["role"] == "guest"
+    assert saved_msg["sender"] == "guest"
+    assert saved_msg["escalated_to_owner"] is True
+    assert saved_msg["content"] == "Hi Elena, let's talk directly on Thursday at 10am PT."
+    assert len(db_body["link"]["messages"]) == 3
+    assert db_body["link"]["messages"][-1]["msg_id"] == saved_msg["msg_id"]
+    assert owner_secret not in json.dumps(db_body)
+
+    # 3. /claim-mini-twin accepts alias keys (focus, avoid, meetingPreference) and returns full link
+    claim_resp = c.post(
+        f"/api/v1/reception/public/{token}/claim-mini-twin",
+        json={
+            "focus": "Low-latency agent audio pipelines",
+            "avoid": "Unverified benchmarks",
+            "meetingPreference": "15-min Zoom Tue/Thu",
+            "consent_confirmed": True,
+        },
+    )
+    assert claim_resp.status_code == 200
+    cb = claim_resp.json()
+    assert cb["ok"] is True
+    assert cb["claimed"] is True
+    assert cb["mini_twin"]["focus_areas"] == "Low-latency agent audio pipelines"
+    assert cb["mini_twin"]["deal_breakers"] == "Unverified benchmarks"
+    assert cb["mini_twin"]["meeting_preference"] == "15-min Zoom Tue/Thu"
+    assert cb["link"]["mini_twin_claimed_status"] is True
+    assert cb["link"]["mini_twin_claimed"]["focus_areas"] == "Low-latency agent audio pipelines"
+
+    # 4. /respond (accepted) returns full link with messages, status, cc_intro_* and reply alias
+    resp_ok = c.post(
+        f"/api/v1/reception/public/{token}/respond",
+        json={
+            "decision": "accepted",
+            "guest_email": "aria@signallabs.ai",
+            "note": "Excited to connect!",
+        },
+    )
+    assert resp_ok.status_code == 200
+    rb = resp_ok.json()
+    assert rb["ok"] is True
+    assert rb["counterparty_decision"] == "accepted"
+    assert rb["reply"] == rb["cc_intro_body"]
+    assert rb["link"]["counterparty_decision"] == "accepted"
+    assert rb["link"]["cc_intro_subject"] == rb["cc_intro_subject"]
+    assert rb["link"]["cc_intro_body"] == rb["cc_intro_body"]
+    assert rb["link"]["cc_intro_status"] == "cc_draft_ready"
+    assert len(rb["link"]["messages"]) == 3
+
+    # 5. Owner link list sees direct message counted in escalations
+    owner_list = c.get("/api/v1/reception/links", params={"account_id": "acct_xdev"})
+    assert owner_list.status_code == 200
+    link_item = owner_list.json()["links"][0]
+    assert link_item["message_count"] == 3
+    assert link_item["escalated_count"] == 1
+    assert link_item["escalated_questions"][0]["question"] == (
+        "Hi Elena, let's talk directly on Thursday at 10am PT."
+    )
+
+    # 6. Declined /respond includes link + reply and never leaks owner_email
+    dec_link = c.post(
+        "/api/v1/reception/links",
+        json={
+            "account_id": "acct_xdev",
+            "owner_name": "Elena Vance",
+            "candidate_name": "Noah Kim",
+            "owner_email": owner_secret,
+        },
+    ).json()["token"]
+    dec_resp = c.post(
+        f"/api/v1/reception/public/{dec_link}/respond",
+        json={"decision": "declined"},
+    )
+    assert dec_resp.status_code == 200
+    dec_body = dec_resp.json()
+    assert dec_body["link"]["counterparty_decision"] == "declined"
+    assert dec_body["reply"] != ""
+    assert "owner_email" not in dec_body["link"]
+    assert owner_secret not in json.dumps(dec_body)
+
+    # 7. Revoked link blocks /direct with 410; unknown returns 404
+    assert c.post(f"/api/v1/reception/links/{token}/revoke").status_code == 200
+    assert (
+        c.post(
+            f"/api/v1/reception/public/{token}/direct",
+            json={"message": "Should be blocked"},
+        ).status_code
+        == 410
+    )
+    assert (
+        c.post(
+            "/api/v1/reception/public/rcp_unknown_direct/direct",
+            json={"message": "Missing link"},
+        ).status_code
+        == 404
+    )
+
+
+def test_matchmaker_smart_clip_approved_channel_and_nostr_top_level_meta(
+    client: TestClient,
+) -> None:
+    from loka_api.extensions.matchmaker import (
+        MatchCandidateProfile,
+        MyTwinProfile,
+        _normalize_assessment,
+        smart_clip,
+    )
+    from loka_api.extensions.nostr import compute_nip01_event_id
+
+    # 1. smart_clip: word-boundary rollback, balanced brackets, no trailing comma/hyphen
+    bracket_text = (
+        "Strong alignment on local-first voice agents (including sub-120ms turn latency, "
+        "deterministic audit trails, and SQLite WAL persistence for enterprise teams)"
+    )
+    clipped = smart_clip(bracket_text, 72)
+    assert len(clipped) <= 72
+    assert clipped.count("(") == clipped.count(")")
+    assert not clipped.rstrip("…").endswith((",", "-", "–", "—", "("))
+
+    # Dangling comma / hyphen right at cut boundary
+    hyphen_text = (
+        "Strong mutual upside on distributed inference - verified latency benchmarks ahead"
+    )
+    clipped_hyphen = smart_clip(hyphen_text, 49)
+    assert len(clipped_hyphen) <= 49
+    assert not clipped_hyphen.rstrip("…").endswith(("-", "—", ","))
+
+    # Nested and CJK brackets stay balanced
+    nested_text = "Core overlap（语音代理架构 [低延迟推理与本地状态同步系统] 与企业级合规审计）"
+    clipped_nested = smart_clip(nested_text, 24)
+    assert len(clipped_nested) <= 24
+    assert clipped_nested.count("（") == clipped_nested.count("）")
+    assert clipped_nested.count("[") == clipped_nested.count("]")
+
+    # _normalize_assessment fallback paths use smart_clip with balanced brackets
+    long_turn = (
+        "Both Twins confirmed deep alignment on real-time agent infra "
+        "(specifically sub-120ms audio streaming, deterministic SQLite WAL audit logs, "
+        "and zero-leak invite-only reception rooms for founders and Seed investors)."
+    )
+    assessment = _normalize_assessment(
+        raw={"mutual_fit_score": 88, "verdict": "strong_match"},
+        my_twin=MyTwinProfile(name="Nora", owner_name="Elena"),
+        candidate=MatchCandidateProfile(key="cand_1", name="Marcus Rivera", org="Northstar"),
+        turns=[{"round": 1, "content": long_turn}],
+        room_url="",
+    )
+    for field in (
+        "synergy_summary",
+        "warm_intro_x_dm",
+        "warm_intro_linkedin_dm",
+        "warm_intro_reddit_dm",
+    ):
+        val = assessment[field]
+        assert val.count("(") == val.count(")")
+        assert not val.rstrip("…").endswith((",", "-", "("))
+
+    # 2. Matchmaker decision accepts `approved_channel` alias alongside `channel`
+    store = client.app.state.ext_store
+    store.save_prechat_session(
+        {
+            "session_id": "pre_alias_test",
+            "intent": "Seed intro",
+            "deal_goal": "15-min call",
+            "model_used": "openai/gpt-4o-mini",
+            "candidate": {"key": "cand_1", "name": "Marcus Rivera", "source_platform": "linkedin"},
+            "assessment": {"mutual_fit_score": 85, "verdict": "strong_match"},
+            "decision_status": "pending_review",
+            "approved_channel": "",
+            "decision_note": "",
+            "outreach_sent_at": "",
+            "created_at": "2026-12-30T00:00:00+00:00",
+            "updated_at": "2026-12-30T00:00:00+00:00",
+        }
+    )
+    dec_resp = client.post(
+        "/api/v1/matchmaker/sessions/pre_alias_test/decision",
+        json={
+            "decision": "approved",
+            "approved_channel": "linkedin",
+            "note": "Approved via alias field",
+        },
+    )
+    assert dec_resp.status_code == 200
+    assert dec_resp.json()["session"]["approved_channel"] == "linkedin"
+
+    # 3. NostrEventIn merges optional top-level room_id / sender_name / cipher into meta
+    pubkey = "a" * 64
+    created_at = 1735536000
+    kind = 4
+    tags: list[list[str]] = []
+    content = "nip44:opaque-ciphertext-envelope"
+    ev_id = compute_nip01_event_id(pubkey, created_at, kind, tags, content)
+
+    nostr_post = client.post(
+        "/api/v1/nostr/events",
+        json={
+            "id": ev_id,
+            "pubkey": pubkey,
+            "created_at": created_at,
+            "kind": kind,
+            "tags": tags,
+            "content": content,
+            "room_id": "room_top_meta_1",
+            "sender_name": "Elena Vance",
+            "cipher": "nip44-v2",
+        },
+    )
+    assert nostr_post.status_code == 200
+    assert nostr_post.json()["id_verified"] is True
+
+    nostr_get = client.get("/api/v1/nostr/events", params={"room_id": "room_top_meta_1"})
+    assert nostr_get.status_code == 200
+    events = nostr_get.json()["events"]
+    assert len(events) == 1
+    assert events[0]["meta"]["room_id"] == "room_top_meta_1"
+    assert events[0]["meta"]["sender_name"] == "Elena Vance"
+    assert events[0]["meta"]["cipher"] == "nip44-v2"
+
+
+
 
 
 

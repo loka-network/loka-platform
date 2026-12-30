@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Literal
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from .storage import ExtensionStore, utc_now_iso
@@ -126,4 +126,20 @@ def get_twin_training(
         "user_conclusions": user_conclusions,
         "twin_conclusions": twin_conclusions,
         "entries": entries,
+    }
+
+
+@router.delete("/training/{entry_id}")
+def delete_twin_training_entry(entry_id: str, request: Request) -> dict[str, Any]:
+    """Delete a twin training memory entry by id; returns 404 if absent."""
+    store = _get_store(request)
+    deleted = store.delete_twin_training(entry_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Twin training entry '{entry_id}' not found.",
+        )
+    return {
+        "ok": True,
+        "deleted_id": entry_id,
     }

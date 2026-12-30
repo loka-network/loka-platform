@@ -30,6 +30,9 @@ class NostrEventIn(BaseModel):
     content: str
     sig: str = ""
     meta: dict[str, Any] = Field(default_factory=dict)
+    room_id: str | None = None
+    sender_name: str | None = None
+    cipher: str | None = None
 
 
 def compute_nip01_event_id(
@@ -66,6 +69,14 @@ def ingest_nostr_event(event: NostrEventIn, request: Request) -> dict[str, Any]:
     id_verified = computed_id == event.id.lower()
     stored_at = utc_now_iso()
 
+    merged_meta: dict[str, Any] = dict(event.meta)
+    for field_name in ("room_id", "sender_name", "cipher"):
+        raw_val = getattr(event, field_name)
+        if raw_val is not None:
+            cleaned_val = raw_val.strip()
+            if cleaned_val and not merged_meta.get(field_name):
+                merged_meta[field_name] = cleaned_val
+
     record: dict[str, Any] = {
         "id": event.id,
         "pubkey": event.pubkey,
@@ -74,7 +85,7 @@ def ingest_nostr_event(event: NostrEventIn, request: Request) -> dict[str, Any]:
         "tags": event.tags,
         "content": event.content,  # Stored verbatim; never parsed or decrypted.
         "sig": event.sig,
-        "meta": event.meta,
+        "meta": merged_meta,
         "id_verified": id_verified,
         "stored_at": stored_at,
     }

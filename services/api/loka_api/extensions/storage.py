@@ -1677,6 +1677,21 @@ class ExtensionStore:
         )
         return total, user_conclusions, twin_conclusions, all_items[:safe_limit]
 
+    def delete_twin_training(self, entry_id: str) -> bool:
+        """Delete a twin training entry by ``memory_id``; return True if removed."""
+        cleaned = entry_id.strip()
+        if not cleaned:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM twin_training WHERE memory_id = ?",
+                (cleaned,),
+            )
+            deleted = cur.rowcount > 0
+            if deleted:
+                self._conn.commit()
+            return deleted
+
     # ------------------------------------------------------------------
     # Custom external trained agents registry (secret never exposed in lists)
     # ------------------------------------------------------------------
@@ -2686,10 +2701,12 @@ class ExtensionStore:
 
     @staticmethod
     def _row_to_reception_message(row: sqlite3.Row) -> dict[str, Any]:
+        sender = str(row["sender"])
         return {
             "msg_id": str(row["msg_id"]),
             "token": str(row["token"]),
-            "sender": str(row["sender"]),
+            "sender": sender,
+            "role": sender,
             "content": str(row["content"]),
             "cited_material_id": str(row["cited_material_id"]) or None,
             "cited_source_ref": str(row["cited_source_ref"]) or None,
@@ -2701,6 +2718,7 @@ class ExtensionStore:
     def add_reception_message(self, record: dict[str, Any]) -> dict[str, Any]:
         msg_id = str(record["msg_id"])
         created_at = str(record.get("created_at") or utc_now_iso())
+        sender = str(record.get("sender") or record.get("role") or "guest")
         with self._lock:
             self._conn.execute(
                 """
@@ -2712,7 +2730,7 @@ class ExtensionStore:
                 (
                     msg_id,
                     str(record["token"]),
-                    str(record["sender"]),
+                    sender,
                     str(record["content"]),
                     str(record.get("cited_material_id") or ""),
                     str(record.get("cited_source_ref") or ""),

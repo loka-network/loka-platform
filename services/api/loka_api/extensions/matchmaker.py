@@ -143,8 +143,15 @@ class PrechatDecisionRequest(BaseModel):
 
     decision: str = Field(..., min_length=1)
     channel: str = ""
+    approved_channel: str = ""
     note: str = ""
     outreach_sent: bool = False
+
+    @model_validator(mode="after")
+    def _resolve_channel_alias(self) -> PrechatDecisionRequest:
+        if not self.channel.strip() and self.approved_channel.strip():
+            self.channel = self.approved_channel.strip()
+        return self
 
 
 _DECISION_ALIASES: dict[str, str] = {
@@ -307,6 +314,114 @@ def _round_directive(
     )
 
 
+_OPEN_TO_CLOSE: dict[str, str] = {
+    "(": ")",
+    "[": "]",
+    "{": "}",
+    "（": "）",
+    "【": "】",
+}
+_CLOSE_TO_OPEN: dict[str, str] = {v: k for k, v in _OPEN_TO_CLOSE.items()}
+_TRAILING_DANGLING_CHARS = " \t\r\n,;:—–-/([{（【"
+
+
+def _unclosed_brackets(text: str) -> list[tuple[str, int]]:
+    """Return stack of unclosed opening brackets as ``(char, index)``."""
+    stack: list[tuple[str, int]] = []
+    for idx, ch in enumerate(text):
+        if ch in _OPEN_TO_CLOSE:
+            stack.append((ch, idx))
+        elif ch in _CLOSE_TO_OPEN:
+            expected_open = _CLOSE_TO_OPEN[ch]
+            if stack and stack[-1][0] == expected_open:
+                stack.pop()
+    return stack
+
+
+def _strip_dangling_tail(text: str) -> str:
+    """Iteratively strip trailing spaces, commas, hyphens, colons, and empty openers."""
+    out = text.rstrip(_TRAILING_DANGLING_CHARS)
+    while True:
+        prev = out
+        for opener, closer in _OPEN_TO_CLOSE.items():
+            if out.endswith(opener + closer):
+                out = out[: -len(opener + closer)].rstrip(_TRAILING_DANGLING_CHARS)
+        if out == prev:
+            break
+    return out
+
+
+def smart_clip(text: str, max_len: int) -> str:
+    """Clip text cleanly at a word boundary without dangling punctuation or unclosed brackets."""
+    if max_len <= 0:
+        return ""
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return ""
+    if len(cleaned) <= max_len:
+        unclosed = _unclosed_brackets(cleaned)
+        if not unclosed:
+            return cleaned
+        trimmed = _strip_dangling_tail(cleaned)
+        unclosed = _unclosed_brackets(trimmed)
+        if not unclosed:
+            return trimmed
+        closers = "".join(_OPEN_TO_CLOSE[ch] for ch, _ in reversed(unclosed))
+        if len(trimmed) + len(closers) <= max_len:
+            return trimmed + closers
+        return _strip_dangling_tail(trimmed[: unclosed[0][1]])
+
+    ellipsis = "…" if max_len >= 4 else ""
+    budget = max(1, max_len - len(ellipsis))
+
+    raw_slice = cleaned[:budget]
+    if budget < len(cleaned) and cleaned[budget].isalnum() and raw_slice[-1].isalnum():
+        last_space = raw_slice.rfind(" ")
+        if last_space >= max(1, int(budget * 0.35)):
+            raw_slice = raw_slice[:last_space]
+
+    snippet = _strip_dangling_tail(raw_slice)
+    if not snippet:
+        snippet = cleaned[:budget].rstrip()
+
+    unclosed = _unclosed_brackets(snippet)
+    while unclosed:
+        closers = "".join(_OPEN_TO_CLOSE[ch] for ch, _ in reversed(unclosed))
+        last_open_idx = unclosed[-1][1]
+        inner_tail = snippet[last_open_idx + 1 :].strip()
+        if not inner_tail:
+            snippet = _strip_dangling_tail(snippet[:last_open_idx])
+            unclosed = _unclosed_brackets(snippet)
+            continue
+
+        if len(snippet) + len(closers) + len(ellipsis) <= max_len:
+            snippet = snippet + closers
+            break
+
+        if len(snippet) + len(closers) <= max_len:
+            snippet = snippet + closers
+            ellipsis = ""
+            break
+
+        snippet = _strip_dangling_tail(snippet[: unclosed[0][1]])
+        unclosed = _unclosed_brackets(snippet)
+
+    if not snippet:
+        fallback_budget = max(1, max_len - len(ellipsis))
+        snippet = _strip_dangling_tail(cleaned[:fallback_budget])
+        for ch, idx in reversed(_unclosed_brackets(snippet)):
+            closer = _OPEN_TO_CLOSE[ch]
+            if len(snippet) + len(closer) <= max_len:
+                snippet += closer
+            else:
+                snippet = _strip_dangling_tail(snippet[:idx])
+
+    if ellipsis and not snippet.endswith((".", "!", "?", "…", "。", "！", "？")):
+        if len(snippet) + len(ellipsis) <= max_len:
+            return snippet + ellipsis
+    return snippet[:max_len]
+
+
 def _normalize_assessment(
     raw: dict[str, Any] | None,
     *,
@@ -335,7 +450,7 @@ def _normalize_assessment(
 
     synergy = str(parsed.get("synergy_summary") or "").strip()
     if not synergy:
-        last_line = turns[-1]["content"][:180] if turns else ""
+        last_line = smart_clip(turns[-1]["content"], 180) if turns else ""
         synergy = (
             f"{my_twin.name} and {candidate.name}'s Twin completed {len(turns)} rounds of "
             f"qualification ({verdict.replace('_', ' ')}): {last_line}"
@@ -355,15 +470,16 @@ def _normalize_assessment(
         f"— {my_twin.owner_name}"
     )
     x_dm = str(parsed.get("warm_intro_x_dm") or "").strip() or (
-        f"{first_name} — {my_twin.name} pre-checked our overlap: {synergy[:140]}{link_tail}"
+        f"{first_name} — {my_twin.name} pre-checked our overlap: {smart_clip(synergy, 140)}"
+        f"{link_tail}"
     )
     li_dm = str(parsed.get("warm_intro_linkedin_dm") or "").strip() or (
         f"Hi {first_name} — {my_twin.name} checked alignment with your work at "
-        f"{candidate.org or 'your team'}. {synergy[:150]}{link_tail}"
+        f"{candidate.org or 'your team'}. {smart_clip(synergy, 150)}{link_tail}"
     )
     reddit_dm = str(parsed.get("warm_intro_reddit_dm") or "").strip() or (
         f"Hey {first_name}, saw your thread and had my Twin check overlap: "
-        f"{synergy[:150]}{link_tail}"
+        f"{smart_clip(synergy, 150)}{link_tail}"
     )
 
     return {
