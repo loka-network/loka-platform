@@ -12,6 +12,7 @@ Gives Loka Twin an Antigravity / Codex-grade autonomous tool loop:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from typing import Any, Iterator
@@ -19,6 +20,8 @@ from typing import Any, Iterator
 import httpx
 
 from . import cdp_viewer, cloud_browser, gmail_oauth, outreach_mail, people_engine
+
+log = logging.getLogger(__name__)
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 PEOPLE_RE = re.compile(
@@ -541,7 +544,7 @@ def _tool_label(name: str, args: dict[str, Any], is_zh: bool) -> str:
         q = str(args.get("query") or "")[:30]
         return (f"检索全部历史对话：{q or '历史链接'}" if is_zh else f"Searching full chat history: {q or 'links'}")
     if name == "recall_memory":
-        return "检索 15 维识海记忆与个人偏好" if is_zh else "Recalling 15D Memory Sea context"
+        return "回想你说过的事和偏好" if is_zh else "Recalling what you have told me"
     if name == "search_people":
         q = str(args.get("query") or "")[:40]
         return f"全网多源找人：{q}" if is_zh else f"Searching people: {q}"
@@ -1263,28 +1266,11 @@ def stream_agent_run(
         })
         yield _sse("done", {"ok": True})
     except Exception as exc:
-        err_detail = str(exc)[:260]
-        if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
-            code = exc.response.status_code
-            try:
-                body = exc.response.json()
-                msg = (body.get("error") or {}).get("message") or body.get("message") or exc.response.text[:180]
-            except Exception:
-                msg = exc.response.text[:180]
-            if code == 402:
-                err_detail = f"HTTP 402（大模型 API 余额不足：{msg}）" if is_zh else f"HTTP 402 (Insufficient LLM API balance: {msg})"
-            elif code == 401:
-                err_detail = f"HTTP 401（大模型 API Key 无效：{msg}）" if is_zh else f"HTTP 401 (Invalid LLM API key: {msg})"
-            elif code == 429:
-                err_detail = f"HTTP 429（大模型请求限流：{msg}）" if is_zh else f"HTTP 429 (LLM rate limited: {msg})"
-            else:
-                err_detail = f"HTTP {code}: {msg}"
+        # The cause is for whoever runs the server. The person gets what they can act on.
+        log.warning("agent run failed: %s", type(exc).__name__, exc_info=True)
         yield _sse("answer", {
-            "text": (
-                f"⚠️ 大模型调用失败：{err_detail}\n请检查服务器 `infra/twin.env` 里的模型余额、Key 或模型名配置。"
-                if is_zh
-                else f"⚠️ LLM request failed: {err_detail}"
-            ),
+            "text": "我这边暂时连不上，这条还没有处理。请过一会儿再发一次。" if is_zh
+            else "I can't get through right now, so this hasn't been handled. Please send it again in a moment.",
             "steps_count": steps_done,
             "actions": inline_actions,
         })

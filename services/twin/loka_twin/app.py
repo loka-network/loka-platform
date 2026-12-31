@@ -2412,6 +2412,8 @@ def _thread_items(twin_id: str, limit: int = 50, session: str | None = None) -> 
                 "why_not": features.get("unjudgeable"),
                 "people": features.get("people") or None,
                 "people_query": features.get("people_query") or None,
+                "actions": features.get("actions") or None,
+                "steps": [step["title"] for step in _visible_steps(features)] or None,
             })
 
     if not is_main:
@@ -3869,6 +3871,92 @@ def _compact_people(search: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+def _compact_actions(raw: Any) -> list[dict[str, str]]:
+    """The buttons under an answer, kept with it so they are still there after a reload."""
+    out: list[dict[str, str]] = []
+    for act in (raw if isinstance(raw, list) else [])[:6]:
+        if not isinstance(act, dict) or act.get("type") not in ("link", "oauth", "browser"):
+            continue
+        url = str(act.get("url") or "")
+        if url and not url.startswith("https://"):
+            continue
+        if (act["type"] == "link" and not url) or (act["type"] == "oauth" and not act.get("scope")):
+            continue
+        out.append({key: str(act[key])[:800] for key in
+                    ("type", "scope", "url", "label", "labelZh", "labelEn") if act.get(key)})
+    return out
+
+
+#: Looking something up in its own memory is part of answering, not something it went and did.
+_QUIET_TOOLS = {"recall_memory", "search_chat_history"}
+
+
+def _visible_steps(features: dict[str, Any]) -> list[dict[str, str]]:
+    return [step for step in features.get("steps") or [] if step.get("tool") not in _QUIET_TOOLS]
+
+
+def _activity(twin_id: str, limit: int) -> list[dict[str, Any]]:
+    """What it actually did, newest first, from the rows the work itself left behind."""
+    items: list[dict[str, Any]] = []
+    for ctx in _store.list_contexts(twin_id, trigger="told", limit=500):
+        feats = ctx.get("features") or {}
+        steps = _visible_steps(feats)
+        if feats.get("session_deleted") or not (steps or feats.get("people") or feats.get("actions")):
+            continue
+        items.append({
+            "id": ctx["context_id"],
+            "kind": "task",
+            "at": ctx["observed_at"],
+            "title": str(ctx.get("state_text") or "")[:120],
+            "steps": [s["title"] for s in steps],
+            "waiting": any(s.get("status") == "needs_takeover" for s in steps),
+            "session_id": _ctx_session(ctx),
+        })
+    seen: set[tuple[str, str]] = set()
+    for note in _store.list_contexts(twin_id, trigger="note", limit=limit * 3):
+        text = str((note.get("features") or {}).get("reply") or "").strip()
+        key = (str(note["observed_at"])[:10], text)
+        if not text or key in seen:
+            continue
+        seen.add(key)
+        items.append({
+            "id": note["context_id"],
+            "kind": "note",
+            "at": note["observed_at"],
+            "title": re.sub(r"[*#`]", "", text.split("\n", 1)[0]).strip()[:120],
+            "steps": [],
+            "waiting": False,
+            "session_id": MAIN_SESSION,
+        })
+    for scope in ("mail", "calendar", "git", "gdrive", "notion", "slack"):
+        source = connectors.held(twin_id, scope)
+        if source and source.get("synced_at"):
+            items.append({
+                "id": f"sync_{scope}",
+                "kind": "sync",
+                "at": source["synced_at"],
+                "scope": scope,
+                "count": int(source.get("items") or 0),
+                "steps": [],
+                "waiting": False,
+            })
+    items.sort(key=lambda row: _aware(row["at"]), reverse=True)
+    return items[:limit]
+
+
+@app.get("/v1/twins/{twin_id}/activity")
+def list_activity(twin_id: str, limit: int = 30) -> dict[str, Any]:
+    """What it has done lately, what it is reading now, and what it promised to come back to."""
+    _twin_or_404(twin_id)
+    return {
+        "twin_id": twin_id,
+        "items": _activity(twin_id, max(1, min(limit, 100))),
+        "running": [{"id": j["job_id"], "name": j["name"], "at": j["started_at"]}
+                    for j in reversed(_jobs.get(twin_id, [])) if j["status"] == "reading"],
+        "followups": _proactive_store.list_followups(twin_id),
+    }
+
+
 class BrowserStartBody(BaseModel):
     url: str = Field(default="https://www.linkedin.com/feed/", max_length=800)
 
@@ -3940,6 +4028,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
     def _persisting_stream():
         saved_answer = False
         people_card: dict[str, Any] = {}
+        steps: dict[str, dict[str, str]] = {}
         for chunk in agent_runtime.stream_agent_run(
             twin_id,
             body.prompt,
@@ -3960,6 +4049,10 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
                         people_card["query"] = str(ws_payload["search"].get("query") or "")[:160]
                 except Exception:
                     pass
+            if chunk.startswith("event: step\n"):
+                step = json.loads(chunk.split("data: ", 1)[1].split("\n", 1)[0])
+                steps[str(step.get("id"))] = {key: str(step.get(key) or "")[:200]
+                                              for key in ("tool", "title", "status")}
             if not saved_answer and chunk.startswith("event: answer\n"):
                 try:
                     data_line = chunk.split("data: ", 1)[1].split("\n", 1)[0]
@@ -3975,6 +4068,10 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
                         if people_card.get("people"):
                             feats["people"] = people_card["people"]
                             feats["people_query"] = people_card.get("query")
+                        if actions := _compact_actions(payload.get("actions")):
+                            feats["actions"] = actions
+                        if steps:
+                            feats["steps"] = list(steps.values())[:12]
                         _store.add_context({
                             "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
                             "twin_id": twin_id,
@@ -4642,7 +4739,7 @@ async def scout_sources(request: Request) -> dict[str, Any]:
                     "scope": sc,
                     "account": h.get("account") or sc,
                     "synced_at": h.get("synced_at"),
-                    "item_count": int(h.get("item_count") or 0),
+                    "item_count": int(h.get("items") or 0),
                 })
     return {
         "twin_id": tid or "",
