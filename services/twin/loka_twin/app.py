@@ -22,6 +22,7 @@ Three things this service deliberately does not do, so that they stay visible as
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -58,7 +59,7 @@ from . import composio_oauth, exchange, open_oauth, scout_api, tv_channel, twin_
 from . import outreach_mail
 from . import outreach_social
 from . import people_engine
-from . import proactive_engine
+from . import goals, proactive_engine, runs
 from .people_store import PeopleStore
 from .push_hub import push_hub
 from . import text as text_module
@@ -2371,6 +2372,16 @@ def _ctx_session(context: dict[str, Any]) -> str:
     return str((context.get("features") or {}).get("session_id") or MAIN_SESSION)
 
 
+def _unanswered(twin_id: str, context: dict[str, Any]) -> dict[str, Any]:
+    """For a message with no answer yet: the run working on it, or that the run was cut off."""
+    features = context.get("features") or {}
+    run_id = features.get("run_id")
+    if not run_id or features.get("reply"):
+        return {}
+    run = runs.find(twin_id, run_id)
+    return {"run_id": run_id} if run and not run.finished else {"interrupted": True}
+
+
 def _thread_items(twin_id: str, limit: int = 50, session: str | None = None) -> list[dict[str, Any]]:
     """Every line of the conversation, oldest first, assembled from the ledger.
 
@@ -2397,6 +2408,7 @@ def _thread_items(twin_id: str, limit: int = 50, session: str | None = None) -> 
             "kind": "said_by_user",
             "at": context["observed_at"],
             "text": context["state_text"],
+            **_unanswered(twin_id, context),
         })
         # A reply with nothing sealed behind it: what it says when there was no claim to make,
         # or when it was handed something it cannot open. Carried on the context because that
@@ -2985,6 +2997,9 @@ async def twin_realtime_ws(websocket: WebSocket, twin_id: str) -> None:
 _people_store = PeopleStore()
 connectors.init_store(_people_store._pool)
 _proactive_store = proactive_engine.ProactiveStore(_people_store._pool)
+_goal_store = goals.GoalStore(_people_store._pool)
+#: Where websockets live, for the threads that need to reach one. Set at startup.
+_main_loop: asyncio.AbstractEventLoop | None = None
 
 
 def _maybe_capture_followup(twin_id: str, text: str, tz_name: str | None = None) -> dict[str, Any] | None:
@@ -3658,7 +3673,8 @@ async def ingest_contact_inbound_email(twin_id: str, body: InboundEmailBody) -> 
 @app.on_event("startup")
 async def _start_people_scheduler() -> None:
     """Durable background loop checking due recurring people searches every 60s."""
-    import asyncio
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
 
     async def _loop() -> None:
         tick_count = 0
@@ -4020,6 +4036,11 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
     received_at = _now()
     session_id = _clean_session_id(body.session_id)
     zone = _known_zone(body.timezone) or twin.get("timezone")
+    try:
+        run = runs.start(twin_id, session_id, body.prompt)
+    except runs.Busy as exc:
+        raise HTTPException(409, "still working on the last message") from exc
+    context_id = f"ctx_{uuid.uuid4().hex[:8]}"
     _maybe_capture_followup(twin_id, body.prompt, zone)
     if incoming.classify(body.prompt) not in ("path", "link"):
         threading.Thread(
@@ -4072,81 +4093,190 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
                 break
         return hits
 
-    def _persisting_stream():
-        saved_answer = False
+    def _keep(feats: dict[str, Any]) -> None:
+        _store.set_context_reply(context_id, feats)
+
+    def _work() -> bool:
+        """Do the work and keep the answer. True when it got one."""
+        history = _history(twin_id, session_id)[-24:]
+        # Kept before the work starts: what they asked must survive a closed page or a restart.
+        _store.add_context({
+            "context_id": context_id,
+            "twin_id": twin_id,
+            "state_text": body.prompt,
+            "trigger": "told",
+            "observed_at": received_at,
+            "features": {"agent": True, "session_id": session_id, "run_id": run.id},
+        })
+        run.add(agent_runtime._sse("run", {"id": run.id}))
         people_card: dict[str, Any] = {}
         steps: dict[str, dict[str, str]] = {}
         known = _recall(twin_id, body.prompt, unasked=True)
-        for chunk in agent_runtime.stream_agent_run(
+        stream = agent_runtime.stream_agent_run(
             twin_id,
             body.prompt,
             people_store=_people_store,
             memory_recall_fn=_recall,
             imap_config=_mail_config_for(twin_id),
             connectors_mod=connectors,
-            history=_history(twin_id, session_id)[-24:],
+            history=history,
             twin_profile=twin,
             history_search_fn=_search_full_history,
             exchange_account=exchange.Exchange(_open_oauth, twin_id),
             known=known,
             persona=_remember_safely(_twin_v2_store.get_profile, twin.get("owner_subject") or "demo"),
             local_now=received_at.astimezone(proactive_engine._safe_tz(zone)),
-        ):
-            if chunk.startswith("event: workspace\n"):
-                try:
-                    ws_payload = json.loads(chunk.split("data: ", 1)[1].split("\n", 1)[0])
-                    if ws_payload.get("mode") == "results" and isinstance(ws_payload.get("search"), dict):
-                        people_card["people"] = _compact_people(ws_payload["search"])
-                        people_card["query"] = str(ws_payload["search"].get("query") or "")[:160]
-                except Exception:
-                    pass
-            if chunk.startswith("event: step\n"):
-                step = json.loads(chunk.split("data: ", 1)[1].split("\n", 1)[0])
-                steps[str(step.get("id"))] = {key: str(step.get(key) or "")[:200]
-                                              for key in ("tool", "title", "status")}
-            if not saved_answer and chunk.startswith("event: answer\n"):
-                try:
-                    data_line = chunk.split("data: ", 1)[1].split("\n", 1)[0]
-                    payload = json.loads(data_line)
-                    ans_text = str(payload.get("text") or "").strip()
-                    # Only an answer the model wrote had the memories in front of it.
-                    memories = list(read) if payload.pop("read_memory", False) else []
-                    chunk = agent_runtime._sse("answer", {**payload, "memories": memories})
-                    if ans_text:
-                        feats: dict[str, Any] = {
-                            "reply": ans_text,
-                            "bubbles": voice.bubbles(ans_text),
-                            "agent": True,
-                            "session_id": session_id,
-                        }
-                        if people_card.get("people"):
-                            feats["people"] = people_card["people"]
-                            feats["people_query"] = people_card.get("query")
-                        if actions := _compact_actions(payload.get("actions")):
-                            feats["actions"] = actions
-                        if steps:
-                            feats["steps"] = list(steps.values())[:12]
-                        if memories:
-                            # Ids, not words: a memory forgotten later must not live on here.
-                            feats["memories"] = memories
-                        _store.add_context({
-                            "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
-                            "twin_id": twin_id,
-                            "state_text": body.prompt,
-                            "trigger": "told",
-                            "observed_at": received_at,
-                            "features": feats,
-                        })
-                        saved_answer = True
-                except Exception:
-                    pass
-            yield chunk
+            goal_store=_goal_store,
+        )
+        answered = False
+        for chunk in stream:
+            event = chunk.split("\n", 1)[0].removeprefix("event: ")
+            payload = json.loads(chunk.split("data: ", 1)[1].split("\n", 1)[0])
+            if event == "step":
+                steps[str(payload.get("id"))] = {key: str(payload.get(key) or "")[:200]
+                                                 for key in ("tool", "title", "status")}
+            elif event == "workspace" and payload.get("mode") == "results" \
+                    and isinstance(payload.get("search"), dict):
+                people_card["people"] = _compact_people(payload["search"])
+                people_card["query"] = str(payload["search"].get("query") or "")[:160]
+            if run.stopping and not answered:
+                # A step is announced before it runs, so leaving here means it never does.
+                stream.close()
+                finished = [s for s in steps.values() if s["status"] != "running"]
+                text = agent_runtime.stopped_answer(
+                    body.prompt, [s["title"] for s in _visible_steps({"steps": finished})])
+                _keep({"reply": text, "bubbles": voice.bubbles(text), "stopped": True,
+                       **({"steps": finished[:12]} if finished else {})})
+                run.add(agent_runtime._sse("answer", {"text": text, "memories": []}))
+                run.add(agent_runtime._sse("done", {"ok": True}))
+                return True
+            if event == "answer" and not answered:
+                text = str(payload.get("text") or "").strip()
+                # Only an answer the model wrote had the memories in front of it.
+                memories = list(read) if payload.pop("read_memory", False) else []
+                chunk = agent_runtime._sse("answer", {**payload, "memories": memories})
+                if text:
+                    feats: dict[str, Any] = {"reply": text, "bubbles": voice.bubbles(text)}
+                    if people_card.get("people"):
+                        feats["people"] = people_card["people"]
+                        feats["people_query"] = people_card.get("query")
+                    if actions := _compact_actions(payload.get("actions")):
+                        feats["actions"] = actions
+                    if steps:
+                        feats["steps"] = list(steps.values())[:12]
+                    if memories:
+                        # Ids, not words: a memory forgotten later must not live on here.
+                        feats["memories"] = memories
+                    _keep(feats)
+                    answered = True
+            elif event == "done":
+                answered = answered and payload.get("ok") is not False
+            run.add(chunk)
+        return answered
 
+    def _in_background() -> None:
+        ok = False
+        try:
+            ok = _work()
+        except Exception:
+            log.warning("agent run ended early", exc_info=True)
+        run.finish()
+        if not run.stopping and not run.was_seen():
+            _tell_them_it_ended(run, ok)
+
+    threading.Thread(target=_in_background, daemon=True).start()
+    return _watching(run)
+
+
+def _watching(run: runs.Run) -> StreamingResponse:
     return StreamingResponse(
-        _persisting_stream(),
+        run.watch(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+def _tell_them_it_ended(run: runs.Run, ok: bool) -> None:
+    """They closed the page while it worked. Let their devices know, if they allowed that."""
+    if _main_loop is None:
+        return
+    zh = bool(re.search(r"[\u4e00-\u9fff]", run.prompt))
+    title = ("做完了" if zh else "Done") if ok else ("这件事没做成" if zh else "This didn't get done")
+    asyncio.run_coroutine_threadsafe(push_hub.deliver(
+        run.twin_id, source="twin", event_type="run_finished", title=title,
+        body=run.prompt[:100], payload={"session_id": run.session_id}), _main_loop)
+
+
+@app.get("/v1/twins/{twin_id}/agent/runs")
+def live_agent_runs(twin_id: str) -> dict[str, Any]:
+    """What it is working on right now, whether or not a page is watching."""
+    _twin_or_404(twin_id)
+    return {"runs": [run.as_dict() for run in runs.live(twin_id)]}
+
+
+@app.get("/v1/twins/{twin_id}/agent/runs/{run_id}/stream")
+def watch_agent_run(twin_id: str, run_id: str) -> StreamingResponse:
+    """Everything a run has produced so far, then the rest as it happens."""
+    _twin_or_404(twin_id)
+    run = runs.find(twin_id, run_id)
+    if run is None:
+        raise HTTPException(404, "run not found")
+    return _watching(run)
+
+
+@app.post("/v1/twins/{twin_id}/agent/runs/{run_id}/stop")
+def stop_agent_run(twin_id: str, run_id: str) -> dict[str, Any]:
+    """Stop before the next step. One already under way finishes, and the answer names it."""
+    _twin_or_404(twin_id)
+    run = runs.find(twin_id, run_id)
+    if run is None:
+        raise HTTPException(404, "run not found")
+    run.stopping = True
+    return {"ok": True, "finished": run.finished}
+
+
+class GoalBody(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    due: str | None = Field(default=None, max_length=10)
+    steps: list[str] = Field(default_factory=list, max_length=goals.MAX_STEPS)
+
+
+class GoalPatchBody(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    due: str | None = Field(default=None, max_length=10)
+    status: Literal["active", "done", "dropped"] | None = None
+    add_steps: list[str] | None = Field(default=None, max_length=goals.MAX_STEPS)
+    done_steps: list[str] | None = None
+    reopen_steps: list[str] | None = None
+    remove_steps: list[str] | None = None
+
+
+@app.get("/v1/twins/{twin_id}/goals")
+def list_goals(twin_id: str) -> dict[str, Any]:
+    """Goals and their steps. ``fresh`` until the first one is ever saved."""
+    _twin_or_404(twin_id)
+    return {"goals": _goal_store.list(twin_id), "fresh": not _goal_store.ever(twin_id)}
+
+
+@app.post("/v1/twins/{twin_id}/goals")
+def create_goal(twin_id: str, body: GoalBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    try:
+        return {"goal": _goal_store.create(twin_id, body.title, due=body.due, steps=body.steps)}
+    except goals.GoalError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.patch("/v1/twins/{twin_id}/goals/{goal_id}")
+def change_goal(twin_id: str, goal_id: str, body: GoalPatchBody) -> dict[str, Any]:
+    _twin_or_404(twin_id)
+    try:
+        goal = _goal_store.change(twin_id, goal_id, **body.model_dump(exclude_none=True))
+    except goals.GoalError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    if goal is None:
+        raise HTTPException(404, "goal not found")
+    return {"goal": goal}
 
 
 @app.post("/v1/twins/{twin_id}/people/suggestions")
