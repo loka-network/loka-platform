@@ -103,3 +103,12 @@ curl -X POST https://chat.loka.global/api/twin/v1/open/oauth/revoke \
   -d '{"client_id": "lokaworld", "client_secret": "<LOKA_OPEN_LOKAWORLD_SECRET>", "token": "loka_rt_..."}'
 ```
 Users can also revoke access anytime in **LokaChat → Personalize → Authorized external apps**.
+
+## 4. Repeated Events
+Put a stable id in `metadata.event_id` when an event may be sent again after a lost answer. The same app and Twin can store one id only once; a repeat returns `"duplicate": true`.
+
+## 5. Loka Exchange (`twin:trade:read`, `twin:trade:order`)
+Only the exchange client is given these scopes. They are not part of the defaults.
+- The Twin's chat tools `exchange_portfolio` and `exchange_order` call the exchange with `LOKA_EXCHANGE_SERVICE_KEY` and the id of the grant the user gave the exchange.
+- The exchange decides whether an order waits for the user or fits the automatic limits the user set there. LokaChat cannot confirm orders or change limits.
+- Trading records from the exchange are not written to the 15D memory, so `twin:context:read` never returns them to other apps.

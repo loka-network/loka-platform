@@ -50,6 +50,18 @@ SCOPE_CATALOG: dict[str, dict[str, str]] = {
         "desc_en": "Allows the app to store completed reports and key takeaways in your 15D Memory Sea.",
         "desc_zh": "允许应用将推演报告摘要与核心结论同步回你的 15D 识海，帮助分身持续成长。",
     },
+    "twin:trade:read": {
+        "title_en": "Let your Twin see your exchange account",
+        "title_zh": "让分身查看你的交易所账户",
+        "desc_en": "Your Twin can read your balances, holdings and orders there. Other apps cannot.",
+        "desc_zh": "分身可以查看你在交易所的余额、持仓和委托，其他应用看不到。",
+    },
+    "twin:trade:order": {
+        "title_en": "Let your Twin ask for orders",
+        "title_zh": "让分身发起订单",
+        "desc_en": "Every order waits for your confirmation unless you set limits for automatic trading on the exchange page.",
+        "desc_zh": "每一笔都要你确认；只有你在交易所页面设置了限额，分身才能在限额内直接下单。",
+    },
 }
 
 DEFAULT_SCOPES = ["twin:profile", "twin:context:read", "twin:events:write"]
@@ -181,6 +193,7 @@ class OpenOAuthStore:
         self._pg_ready = False
         self._mem_codes: dict[str, dict[str, Any]] = {}
         self._mem_grants: dict[str, dict[str, Any]] = {}
+        self._mem_events: dict[tuple[str, str, str], str] = {}
         if self._dsn:
             self._try_init_pg()
 
@@ -218,6 +231,14 @@ class OpenOAuthStore:
                 revoked BOOLEAN NOT NULL DEFAULT FALSE,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )""",
+            """CREATE TABLE IF NOT EXISTS open_app_events (
+                client_id TEXT NOT NULL,
+                twin_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                PRIMARY KEY (client_id, twin_id, event_id)
             )""",
             "CREATE INDEX IF NOT EXISTS ix_open_grants_owner ON open_oauth_grants (owner_id, updated_at DESC)",
             "CREATE INDEX IF NOT EXISTS ix_open_grants_at ON open_oauth_grants (access_token_hash)",
@@ -294,7 +315,11 @@ class OpenOAuthStore:
                     raise ValueError("expired_code")
                 if row["code_challenge"] and (not code_verifier or not compare_digest(row["code_challenge"], _pkce_s256(code_verifier))):
                     raise ValueError("invalid_pkce_verifier")
-                conn.execute("UPDATE open_oauth_codes SET used = TRUE WHERE code = %s", (code,))
+                # Two exchanges of one code can both read it unused; only one may take it.
+                taken = conn.execute(
+                    "UPDATE open_oauth_codes SET used = TRUE WHERE code = %s AND used = FALSE", (code,))
+                if not taken.rowcount:
+                    raise ValueError("invalid_grant")
                 conn.commit()
                 rec = dict(row)
         else:
@@ -388,12 +413,14 @@ class OpenOAuthStore:
                 ).fetchone()
                 if not row:
                     raise ValueError("invalid_grant")
-                conn.execute(
+                renewed = conn.execute(
                     """UPDATE open_oauth_grants
                        SET access_token_hash = %s, refresh_token_hash = %s, access_expires_at = %s, updated_at = NOW()
-                       WHERE grant_id = %s""",
-                    (_hash_token(new_at), _hash_token(new_rt), exp, row["grant_id"]),
+                       WHERE grant_id = %s AND refresh_token_hash = %s AND revoked = FALSE""",
+                    (_hash_token(new_at), _hash_token(new_rt), exp, row["grant_id"], rt_hash),
                 )
+                if not renewed.rowcount:
+                    raise ValueError("invalid_grant")
                 conn.commit()
                 return {
                     "token_type": "Bearer",
@@ -479,6 +506,55 @@ class OpenOAuthStore:
                     g["revoked"] = True
                     hit = True
             return hit
+
+    def active_grant(self, twin_id: str, client_id: str, scope: str) -> str | None:
+        """The newest permission this Twin's owner gave one app, if it covers ``scope``."""
+        if self._try_init_pg():
+            with self._conn() as conn:
+                row = conn.execute(
+                    """SELECT grant_id, scopes FROM open_oauth_grants
+                       WHERE twin_id = %s AND client_id = %s AND revoked = FALSE
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (twin_id, client_id),
+                ).fetchone()
+        else:
+            with _LOCK:
+                rows = [g for g in self._mem_grants.values()
+                        if g["twin_id"] == twin_id and g["client_id"] == client_id and not g["revoked"]]
+                row = max(rows, key=lambda g: g["created_at"]) if rows else None
+        return str(row["grant_id"]) if row and scope in (row["scopes"] or []) else None
+
+    def record_event(self, *, client_id: str, twin_id: str, event_id: str, title: str) -> bool:
+        """False when this app already sent this event, so a repeated delivery changes nothing."""
+        if self._try_init_pg():
+            with self._conn() as conn:
+                res = conn.execute(
+                    """INSERT INTO open_app_events (client_id, twin_id, event_id, title) VALUES (%s,%s,%s,%s)
+                       ON CONFLICT DO NOTHING""",
+                    (client_id, twin_id, event_id, title),
+                )
+                conn.commit()
+                return (res.rowcount or 0) > 0
+        with _LOCK:
+            key = (client_id, twin_id, event_id)
+            if key in self._mem_events:
+                return False
+            self._mem_events[key] = title
+            return True
+
+    def recent_events(self, twin_id: str, client_id: str, limit: int) -> list[str]:
+        """Titles of what this app reported last, newest first."""
+        if self._try_init_pg():
+            with self._conn() as conn:
+                rows = conn.execute(
+                    """SELECT title FROM open_app_events WHERE twin_id = %s AND client_id = %s
+                       ORDER BY created_at DESC LIMIT %s""",
+                    (twin_id, client_id, limit),
+                ).fetchall()
+            return [str(r["title"]) for r in rows]
+        with _LOCK:
+            titles = [t for (c, tw, _), t in self._mem_events.items() if c == client_id and tw == twin_id]
+        return titles[::-1][:limit]
 
     def list_owner_grants(self, owner_id: str) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []

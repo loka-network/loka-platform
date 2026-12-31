@@ -54,7 +54,7 @@ from . import connectors
 from . import agent_runtime
 from . import cdp_viewer
 from . import cloud_browser
-from . import composio_oauth, open_oauth, scout_api, tv_channel, twin_v2
+from . import composio_oauth, exchange, open_oauth, scout_api, tv_channel, twin_v2
 from . import outreach_mail
 from . import outreach_social
 from . import people_engine
@@ -3950,6 +3950,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
             history=_history(twin_id, session_id)[-24:],
             twin_profile=twin,
             history_search_fn=_search_full_history,
+            exchange_account=exchange.Exchange(_open_oauth, twin_id),
         ):
             if chunk.startswith("event: workspace\n"):
                 try:
@@ -5050,6 +5051,17 @@ async def open_twin_events(request: Request, body: OpenEventBody) -> dict[str, A
     grant = await run_in_threadpool(_open_grant_or_401, request, "twin:events:write")
     tid = str(grant["twin_id"])
     client_name = str(grant.get("client_name") or grant.get("client_id") or "External App")
+    from_exchange = bool(exchange.client_id()) and grant.get("client_id") == exchange.client_id()
+    event_id = str(body.metadata.get("event_id") or "")[:200] or (uuid.uuid4().hex if from_exchange else "")
+    if event_id:
+        fresh = await run_in_threadpool(
+            _open_oauth.record_event, client_id=str(grant["client_id"]), twin_id=tid, event_id=event_id, title=body.title)
+        if not fresh:
+            return {"ok": True, "twin_id": tid, "ingested": False, "duplicate": True}
+    if from_exchange:
+        # Trading records stay out of the 15D memory: other authorised apps may be given summaries of
+        # that. The Twin reads these through its exchange tools and prompt instead.
+        return {"ok": True, "twin_id": tid, "ingested": False}
     lines = [f"[{client_name} · {body.event_type}] {body.title}", body.summary[:2000]]
     if body.takeaways:
         lines.append("Key takeaways:\n" + "\n".join(f"- {t[:240]}" for t in body.takeaways[:8]))
