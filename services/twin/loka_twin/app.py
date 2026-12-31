@@ -32,7 +32,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 from typing import Any, Literal
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
@@ -2414,6 +2414,7 @@ def _thread_items(twin_id: str, limit: int = 50, session: str | None = None) -> 
                 "people_query": features.get("people_query") or None,
                 "actions": features.get("actions") or None,
                 "steps": [step["title"] for step in _visible_steps(features)] or None,
+                "memories": features.get("memories") or None,
             })
 
     if not is_main:
@@ -3836,6 +3837,8 @@ async def _start_people_scheduler() -> None:
 class AgentRunBody(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)
     session_id: str | None = Field(default=None, max_length=64)
+    #: Where the person is now. "Tomorrow at three" means three o'clock there.
+    timezone: str | None = Field(default=None, max_length=64)
 
 
 class PeopleSuggestBody(BaseModel):
@@ -3954,7 +3957,45 @@ def list_activity(twin_id: str, limit: int = 30) -> dict[str, Any]:
         "running": [{"id": j["job_id"], "name": j["name"], "at": j["started_at"]}
                     for j in reversed(_jobs.get(twin_id, [])) if j["status"] == "reading"],
         "followups": _proactive_store.list_followups(twin_id),
+        "drafts": [str((c.get("person") or {}).get("name") or "")
+                   for c in _people_store.list_contacts(twin_id) if c.get("status") == "draft_ready"],
     }
+
+
+@app.get("/v1/twins/{twin_id}/calendar/today")
+def calendar_today(twin_id: str, tz: str | None = None) -> dict[str, Any]:
+    """Today's events where the person is. ``events`` is null when no Google calendar is connected."""
+    twin = _twin_or_404(twin_id)
+    held = connectors.held(twin_id, "calendar") or {}
+    config = held.get("config") or {}
+    if config.get("method") != "google_oauth" or not config.get("access_token"):
+        return {"twin_id": twin_id, "events": None}
+    zone = proactive_engine._safe_tz(_known_zone(tz) or twin.get("timezone"))
+    start = _now().astimezone(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        events = connectors.gcal_events(
+            config["access_token"], config.get("refresh_token"),
+            time_min=start, time_max=start + timedelta(days=1),
+            on_refresh=lambda token: connectors.hold(
+                twin_id, "calendar", {**config, "access_token": token}, held.get("account")),
+        )
+    except connectors.ConnectError as exc:
+        log.warning("calendar for today failed: %s", exc)
+        raise HTTPException(502, "calendar unavailable") from None
+    out = []
+    for event in events:
+        mine = next((a for a in event.get("attendees") or [] if a.get("self")), {})
+        if event.get("status") == "cancelled" or mine.get("responseStatus") == "declined":
+            continue
+        begins, ends = event.get("start") or {}, event.get("end") or {}
+        out.append({
+            "id": str(event.get("id") or ""),
+            "title": str(event.get("summary") or "")[:200],
+            "start": begins.get("dateTime"),
+            "end": ends.get("dateTime"),
+            "place": str(event.get("location") or "")[:200],
+        })
+    return {"twin_id": twin_id, "events": out}
 
 
 class BrowserStartBody(BaseModel):
@@ -3978,21 +4019,27 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
     twin = _twin_or_404(twin_id)
     received_at = _now()
     session_id = _clean_session_id(body.session_id)
-    _maybe_capture_followup(twin_id, body.prompt, twin.get("timezone"))
+    zone = _known_zone(body.timezone) or twin.get("timezone")
+    _maybe_capture_followup(twin_id, body.prompt, zone)
     if incoming.classify(body.prompt) not in ("path", "link"):
         threading.Thread(
             target=_remember_safely,
             args=(_memory.ingest, twin_id, body.prompt),
-            kwargs={"owner_name": twin.get("display_name"), "zone": twin.get("timezone")},
+            kwargs={"owner_name": twin.get("display_name"), "zone": zone},
             daemon=True,
         ).start()
 
-    def _recall(tid: str, q: str) -> list[str]:
+    #: Every memory put in front of the model for this answer, in the order it was read.
+    read: dict[str, None] = {}
+
+    def _recall(tid: str, q: str, **kw: Any) -> list[str]:
         try:
-            return _recalled_lines(_memory.recall(tid, q), limit=6)
+            found = _came_to_mind(tid, q, **kw)
         except Exception:
             log.warning("memory recall failed", exc_info=True)
             return []
+        read.update(dict.fromkeys(node_id for node_id, _ in found))
+        return [line for _, line in found]
 
     def _search_full_history(tid: str, query: str = "", *, only_urls: bool = False, limit: int = 15) -> list[dict[str, Any]]:
         """Search the twin's full persisted chat archive in Postgres (not capped at recent turns)."""
@@ -4029,6 +4076,7 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
         saved_answer = False
         people_card: dict[str, Any] = {}
         steps: dict[str, dict[str, str]] = {}
+        known = _recall(twin_id, body.prompt, unasked=True)
         for chunk in agent_runtime.stream_agent_run(
             twin_id,
             body.prompt,
@@ -4040,6 +4088,9 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
             twin_profile=twin,
             history_search_fn=_search_full_history,
             exchange_account=exchange.Exchange(_open_oauth, twin_id),
+            known=known,
+            persona=_remember_safely(_twin_v2_store.get_profile, twin.get("owner_subject") or "demo"),
+            local_now=received_at.astimezone(proactive_engine._safe_tz(zone)),
         ):
             if chunk.startswith("event: workspace\n"):
                 try:
@@ -4058,6 +4109,9 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
                     data_line = chunk.split("data: ", 1)[1].split("\n", 1)[0]
                     payload = json.loads(data_line)
                     ans_text = str(payload.get("text") or "").strip()
+                    # Only an answer the model wrote had the memories in front of it.
+                    memories = list(read) if payload.pop("read_memory", False) else []
+                    chunk = agent_runtime._sse("answer", {**payload, "memories": memories})
                     if ans_text:
                         feats: dict[str, Any] = {
                             "reply": ans_text,
@@ -4072,6 +4126,9 @@ def run_twin_agent_sse(twin_id: str, body: AgentRunBody) -> StreamingResponse:
                             feats["actions"] = actions
                         if steps:
                             feats["steps"] = list(steps.values())[:12]
+                        if memories:
+                            # Ids, not words: a memory forgotten later must not live on here.
+                            feats["memories"] = memories
                         _store.add_context({
                             "context_id": f"ctx_{uuid.uuid4().hex[:8]}",
                             "twin_id": twin_id,
@@ -4507,6 +4564,40 @@ def _recalled_lines(found: dict[str, Any], *, limit: int) -> list[str]:
         label, summary = str(item["label"]).strip(), str(item.get("summary") or "").strip()
         lines.append((label if not summary or summary in label else f"{label}: {summary}")[:280])
     return [line for line in lines if line]
+
+
+def _came_to_mind(twin_id: str, query: str, *, unasked: bool = False,
+                  limit: int = 8) -> list[tuple[str, str]]:
+    """The owner's memories that bear on ``query``: node id, and the line the model reads.
+
+    ``unasked`` is the look taken before every answer. It leaves out what recall adds when
+    little matched, and opens no gap: most messages are not questions about the owner.
+    """
+    found = _memory.recall(twin_id, query, open_gaps=not unasked)
+    out: list[tuple[str, str]] = []
+    for item in found["chosen"]:
+        if unasked and item.get("filled"):
+            continue
+        label, summary = str(item["label"]).strip(), str(item.get("summary") or "").strip()
+        line = label if not summary or summary in label else f"{label}: {summary}"
+        if item.get("due_at"):
+            line += f" (promised, due {item['due_at']})"
+        elif float(item.get("q") or 0) < 0.5:
+            line += " (not sure)"
+        out.append((item["node_id"], line[:280]))
+    for trait in found.get("traits") or []:
+        detail = " ".join(str(trait[k]) for k in ("trigger", "response") if trait.get(k))
+        line = f"{trait['kind']}: {trait['label']}" + (f" ({detail})" if detail else "")
+        out.append((trait["node_id"], line[:280]))
+    return out[:limit]
+
+
+def _known_zone(name: str | None) -> str | None:
+    """The time zone name if it is a real one."""
+    try:
+        return ZoneInfo(name).key if name else None
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return None
 
 
 #: What to recall when there is no topic to go on.

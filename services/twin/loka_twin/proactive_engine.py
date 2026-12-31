@@ -41,14 +41,50 @@ def _iso(dt: Any) -> str:
 
 _REL_MIN_RE = re.compile(r"(\d{1,3})\s*(?:分钟|min(?:ute)?s?)\s*(?:后|之后|later|from now)?", re.I)
 _REL_HOUR_RE = re.compile(r"(\d{1,2})\s*(?:个?小时|hours?|hrs?)\s*(?:后|之后|later|from now)?", re.I)
-_TOMORROW_RE = re.compile(r"(明天|明日|tomorrow)", re.I)
+_DAY_RE = re.compile(r"(大后天|后天|明天|明日|明早|明晚|今天|今晚|今日|tomorrow|today|tonight)", re.I)
+_DAYS_AHEAD = {"大后天": 3, "后天": 2, "明天": 1, "明日": 1, "明早": 1, "明晚": 1, "tomorrow": 1}
 _NEXT_WEEK_RE = re.compile(r"(下周|next\s+week)", re.I)
 _WEEKDAY_ZH_RE = re.compile(r"(?:这|本|下)?(?:周|星期)([一二三四五六日天])")
+_PART = r"凌晨|早上|早晨|上午|中午|下午|午后|傍晚|晚上|明早|明晚|今晚"
+_NUM = r"\d{1,2}|十[一二]?|[一二两三四五六七八九]"
+# A bare "一点" is usually "a little", so an hour counts only next to a day or a part of one.
+_CLOCK_ZH_RE = re.compile(
+    rf"(?:(?P<part>{_PART})|(?:天|日|周[一二三四五六日天]|星期[一二三四五六日天]))\s*的?\s*"
+    rf"(?P<hour>{_NUM})\s*(?:点钟?|时|[:：](?P<min>[0-5]\d))(?:(?P<half>半)|(?P<min2>[0-5]?\d)\s*分)?"
+)
+_CLOCK_RE = re.compile(r"(?<![\d:：])(?P<hour>[01]?\d|2[0-3])[:：](?P<min>[0-5]\d)\s*(?P<ap>am|pm)?", re.I)
+_CLOCK_EN_RE = re.compile(r"\b(?P<hour>1[0-2]|0?[1-9])\s*(?P<ap>am|pm)\b", re.I)
+_ZH_NUM = {n: i for i, n in enumerate("一二三四五六七八九十", 1)} | {"两": 2, "十一": 11, "十二": 12}
 _COMMITMENT_CUE_RE = re.compile(
     r"(提醒我|别忘了|记得|帮我盯着|等.{1,12}(?:回复|回信)|跟进一下|remind\s+me|don't\s+let\s+me\s+forget|follow\s*up\s+(?:with|on))",
     re.I,
 )
+_WHEN = (rf"(?:大后天|后天|明天|明日|今天|今日|下周|(?:这|本|下)?(?:周|星期)[一二三四五六日天]|{_PART}"
+         rf"|(?:{_NUM})\s*(?:点钟?(?:半|[0-5]?\d\s*分)?|[:：][0-5]\d)|\d+\s*(?:分钟|个?小时)(?:之?后)?)")
+_REMINDER_LEAD_RE = re.compile(
+    rf"^(?:请|帮我|麻烦)?(?:{_WHEN}[\s的，,]*)*(?:提醒我|别忘了|记得)(?:[\s，,]*{_WHEN}的?)*\s*")
 _WEEKDAY_MAP = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+
+
+def _clock_in(text: str) -> tuple[int, int] | None:
+    """The time of day a message names, on a 24-hour clock."""
+    m = _CLOCK_ZH_RE.search(text) or _CLOCK_RE.search(text) or _CLOCK_EN_RE.search(text)
+    if m is None:
+        return None
+    got = m.groupdict()
+    hour = int(got["hour"]) if got["hour"].isdigit() else _ZH_NUM[got["hour"]]
+    minute = 30 if got.get("half") else int(got.get("min") or got.get("min2") or 0)
+    part, ap = got.get("part") or "", (got.get("ap") or "").lower()
+    late = part in ("下午", "午后", "傍晚", "晚上", "明晚", "今晚") or (part == "中午" and hour < 10) or ap == "pm"
+    if late and hour < 12:
+        hour += 12
+    elif hour == 12 and (ap == "am" or part == "凌晨"):
+        hour = 0
+    elif hour == 12 and part in ("晚上", "明晚", "今晚"):
+        hour = 24
+    elif not part and not ap and got.get("min") is None and hour < 7:
+        hour += 12      # "明天3点" is an afternoon far more often than the middle of the night
+    return (hour, minute) if hour <= 24 else None
 
 
 def extract_followup_from_message(
@@ -69,6 +105,17 @@ def extract_followup_from_message(
     local_now = now.astimezone(tz)
     due_local: datetime | None = None
 
+    clock = _clock_in(raw)
+    day_match = _DAY_RE.search(raw)
+    day_word = day_match.group(1).lower() if day_match else ""
+    afternoon = any(k in raw for k in ("下午", "午后", "afternoon"))
+    evening = any(k in raw for k in ("晚上", "今晚", "明晚", "傍晚", "tonight", "evening"))
+
+    def on_day(days: int, hour: int, minute: int = 0) -> datetime:
+        hour, minute = clock or (hour, minute)
+        midnight = (local_now + timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return midnight + timedelta(hours=hour, minutes=minute)
+
     m_min = _REL_MIN_RE.search(raw)
     m_hr = _REL_HOUR_RE.search(raw)
     if m_min:
@@ -77,9 +124,6 @@ def extract_followup_from_message(
     elif m_hr:
         hrs = max(1, min(int(m_hr.group(1)), 72))
         due_local = local_now + timedelta(hours=hrs)
-    elif _TOMORROW_RE.search(raw):
-        target_hour = 14 if any(k in raw for k in ("下午", "午后", "afternoon")) else 9
-        due_local = (local_now + timedelta(days=1)).replace(hour=target_hour, minute=0, second=0, microsecond=0)
     elif _WEEKDAY_ZH_RE.search(raw):
         wd_match = _WEEKDAY_ZH_RE.search(raw)
         assert wd_match is not None
@@ -89,12 +133,17 @@ def extract_followup_from_message(
             days_ahead = days_ahead + 7 if days_ahead <= 0 else days_ahead
             if "下" in wd_match.group(0) and days_ahead < 7:
                 days_ahead += 7
-        target_hour = 15 if any(k in raw for k in ("下午", "午后")) else 10
-        due_local = (local_now + timedelta(days=days_ahead)).replace(hour=target_hour, minute=0, second=0, microsecond=0)
+        due_local = on_day(days_ahead, 15 if afternoon else 20 if evening else 10)
     elif _NEXT_WEEK_RE.search(raw):
         days_ahead = (7 - local_now.weekday()) or 7
-        due_local = (local_now + timedelta(days=days_ahead)).replace(hour=9, minute=30, second=0, microsecond=0)
-    else:
+        due_local = on_day(days_ahead, 9, 30)
+    elif day_word or clock:
+        ahead = _DAYS_AHEAD.get(day_word, 0)
+        if ahead or clock or evening:
+            due_local = on_day(ahead, 14 if afternoon else 20 if evening else 9)
+            if due_local <= local_now:
+                due_local += timedelta(days=1)
+    if due_local is None:
         # Generic commitment ("等他回邮件告诉我" / "记得跟进张总"): check back in 4 hours or next morning
         candidate = local_now + timedelta(hours=4)
         if candidate.hour >= 22 or candidate.hour < 8:
@@ -102,7 +151,7 @@ def extract_followup_from_message(
         due_local = candidate
 
     # Clean concise title
-    title = re.sub(r"^(?:请|帮我|麻烦)?(?:明天|下周|\d+\s*(?:分钟|个?小时)后?)?(?:提醒我|别忘了|记得)\s*", "", raw).strip(" ，,。.!！")
+    title = _REMINDER_LEAD_RE.sub("", raw).strip(" ，,。.!！")
     if len(title) < 2:
         title = raw
     if len(title) > 88:

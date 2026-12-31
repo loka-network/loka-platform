@@ -960,20 +960,18 @@ def _refresh_google_access_token(refresh_token: str) -> str | None:
     return None
 
 
-def gcal_fetch(
+def gcal_events(
     access_token: str,
     refresh_token: str | None = None,
     *,
-    account: str = "Google Calendar",
+    time_min: datetime,
+    time_max: datetime,
     on_refresh: Any = None,
-) -> dict[str, Any]:
-    """Read upcoming and recent events from Google Calendar API v3 (OAuth read-only)."""
-    now = datetime.now(timezone.utc)
-    time_min = (now - timedelta(days=3)).isoformat()
-    time_max = (now + timedelta(days=14)).isoformat()
+) -> list[dict[str, Any]]:
+    """The raw events between two moments, in order. A renewed token goes to ``on_refresh``."""
     params = {
-        "timeMin": time_min,
-        "timeMax": time_max,
+        "timeMin": time_min.isoformat(),
+        "timeMax": time_max.isoformat(),
         "singleEvents": "true",
         "orderBy": "startTime",
         "maxResults": 30,
@@ -1004,11 +1002,24 @@ def gcal_fetch(
                 raise ConnectError("Google Calendar token expired. Please reconnect Google Calendar.")
             if r.status_code >= 400:
                 raise ConnectError(f"Google Calendar rejected the request (HTTP {r.status_code}).")
-            items = [e for e in ((r.json() or {}).get("items") or []) if isinstance(e, dict)]
+            return [e for e in ((r.json() or {}).get("items") or []) if isinstance(e, dict)]
     except ConnectError:
         raise
     except httpx.HTTPError as exc:
         raise ConnectError("Cannot fetch events from Google Calendar API.") from exc
+
+
+def gcal_fetch(
+    access_token: str,
+    refresh_token: str | None = None,
+    *,
+    account: str = "Google Calendar",
+    on_refresh: Any = None,
+) -> dict[str, Any]:
+    """Read upcoming and recent events from Google Calendar API v3 (OAuth read-only)."""
+    now = datetime.now(timezone.utc)
+    items = gcal_events(access_token, refresh_token, time_min=now - timedelta(days=3),
+                        time_max=now + timedelta(days=14), on_refresh=on_refresh)
 
     lines: list[str] = []
     for ev in items[:25]:
