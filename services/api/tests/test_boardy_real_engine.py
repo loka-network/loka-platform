@@ -292,6 +292,21 @@ def test_full_boardy_dual_cc_email_and_post_intro_inbound_lifecycle(
     assert in_data["auto_reply_sent"] is False  # Boardy strict rule: NEVER spam human threads!
     assert in_data["reply_count"] == 1
 
+    # 6.5 Dual-Track Dialog Reply: Owner replies directly inside LokaChat -> dispatched in SAME RFC-5322 email thread!
+    reply_resp = client.post(
+        f"/api/v1/email/threads/by-reception/{reception_id}/reply",
+        headers=headers,
+        json={"text": "周四下午 3 点很方便，我提前把脱敏的试产数据发你过一眼。"},
+    )
+    assert reply_resp.status_code == 200
+    r_data = reply_resp.json()
+    assert r_data["ok"] is True
+    assert r_data["subject"].startswith("Re:")
+    assert r_data["in_reply_to"].startswith("<reply-")
+    assert r_data["thread"]["reply_count"] == 2
+    assert r_data["thread"]["messages"][-1]["sender_role"] == "owner"
+    assert r_data["thread"]["messages"][-1]["event_tag"] == "owner_dialog_reply"
+
     # 7. Simulate Owner moving Twin to BCC -> silent exit!
     bcc_resp = client.post(
         "/api/v1/email/inbound/simulate",
@@ -302,8 +317,8 @@ def test_full_boardy_dual_cc_email_and_post_intro_inbound_lifecycle(
     bcc_data = bcc_resp.json()
     assert bcc_data["state"] == "twin_bcc_exited"
     assert bcc_data["auto_reply_sent"] is False
-    assert bcc_data["thread"]["reply_count"] == 2
-    assert len(bcc_data["thread"]["messages"]) >= 3  # invite/intro + reply_all + move_to_bcc
+    assert bcc_data["thread"]["reply_count"] == 3
+    assert len(bcc_data["thread"]["messages"]) >= 4  # invite/intro + peer reply + owner dialog reply + move_to_bcc
 
     # 8. Submit intro feedback & verify persistent intros ledger returns thread + feedback
     fb_resp = client.post(

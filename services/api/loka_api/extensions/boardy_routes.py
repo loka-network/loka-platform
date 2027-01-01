@@ -31,6 +31,7 @@ from .boardy_email import (
     get_email_outbound_status,
     get_email_thread_snapshot,
     process_inbound_email,
+    send_owner_reply_in_thread,
     verify_inbound_webhook_signature,
 )
 from .boardy_engine import (
@@ -498,6 +499,55 @@ def get_email_thread_by_reception(reception_id: str, request: Request) -> JSONRe
     if snap is None:
         return JSONResponse(status_code=200, content={"ok": True, "thread": None})
     return JSONResponse(status_code=200, content=PublicResponseSanitizer.sanitize({"ok": True, "thread": snap}))
+
+
+class OwnerThreadReplyRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=4000)
+    move_twin_to_bcc: bool = False
+
+
+@router.post("/api/v1/email/threads/{thread_id}/reply", response_model=None)
+def reply_in_email_thread(
+    thread_id: str,
+    body: OwnerThreadReplyRequest,
+    request: Request,
+) -> JSONResponse:
+    """Dual-track reply: owner replies directly inside LokaChat dialog, dispatched into the same email thread."""
+    service = get_mcp_service(request)
+    res = send_owner_reply_in_thread(
+        service.store,
+        thread_id=thread_id,
+        reply_text=body.text,
+        move_twin_to_bcc=body.move_twin_to_bcc,
+    )
+    if not res.get("ok"):
+        return McpToolError(
+            code="NOT_FOUND",
+            message=f"未找到可回复的引荐邮件会话：{thread_id}",
+        ).to_http_response()
+    return JSONResponse(status_code=200, content=PublicResponseSanitizer.sanitize(res))
+
+
+@router.post("/api/v1/email/threads/by-reception/{reception_id}/reply", response_model=None)
+def reply_in_email_thread_by_reception(
+    reception_id: str,
+    body: OwnerThreadReplyRequest,
+    request: Request,
+) -> JSONResponse:
+    """Dual-track reply resolved by reception_id."""
+    service = get_mcp_service(request)
+    res = send_owner_reply_in_thread(
+        service.store,
+        reception_id=reception_id,
+        reply_text=body.text,
+        move_twin_to_bcc=body.move_twin_to_bcc,
+    )
+    if not res.get("ok"):
+        return McpToolError(
+            code="NOT_FOUND",
+            message=f"未找到可回复的引荐邮件会话：{reception_id}",
+        ).to_http_response()
+    return JSONResponse(status_code=200, content=PublicResponseSanitizer.sanitize(res))
 
 
 def _finalize_email_triggered_opt_in(service: Any, reception_id: str, peer_email: str) -> dict[str, Any] | None:

@@ -705,6 +705,143 @@ def process_inbound_email(
     }
 
 
+def send_owner_reply_in_thread(
+    store: ExtensionStore,
+    *,
+    thread_id: str = "",
+    reception_id: str = "",
+    reply_text: str,
+    move_twin_to_bcc: bool = False,
+) -> dict[str, Any]:
+    """Send an owner reply straight from the LokaChat dialog into the SAME RFC-5322 email thread.
+
+    - Peer stays 100% in their own Gmail / Outlook inbox (zero signup, zero app switching).
+    - Preserves `In-Reply-To`, `References`, and `Re: <subject>` for native email threading.
+    - When `move_twin_to_bcc=True`, switches `Reply-To` to owner's direct email and marks thread
+      as `twin_bcc_exited`.
+    """
+    ensure_email_thread_schema(store)
+    clean_text = reply_text.strip()
+    if not clean_text:
+        return {"ok": False, "reason": "empty_reply"}
+
+    with store._lock:
+        if thread_id:
+            row = store._conn.execute(
+                "SELECT * FROM intro_email_threads WHERE thread_id = ?",
+                (thread_id.strip(),),
+            ).fetchone()
+        elif reception_id:
+            row = store._conn.execute(
+                "SELECT * FROM intro_email_threads WHERE reception_id = ? ORDER BY created_at DESC LIMIT 1",
+                (reception_id.strip(),),
+            ).fetchone()
+        else:
+            row = None
+
+        if row is None:
+            return {"ok": False, "reason": "thread_not_found"}
+
+        tid = str(row["thread_id"])
+        last_msg = store._conn.execute(
+            """
+            SELECT rfc_message_id FROM intro_email_messages
+            WHERE thread_id = ? AND rfc_message_id != ''
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (tid,),
+        ).fetchone()
+
+    owner_name = str(row["owner_name"] or "你")
+    owner_email = str(row["owner_email"] or "")
+    peer_email = str(row["peer_email"] or "")
+    from_addr = str(row["from_address"] or get_email_from_address())
+    inbound_domain = get_email_inbound_domain()
+    reply_to = owner_email if (move_twin_to_bcc and owner_email) else str(row["reply_to_address"] or f"intro+{tid}@{inbound_domain}")
+    base_subject = str(row["subject"] or "双人引荐信")
+    reply_subject = base_subject if base_subject.lower().startswith("re:") else f"Re: {base_subject}"
+    in_reply_to = str(last_msg["rfc_message_id"]) if last_msg is not None else str(row["root_message_id"] or "")
+    new_rfc_msg_id = f"<reply-{tid}-{secrets.token_hex(4)}@{inbound_domain}>"
+
+    delivery_status, provider, provider_msg_id = _send_via_live_provider(
+        from_display=f"{owner_name} (via LokaChat)",
+        from_addr=from_addr,
+        to_addrs=[peer_email] if peer_email else [],
+        reply_to=reply_to,
+        subject=reply_subject,
+        body_text=clean_text,
+        message_id=new_rfc_msg_id,
+        in_reply_to=in_reply_to,
+    )
+
+    now_iso = utc_now_iso()
+    snippet = re.sub(r"\s+", " ", clean_text).strip()[:160]
+    next_state = "twin_bcc_exited" if move_twin_to_bcc else "active_reply_all"
+    event_tag = "twin_moved_to_bcc" if move_twin_to_bcc else "owner_dialog_reply"
+    new_reply_count = int(row["reply_count"] or 0) + 1
+    msg_id = f"em_{secrets.token_hex(6)}"
+
+    with store._lock:
+        store._conn.execute(
+            """
+            INSERT INTO intro_email_messages (
+                msg_id, thread_id, direction, sender_role, sender_email,
+                recipients_json, subject, body_text, rfc_message_id,
+                in_reply_to, event_tag, created_at
+            ) VALUES (?, ?, 'outbound', 'owner', ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                msg_id,
+                tid,
+                owner_email or from_addr,
+                json.dumps([peer_email] if peer_email else []),
+                reply_subject,
+                clean_text[:4000],
+                new_rfc_msg_id,
+                in_reply_to,
+                event_tag,
+                now_iso,
+            ),
+        )
+        store._conn.execute(
+            """
+            UPDATE intro_email_threads
+            SET state = ?,
+                reply_count = ?,
+                last_reply_sender = ?,
+                last_reply_snippet = ?,
+                last_reply_at = ?,
+                updated_at = ?
+            WHERE thread_id = ?
+            """,
+            (
+                next_state,
+                new_reply_count,
+                owner_name,
+                snippet,
+                now_iso,
+                now_iso,
+                tid,
+            ),
+        )
+        store._conn.commit()
+
+    snap = get_email_thread_snapshot(store, thread_id=tid)
+    return {
+        "ok": True,
+        "thread_id": tid,
+        "msg_id": msg_id,
+        "subject": reply_subject,
+        "in_reply_to": in_reply_to,
+        "rfc_message_id": new_rfc_msg_id,
+        "delivery_status": delivery_status,
+        "delivery_provider": provider,
+        "provider_message_id": provider_msg_id,
+        "state": next_state,
+        "thread": snap,
+    }
+
+
 def get_email_thread_snapshot(store: ExtensionStore, *, thread_id: str = "", reception_id: str = "") -> dict[str, Any] | None:
     ensure_email_thread_schema(store)
     with store._lock:
@@ -725,7 +862,7 @@ def get_email_thread_snapshot(store: ExtensionStore, *, thread_id: str = "", rec
         msgs = store._conn.execute(
             """
             SELECT msg_id, direction, sender_role, sender_email, subject,
-                   body_text, event_tag, created_at
+                   body_text, event_tag, rfc_message_id, in_reply_to, created_at
             FROM intro_email_messages
             WHERE thread_id = ?
             ORDER BY created_at ASC
@@ -756,7 +893,9 @@ def get_email_thread_snapshot(store: ExtensionStore, *, thread_id: str = "", rec
                 "sender_role": str(m["sender_role"]),
                 "sender_email": str(m["sender_email"]),
                 "event_tag": str(m["event_tag"]),
-                "snippet": re.sub(r"\s+", " ", str(m["body_text"] or "")).strip()[:160],
+                "snippet": re.sub(r"\s+", " ", str(m["body_text"] or "")).strip()[:220],
+                "body_text": str(m["body_text"] or "")[:2000],
+                "in_reply_to": str(m["in_reply_to"] or ""),
                 "created_at": str(m["created_at"]),
             }
             for m in msgs
