@@ -12,6 +12,7 @@ from fastapi.staticfiles import StaticFiles
 from .agents import router as agents_router
 from .auth import account_compat_router, permissions_router
 from .auth import router as auth_router
+from .boardy_routes import router as boardy_router
 from .calls import CallBroker
 from .calls import router as calls_router
 from .channel_gateway import router as channel_gateway_router
@@ -110,6 +111,7 @@ def register_extensions(app: FastAPI) -> None:
     app.include_router(reception_router)
     app.include_router(mcp_router)
     app.include_router(channel_gateway_router)
+    app.include_router(boardy_router)
 
     package_data_dir = Path(__file__).resolve().parent.parent / "data"
     env_corpus = os.environ.get("LOKA_CORPUS_DIR", "").strip()
@@ -147,6 +149,7 @@ __all__ = [
     "account_compat_router",
     "agents_router",
     "auth_router",
+    "boardy_router",
     "calls_router",
     "channel_gateway_router",
     "intent_engine_router",

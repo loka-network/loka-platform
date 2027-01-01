@@ -38,6 +38,8 @@ from fastapi import APIRouter, Header, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from .boardy_email import get_email_thread_snapshot
+from .boardy_engine import get_or_default_profile
 from .mcp_server import (
     McpToolError,
     PublicResponseSanitizer,
@@ -829,6 +831,9 @@ def get_guest_reception(
         if bool(rec["mutual_consent"]):
             payload["cc_intro"] = json.loads(str(rec["cc_intro_json"]))
             payload["commitment_id"] = str(rec["commitment_id"])
+            payload["email_thread"] = get_email_thread_snapshot(
+                service.store, reception_id=reception_id
+            )
         return JSONResponse(status_code=200, content=PublicResponseSanitizer.sanitize(payload))
     except McpToolError as err:
         return err.to_http_response()
@@ -983,10 +988,17 @@ def respond_guest_reception(
         # decision == "want": write mutual_consent, unblind PII, dispatch dual-CC & commitment
         owner_id = str(rec["user_id"])
         owner_acc = service.store.get_auth_user(owner_id)
-        owner_name = str(owner_acc.get("name") or "发起方负责人") if owner_acc else "发起方负责人"
+        owner_profile = get_or_default_profile(service.store, owner_id)
+        owner_name = (
+            owner_profile["display_name"]
+            or (str(owner_acc.get("name") or "") if owner_acc else "")
+            or "发起方负责人"
+        )
         owner_email = (
-            str(owner_acc.get("email") or "").strip() if owner_acc else ""
-        ) or f"{owner_id}@lokachat.ai"
+            owner_profile["email"]
+            or (str(owner_acc.get("email") or "").strip() if owner_acc else "")
+            or f"{owner_id}@lokachat.ai"
+        )
 
         peer_card = json.loads(str(moment_row["peer_public_card_json"]))
         peer_vault = json.loads(str(moment_row["peer_vault_json"]))
@@ -1010,6 +1022,25 @@ def respond_guest_reception(
             selected_slot=chosen_slot,
             pre_meeting_blockers=blockers,
         )
+        if cc_intro.get("thread_id"):
+            with service.store._lock:
+                service.store._conn.execute(
+                    """
+                    UPDATE intro_email_threads
+                    SET user_id = ?, moment_id = ?, mission_id = ?,
+                        twin_name = ?, peer_org = ?
+                    WHERE thread_id = ?
+                    """,
+                    (
+                        owner_id,
+                        str(rec["moment_id"]),
+                        str(rec["mission_id"]),
+                        owner_profile["twin_name"] or "我的分身",
+                        peer_company,
+                        str(cc_intro["thread_id"]),
+                    ),
+                )
+                service.store._conn.commit()
 
         commitment_id = _new_id("cmt")
         due_default = (datetime.now(UTC) + timedelta(hours=24)).isoformat().replace("+00:00", "Z")
@@ -1085,6 +1116,7 @@ def respond_guest_reception(
                 "linkedin_url": str(peer_vault.get("linkedin_url") or ""),
             },
         }
+        email_thread = get_email_thread_snapshot(service.store, reception_id=reception_id)
         out = PublicResponseSanitizer.sanitize(
             {
                 "ok": True,
@@ -1095,6 +1127,7 @@ def respond_guest_reception(
                 "selected_slot": chosen_slot,
                 "unblinded_contacts": unblinded_contacts,
                 "cc_intro": cc_intro,
+                "email_thread": email_thread,
                 "commitment_id": commitment_id,
                 "handshake_preview": {
                     "title": "本次会面收口（仅双方可见）",

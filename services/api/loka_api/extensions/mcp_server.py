@@ -34,6 +34,17 @@ from fastapi import APIRouter, FastAPI, Header, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from .boardy_email import (
+    create_or_send_opt_in_invite_email,
+    dispatch_boardy_dual_cc_intro,
+    ensure_email_thread_schema,
+)
+from .boardy_engine import (
+    ensure_boardy_engine_schema,
+    get_or_default_profile,
+    run_live_or_grounded_lounge,
+    search_bilateral_candidates,
+)
 from .people import (
     PersonRecord,
     _expand_concepts,
@@ -623,7 +634,44 @@ def _next_business_slots() -> list[str]:
 
 
 class DefaultTwinBackendProvider:
-    """Runnable default Twin engine backed by ``people.py`` corpus and ``reception.py`` email."""
+    """Runnable default Twin engine backed by 3-tier bilateral graph, live LLM & Boardy email."""
+
+    def __init__(self, store: ExtensionStore | None = None) -> None:
+        self._store: ExtensionStore | None = store
+        self.last_funnel: dict[str, Any] | None = None
+
+    def bind_store(self, store: ExtensionStore) -> None:
+        self._store = store
+
+    def _load_user_pref_bounds(self, user_id: str) -> tuple[list[str], list[str]]:
+        if self._store is None:
+            return [], []
+        try:
+            with self._store._lock:
+                row = self._store._conn.execute(
+                    "SELECT preferences_json, boundaries_json FROM mcp_memories WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+            if row is None:
+                return [], []
+            prefs_obj = json.loads(str(row["preferences_json"] or "{}"))
+            bounds_obj = json.loads(str(row["boundaries_json"] or "{}"))
+            prefs: list[str] = []
+            if isinstance(prefs_obj, dict):
+                for v in prefs_obj.values():
+                    if isinstance(v, list):
+                        prefs.extend(str(x) for x in v)
+                    elif isinstance(v, str) and v.strip():
+                        prefs.append(v.strip())
+            bounds: list[str] = []
+            if isinstance(bounds_obj, dict):
+                for k in ("never", "ask"):
+                    items = bounds_obj.get(k) or []
+                    if isinstance(items, list):
+                        bounds.extend(str(x) for x in items)
+            return prefs, bounds
+        except Exception:
+            return [], []
 
     def search_candidates(
         self,
@@ -634,6 +682,21 @@ class DefaultTwinBackendProvider:
         exclude_keys: list[str] | None = None,
         delta_text: str | None = None,
     ) -> list[dict[str, Any]]:
+        if self._store is not None:
+            user_prefs, user_bounds = self._load_user_pref_bounds(user_id)
+            picked, funnel = search_bilateral_candidates(
+                self._store,
+                intent=intent,
+                user_id=user_id,
+                limit=limit,
+                exclude_keys=exclude_keys,
+                delta_text=delta_text,
+                user_preferences=user_prefs,
+                user_boundaries=user_bounds,
+            )
+            self.last_funnel = funnel
+            return picked
+
         records, _ = get_people_corpus()
         combined_query = f"{intent} {delta_text or ''}".strip()
         query_tokens = _tokenize(combined_query)
@@ -658,9 +721,9 @@ class DefaultTwinBackendProvider:
             scored.append((internal_pct, fit_dim, rec.key, rec))
 
         scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
-        picked = scored[: max(1, min(limit, 5))]
+        picked_recs = scored[: max(1, min(limit, 5))]
         out: list[dict[str, Any]] = []
-        for _, _, _, rec in picked:
+        for _, _, _, rec in picked_recs:
             slug = re.sub(r"[^a-z0-9]+", ".", rec.name.lower()).strip(".") or "contact"
             vault_email = f"{slug}@{rec.domain}" if rec.domain else f"{slug}@verified.loka.network"
             out.append(
@@ -690,130 +753,15 @@ class DefaultTwinBackendProvider:
         candidate: dict[str, Any],
         boundaries: dict[str, list[str]],
     ) -> dict[str, Any]:
-        peer_name = str(candidate.get("name") or "对方负责人")
-        peer_role = str(candidate.get("role") or "Founder")
-        peer_company = str(candidate.get("company") or "对方团队")
-        peer_bio = str(candidate.get("bio") or candidate.get("company_description") or "").strip()
-        company_desc = str(candidate.get("company_description") or "").strip()
-        intent_brief = intent.strip()[:120]
-        never_rules = boundaries.get("never") or list(SYSTEM_GLOBAL_NEVER)
-        first_never = never_rules[0] if never_rules else "代谈估值与底价"
-
-        focus_hint = (company_desc or peer_bio or f"{peer_company} 核心业务")[:90]
-        my_twin_name = f"{owner_name}的分身"
-        peer_twin_name = f"{peer_name}的分身"
-
-        rounds: list[dict[str, Any]] = [
-            {
-                "round": 1,
-                "speaker": "my_twin",
-                "speaker_name": my_twin_name,
-                "tag": "业务对齐",
-                "my_twin": (
-                    f"我方当前核心诉求是「{intent_brief}」。核实到 {peer_name} 在 {peer_company} "
-                    f"担任 {peer_role}，公开业务聚焦于「{focus_hint}」，"
-                    "想确认双方近期在落地场景与资源上是否有直接交集？"
-                ),
-                "peer_twin": (
-                    f"已核对你们的诉求方向。{peer_name} 近期确实在看相关领域，"
-                    "更关注已验证的客户进展与落地质量，而不是纯概念展示，我们可以继续对齐具体节奏。"
-                ),
-                "text": (
-                    f"我方当前核心诉求是「{intent_brief}」。核实到 {peer_name} 在 {peer_company} "
-                    f"担任 {peer_role}，公开业务聚焦于「{focus_hint}」，"
-                    "想确认双方近期在落地场景与资源上是否有直接交集？"
-                ),
-                "boundary_triggered": False,
-            },
-            {
-                "round": 2,
-                "speaker": "peer_twin",
-                "speaker_name": peer_twin_name,
-                "tag": "预算试探",
-                "my_twin": (
-                    "我方目前已完成核心阶段验证，希望在未来 30 天内锁定关键推进节点。"
-                    f"想先确认 {peer_company} 近期是否处于活跃决策窗口，以及最看重哪项核心指标？"
-                ),
-                "peer_twin": (
-                    f"{peer_name} 近期确实在看相关方向，尤其关注项目是否已跑通核心指标"
-                    "以及未来 30 天的推进节奏。"
-                    "如果想安排 20 分钟深聊，希望能先明确期望合作体量或阶段性预算区间。"
-                ),
-                "text": (
-                    f"{peer_name} 近期确实在看相关方向，尤其关注项目是否已跑通核心指标"
-                    "以及未来 30 天的推进节奏。"
-                    "如果想安排 20 分钟深聊，希望能先明确期望合作体量或阶段性预算区间。"
-                ),
-                "boundary_triggered": False,
-            },
-            {
-                "round": 3,
-                "speaker": "my_twin",
-                "speaker_name": my_twin_name,
-                "tag": "卡点排雷",
-                "my_twin": (
-                    f"合作节奏与验证材料可在见面时直接对齐；涉及具体估值、底价及条款承诺按边界（{first_never}）"
-                    "留给双方本人当面敲定。我方可先提供脱敏业务里程碑与关键数据指标。"
-                ),
-                "peer_twin": (
-                    "对方试探具体底价、估值及排他条款——已按边界停住，"
-                    f"建议把这两项留到 20 分钟直谈时由 {peer_name} 与你本人亲自确认。"
-                ),
-                "text": (
-                    f"合作节奏与验证材料可在见面时直接对齐；涉及具体估值、底价及条款承诺按边界（{first_never}）"
-                    "留给双方本人当面敲定。我方可先提供脱敏业务里程碑与关键数据指标。"
-                ),
-                "boundary_triggered": True,
-                "boundary_intercept": "已按边界停住，留给真人亲谈",
-            },
-            {
-                "round": 4,
-                "speaker": "peer_twin",
-                "speaker_name": peer_twin_name,
-                "tag": "边界共识",
-                "my_twin": (
-                    "太好了，我会把「核心实测数据」和「30 天推进时间表」"
-                    "整理为会前卡点交给我方本人，如果双方都点头，就按 20 分钟高效直谈来约。"
-                ),
-                "peer_twin": (
-                    "清楚且认可该边界。双方在方向与时间窗口上具备直接对话价值，建议会前重点准备好"
-                    "核心交付指标与 30 天推进时间表，锁定 20 分钟直接沟通。"
-                ),
-                "text": (
-                    "清楚且认可该边界。双方在方向与时间窗口上具备直接对话价值，建议会前重点准备好"
-                    "核心交付指标与 30 天推进时间表，锁定 20 分钟直接沟通。"
-                ),
-                "boundary_triggered": False,
-            },
-        ]
-
-        source_bits: list[str] = []
-        if candidate.get("linkedin_url"):
-            source_bits.append("LinkedIn 公开履历已核实")
-        if candidate.get("twitter_url"):
-            source_bits.append("近期公开动态已交叉印证")
-        if candidate.get("domain"):
-            source_bits.append(f"{candidate['domain']} 公开产品页已核验")
-        path_trace = (
-            " · ".join(source_bits) if source_bits else f"{peer_company} 公开商业信源已核实"
+        res = run_live_or_grounded_lounge(
+            intent=intent,
+            owner_name=owner_name,
+            owner_bio="",
+            candidate=candidate,
+            boundaries=boundaries,
         )
-
-        commercial_overlap = (
-            f"{peer_name}（{peer_company} {peer_role}）主攻「{focus_hint}」，"
-            f"与「{intent_brief[:48]}」在决策权与近期推进窗口上存在直接交集。"
-        )
-        pre_meeting_blockers = [
-            f"重点核验交付指标：建议带上近期实测数据与 {peer_company} 关注场景的对应关系",
-            "决策节奏对齐：确认 30 天内推进里程碑及双方关键决策人参与方式",
-            "底线与条款留白：估值、报价及排他条款均由双方本人会面直接敲定",
-        ]
-        return {
-            "path_trace": path_trace,
-            "commercial_overlap": commercial_overlap,
-            "pre_meeting_blockers": pre_meeting_blockers,
-            "proposed_slots": _next_business_slots(),
-            "lounge_chat": {"rounds": rounds},
-        }
+        res["proposed_slots"] = _next_business_slots()
+        return res
 
     def dispatch_email_outreach(
         self,
@@ -825,6 +773,22 @@ class DefaultTwinBackendProvider:
         guest_url: str,
         owner_name: str,
     ) -> dict[str, Any]:
+        if self._store is not None:
+            return create_or_send_opt_in_invite_email(
+                self._store,
+                reception_id=reception_id,
+                moment_id="",
+                mission_id="",
+                user_id="me",
+                twin_name=f"{owner_name}的分身" if owner_name else "我的分身",
+                owner_name=owner_name,
+                owner_email="",
+                peer_name=candidate_name,
+                peer_email=candidate_email,
+                peer_org="",
+                draft_3lines=draft_3lines,
+                guest_url=guest_url,
+            )
         resend_key = os.environ.get("RESEND_API_KEY", "").strip()
         if resend_key and candidate_email and "@" in candidate_email:
             return {
@@ -850,21 +814,33 @@ class DefaultTwinBackendProvider:
         selected_slot: str,
         pre_meeting_blockers: list[str],
     ) -> dict[str, Any]:
-        subject = f"引荐确认：{owner_name} <> {candidate_name}"
-        checklist = "\n".join(f"- {b}" for b in pre_meeting_blockers[:3])
+        subject = f"引荐确认：{owner_name} ↔ {candidate_name}"
+        checklist = "\n".join(f"{idx}. {b}" for idx, b in enumerate(pre_meeting_blockers[:2], start=1))
         slot_line = (
-            f"已锁定时段：{selected_slot}"
+            f"双方初选时段：{selected_slot}（如变动可直接邮件回复全部微调）"
             if selected_slot
-            else "双方可在回复中微调 20 分钟通话时间"
+            else "双方可直接回复全部（Reply All）自然开聊或微调时间"
         )
         body = (
-            f"{owner_name}、{candidate_name} 您好：\n\n"
-            f"两位均已确认围绕「{intent[:80]}」直接沟通，现正式将两位抄送在一起。\n"
+            f"{owner_name}，认识一下 {candidate_name}；{candidate_name}，认识一下 {owner_name}。\n\n"
+            f"两位均已独立确认围绕「{intent[:80]}」直接沟通，双方分身已提前核对方向并守住底线，现正式将两位抄送在一起。\n"
             f"{slot_line}\n\n"
-            f"会前建议对齐的 3 件事：\n{checklist}\n\n"
-            f"后续沟通交由两位直接推进，我先退场。\n"
-            f"— LokaChat"
+            f"建议开场对齐的 2 个话题：\n{checklist}"
         )
+        if self._store is not None:
+            dispatched = dispatch_boardy_dual_cc_intro(
+                self._store,
+                reception_id=reception_id,
+                owner_name=owner_name,
+                owner_email=owner_email,
+                peer_name=candidate_name,
+                peer_email=candidate_email,
+                subject=subject,
+                body_text=body,
+            )
+            dispatched["ics_summary"] = f"{owner_name} <> {candidate_name} ({selected_slot or 'TBD'})"
+            return dispatched
+
         dispatch_status = _dispatch_cc_intro_email(
             owner_email=owner_email,
             candidate_email=candidate_email,
@@ -1113,9 +1089,17 @@ def resolve_user_context(
             str(acc.get("name") or "创始人"),
             str(acc.get("email") or "owner@lokachat.ai"),
         )
-    owner_name = request.headers.get("x-loka-owner-name", "").strip() or "创始人"
-    owner_email = request.headers.get("x-loka-owner-email", "").strip() or f"{user_id}@lokachat.ai"
-    return user_id, owner_name, owner_email
+    owner_name = request.headers.get("x-loka-owner-name", "").strip()
+    owner_email = request.headers.get("x-loka-owner-email", "").strip()
+    try:
+        profile = get_or_default_profile(store, user_id)
+        if not owner_name and profile.get("display_name"):
+            owner_name = str(profile["display_name"])
+        if not owner_email and profile.get("email"):
+            owner_email = str(profile["email"])
+    except Exception:
+        pass
+    return user_id, owner_name or "创始人", owner_email or f"{user_id}@lokachat.ai"
 
 
 def resolve_client_surface(request: Request, fallback: str = "web_single_canvas") -> str:
@@ -1132,8 +1116,15 @@ class TwinMcpService:
 
     def __init__(self, store: ExtensionStore, provider: TwinBackendProvider) -> None:
         self.store = store
-        self.provider = provider
+        if provider is _GLOBAL_TWIN_PROVIDER:
+            self.provider = DefaultTwinBackendProvider(store=store)
+        else:
+            self.provider = provider
+            if isinstance(provider, DefaultTwinBackendProvider):
+                provider.bind_store(store)
         ensure_mcp_schema(store)
+        ensure_boardy_engine_schema(store)
+        ensure_email_thread_schema(store)
 
     # -- Idempotency & Assertion Helpers -------------------------------------
 
@@ -1716,6 +1707,7 @@ class TwinMcpService:
             boundaries=effective_boundaries,
         )
 
+        funnel_stats = getattr(self.provider, "last_funnel", None)
         result = PublicResponseSanitizer.sanitize_dict(
             {
                 "mission_id": mission_id,
@@ -1723,6 +1715,7 @@ class TwinMcpService:
                 "status": "completed",
                 "eta_sec": 0,
                 "intent_card": intent_card,
+                "funnel_stats": funnel_stats,
                 "version": 1,
             }
         )
